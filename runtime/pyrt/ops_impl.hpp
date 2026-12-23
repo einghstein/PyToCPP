@@ -87,11 +87,17 @@ inline void append_any(std::string& out, const Any& x, bool as_repr) {
   out += (as_repr ? x.object()->py_repr() : x.object()->py_str()).view();
 }
 
+// Two values that stand for the same class are one object in Python.
+inline bool same_object(Object* a, Object* b) {
+  return a == b || (a && b && a->py_class() && a->py_class() == b->py_class());
+}
+template <class T> inline constexpr bool is_func = false;
+template <class S> inline constexpr bool is_func<Func<S>> = true;
 inline bool any_is(const Any& a, const Any& b) {
   if (a.is_float() && b.is_float()) return std::bit_cast<std::uint64_t>(a.as_float()) == std::bit_cast<std::uint64_t>(b.as_float());
   if (is_number(a) || is_number(b)) return a.tag() == b.tag() && a.as_int() == b.as_int();
   if (a.is_str() && b.is_str()) return a.as_str().get() == b.as_str().get();
-  return a.tag() == b.tag() && a.object() == b.object();
+  return a.tag() == b.tag() && same_object(a.object(), b.object());
 }
 
 }  // namespace detail
@@ -125,6 +131,10 @@ Str repr(const T& x) {
     return Str(x).quoted();
   } else if constexpr (Handle<T>) {
     return x.get() ? static_cast<Object*>(x.get())->py_repr() : Str("None");
+  } else if constexpr (Nullable<T>) {
+    std::string s;
+    append_repr(s, x);
+    return s;
   } else {
     return Any(x).object()->py_repr();
   }
@@ -248,13 +258,15 @@ bool is_none(const T& x) {
   if constexpr (detail::NoneLike<T>) return true;
   else if constexpr (detail::AnyType<T>) return x.is_none();
   else if constexpr (Handle<T>) return !x.get();
+  else if constexpr (Nullable<T>) return x.null();
   else return false;
 }
 template <class A, class B>
 bool is_(const A& a, const B& b) {
   if constexpr (detail::NoneLike<A>) return is_none(b);
   else if constexpr (detail::NoneLike<B>) return is_none(a);
-  else if constexpr (Handle<A> && Handle<B>) return static_cast<const Object*>(a.get()) == static_cast<const Object*>(b.get());
+  else if constexpr (Handle<A> && Handle<B> && !detail::is_func<A> && !detail::is_func<B>) return static_cast<const Object*>(a.get()) == static_cast<const Object*>(b.get());
+  else if constexpr (std::same_as<A, B> && Nullable<A> && !Handle<A>) return a.same(b);
   else return detail::any_is(Any(a), Any(b));
 }
 template <class C, class T>

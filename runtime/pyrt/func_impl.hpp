@@ -30,7 +30,8 @@ inline std::string quoted_list(const std::vector<std::string>& names) {  // 'a',
 
 inline Binding bind_arguments(const FuncMeta& meta, const Args& args, std::size_t count) {
   static const Any required = FuncMeta::required();
-  const std::string f = std::string(meta.name) + "()";
+  const bool constructor = meta.type && std::string_view(meta.module) != "builtins";
+  const std::string f = std::string(meta.name) + (constructor ? ".__init__()" : "()");
   const std::size_t positional = count - static_cast<std::size_t>(meta.kwonly);
   const auto name = [&](std::size_t i) { return i < meta.params.size() ? std::string(meta.params[i]) : "arg" + std::to_string(i + 1); };
   Binding b;
@@ -54,7 +55,7 @@ inline Binding bind_arguments(const FuncMeta& meta, const Args& args, std::size_
   const std::size_t first_default = count - std::min(count, meta.defaults.size());
   const auto fallback = [&](std::size_t i) { return i < first_default ? required : meta.defaults[i - first_default]; };
   if (!b.extra.empty() && !meta.varargs) {
-    const std::size_t self = meta.method ? 1 : 0, given = args.pos.size() + self, most = positional + self;
+    const std::size_t self = meta.method || constructor ? 1 : 0, given = args.pos.size() + self, most = positional + self;
     std::size_t least = self;
     for (std::size_t i = 0; i < positional; ++i) least += fallback(i).object() == required.object();
     const auto plural = [](std::size_t n) { return n == 1 ? std::string() : std::string("s"); };
@@ -168,8 +169,18 @@ inline Str FuncBase::name() const {
   return full.substr(full.rfind('.') + 1);  // npos + 1 == 0
 }
 inline Str FuncBase::qualname() const { return meta ? meta->name : "<lambda>"; }
-inline Str FuncBase::py_type_name() { return "function"; }
+inline const ClassTag* FuncBase::py_class() { return meta ? meta->type : nullptr; }
+inline Str FuncBase::py_type_name() { return py_class() ? "type" : "function"; }
+inline bool FuncBase::py_eq(const Any& other) { return other.is_object() && detail::same_object(this, other.object()); }
+inline Int FuncBase::py_hash() {
+  const ClassTag* c = py_class();
+  return c ? Int(static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(c) >> 4)) : Object::py_hash();
+}
 inline Str FuncBase::py_repr() {
+  if (py_class()) {
+    const std::string module(meta->module);
+    return "<class '" + (module == "builtins" ? "" : module + ".") + meta->name + "'>";
+  }
   char address[32];
   std::snprintf(address, sizeof address, " at 0x%012llx>", static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(this)));
   return "<function " + std::string(meta ? meta->name : "<lambda>") + address;
@@ -183,12 +194,65 @@ inline bool FuncBase::py_hasattr(std::string_view attribute) {
   return attribute == "__name__" || attribute == "__qualname__" || attribute == "__call__";
 }
 
+namespace detail {
+template <class T>
+struct ClassTests {
+  static bool is(const Any& x) { return x.is<T>(); }
+  static bool exactly(const Any& x) { return x.is<T>() && eq(type_name(x), type_name(T())); }
+  static bool is_exception() { return false; }
+};
+template <class C>
+struct ClassTests<Ref<C>> {
+  static bool is(const Any& x) { return x.is<Ref<C>>(); }
+  static bool exactly(const Any& x) {
+    const Object* o = x.object();
+    return o && typeid(*o) == typeid(C);
+  }
+  static bool is_exception() { return std::derived_from<C, BaseException>; }
+};
+}  // namespace detail
+template <class T>
+inline const ClassTag class_tag{&detail::ClassTests<T>::is, &detail::ClassTests<T>::exactly, &detail::ClassTests<T>::is_exception};
+
+namespace detail {
+template <class Test, class Fail>
+bool any_class(const Any& classes, const Test& test, const Fail& fail) {
+  if (classes.is_object()) {
+    if (const ClassTag* c = classes.object()->py_class()) return test(*c);
+    if (auto* t = object_cast<VTupleObj<Any>>(classes.object())) {
+      for (const Any& item : t->items)
+        if (any_class(item, test, fail)) return true;
+      return false;
+    }
+    if (eq(type_name(classes), Str("type"))) throw_error<NotImplementedError>("type(x) held in a variable cannot be used as a class");
+  }
+  fail();
+  return false;
+}
+}  // namespace detail
+inline bool is_instance(const Any& x, const Any& classes) {
+  return detail::any_class(classes, [&](const ClassTag& c) { return c.is(x); },
+                           [] { throw_type_error("isinstance() arg 2 must be a type, a tuple of types, or a union"); });
+}
+inline bool type_is(const Any& x, const Any& c) {
+  const ClassTag* tag = c.is_object() ? c.object()->py_class() : nullptr;
+  return tag && tag->exactly(x);
+}
+inline bool catches(const Raised& error, const Any& classes) {
+  const auto fail = [] { throw_type_error("catching classes that do not inherit from BaseException is not allowed"); };
+  const Any e(error.exc());
+  // Python looks at every class before it compares.
+  detail::any_class(classes, [&](const ClassTag& c) { if (!c.is_exception()) fail(); return false; }, fail);
+  return detail::any_class(classes, [&](const ClassTag& c) { return c.is(e); }, fail);
+}
+
 template <class Sig, class F>
 Any call_bound(const FuncMeta& meta, F&& f, const Args& args) {
   return detail::Caller<Sig>::call(meta, std::forward<F>(f), args);
 }
 template <class R, class... A>
 Any FuncObj<R(A...)>::py_call(const Args& args) {
+  if (meta && !meta->whole.is_none()) return meta->whole.call_args(args);
   static const FuncMeta plain;
   return call_bound<R(A...)>(meta ? *meta : plain, [this](auto&&... a) -> R { return invoke(std::forward<decltype(a)>(a)...); }, args);
 }
@@ -233,6 +297,12 @@ struct CastTraits<Func<R(A...)>, Func<Q(B...)>> {
     r.get()->meta = f.get()->meta;
     return r;
   }
+};
+// Another number of arguments: only classes and functions with defaults allow that.
+template <class R, class... A, class Q, class... B>
+  requires(sizeof...(A) != sizeof...(B))
+struct CastTraits<Func<R(A...)>, Func<Q(B...)>> {
+  static Func<R(A...)> cast(const Func<Q(B...)>& f) { return AnyTraits<Func<R(A...)>>::unbox(Any(f)); }
 };
 
 }  // namespace py

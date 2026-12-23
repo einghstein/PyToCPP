@@ -351,7 +351,7 @@ template <class T>
 template <class X>
   requires(!std::same_as<std::remove_cvref_t<X>, Iter<T>> && Iterable<X>)
 Iter<T>::Iter(X&& x) {
-  if constexpr (std::same_as<std::remove_cvref_t<X>, Any> || Handle<std::remove_cvref_t<X>>) {
+  if constexpr (std::same_as<std::remove_cvref_t<X>, Any> || Nullable<std::remove_cvref_t<X>>) {
     if (is_none(x)) return;
   }
   auto c = cursor(std::forward<X>(x));
@@ -372,9 +372,20 @@ inline GenReturn gen_return(Any value) { return {std::move(value)}; }
 template <class X>
 struct YieldFrom {
   X iterable;
+  bool in_try;
 };
 template <class X>
-YieldFrom<std::decay_t<X>> yield_from(X&& x) {
+YieldFrom<std::decay_t<X>> yield_from(X&& x, bool in_try = false) {
+  return {std::forward<X>(x), in_try};
+}
+// `co_yield in_try(x)`: a yield inside `try` or `with`.  Only there can the body notice that
+// the generator is closed; anywhere else closing just destroys the frame.
+template <class X>
+struct InTry {
+  X value;
+};
+template <class X>
+InTry<std::decay_t<X>> in_try(X&& x) {
   return {std::forward<X>(x)};
 }
 
@@ -386,6 +397,7 @@ struct PromiseBase {
   Any result;                     // `return` value
   std::exception_ptr injected;    // raised at the current yield (close, throw)
   std::exception_ptr error;       // escaped from the body
+  bool guarded = false;           // the current yield is inside `try` or `with`
 
   std::suspend_always initial_suspend() noexcept { return {}; }
   std::suspend_always final_suspend() noexcept { return {}; }
@@ -410,6 +422,13 @@ struct PromiseBase {
   template <class U>
   YieldAwaiter yield_value(U&& value) {
     *out = to_value<T>(std::forward<U>(value));
+    guarded = false;
+    return {*this};
+  }
+  template <class U>
+  YieldAwaiter yield_value(InTry<U> x) {
+    *out = to_value<T>(std::move(x.value));
+    guarded = true;
     return {*this};
   }
 
@@ -436,6 +455,7 @@ struct PromiseBase {
   DelegateAwaiter<X> await_transform(YieldFrom<X> y) {
     Iter<T> source(y.iterable);
     if (!source.get()) throw_none_item("is not iterable");
+    guarded = y.in_try;
     return {*this, std::move(source), std::move(y.iterable)};
   }
 };
@@ -534,6 +554,7 @@ class GeneratorObj final : public IterObj<T> {
           p.delegate->py_close();
           p.delegate = {};
         }
+        if (!p.guarded) return destroy();  // much faster than throwing
         p.injected = std::make_exception_ptr(Raised(py::make<GeneratorExit>()));
         T ignored{};
         try {
@@ -748,7 +769,7 @@ inline IterEnd end(const Any&) noexcept { return {}; }
 // ---- iter() and next() -----------------------------------------------------
 template <class X>
 Iter<elem_t<X>> iter(X&& x) {
-  if constexpr (std::same_as<std::remove_cvref_t<X>, Any> || Handle<std::remove_cvref_t<X>>) {
+  if constexpr (std::same_as<std::remove_cvref_t<X>, Any> || Nullable<std::remove_cvref_t<X>>) {
     if (is_none(x)) [[unlikely]] throw_none_item("is not iterable");
   }
   return Iter<elem_t<X>>(std::forward<X>(x));

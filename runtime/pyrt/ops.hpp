@@ -21,6 +21,9 @@ concept StrLike = std::same_as<T, Str> || std::convertible_to<const T&, std::str
 // A null handle to a counted object.
 template <class T>
 concept Handle = requires(const T& h) { { h.get() } -> std::convertible_to<const Object*>; };
+// Also types that hold None without a counted object: VTuple<Int>.
+template <class T>
+concept Nullable = Handle<T> || requires(const T& h) { { h.null() } -> std::same_as<bool>; };
 
 template <class T> Str repr(const T& x);
 template <class T> Str str(const T& x);

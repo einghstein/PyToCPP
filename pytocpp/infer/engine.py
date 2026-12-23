@@ -9,7 +9,7 @@ from ..errors import TranslateError
 from ..model import (
     ClassInfo, FuncInfo, ModuleInfo, ParamInfo, Program, Special, StubFunc, VarInfo,
 )
-from ..stubs import StubRegistry
+from ..stubs import StubRegistry, is_callable
 from ..types import (
     ANY, BOTTOM, INT, NONE, STR, ClassT, Con, FuncT, InstT, ModuleT, Prim, Solver, TupleT, Type,
     TypeLike, Var, children, type_of,
@@ -83,7 +83,9 @@ class EngineBase:
         self.settling = False      # BOTTOM will not become anything better any more
         self.in_try = 0            # inside a `try` body: mistakes may be on purpose
         self.final = False         # the last pass: report type errors
-        self.dynamic_writes: set[str] = set()
+        self.dynamic_writes: set[str] = set()                 # x.name = value, x: Any
+        self.constant_loops: dict[VarInfo, frozenset[str]] = {}   # for name in ("x", "y")
+        self.one_of: dict[VarInfo, frozenset[str]] = {}       # inside `if name in ("x", "y")`
         self.list_cls = registry.cls("list")
         self.dict_cls = registry.cls("dict")
         self.set_cls = registry.cls("set")
@@ -135,12 +137,12 @@ class EngineBase:
     # -- contexts ------------------------------------------------------------
     @contextmanager
     def context(self, module: ModuleInfo, func: Optional[FuncInfo] = None) -> Iterator[None]:
-        saved = self.module, self.func, self.narrow, self.in_try
-        self.module, self.func, self.narrow, self.in_try = module, func, {}, 0
+        saved = self.module, self.func, self.narrow, self.one_of, self.in_try
+        self.module, self.func, self.narrow, self.one_of, self.in_try = module, func, {}, {}, 0
         try:
             yield
         finally:
-            self.module, self.func, self.narrow, self.in_try = saved
+            self.module, self.func, self.narrow, self.one_of, self.in_try = saved
 
     @contextmanager
     def assuming(self, facts: dict[VarInfo, Type]) -> Iterator[None]:
@@ -291,9 +293,9 @@ class EngineBase:
                     if name.startswith("__") and name.endswith("__") \
                             and name not in ("__init__", "__post_init__"):
                         self.make_dynamic(func)
-        dynamic = self.program.dynamic_methods | self.program.dynamic_attrs
-        for name in dynamic:
-            for cls in self.program.classes:
+        for cls in self.program.classes:
+            attrs = self.program.attrs_of(cls)
+            for name in self.program.dynamic_methods | attrs:
                 if name in cls.methods:
                     self.make_dynamic(cls.methods[name])
                 if name in cls.properties:
@@ -302,7 +304,7 @@ class EngineBase:
                     if prop.setter is not None and name in self.dynamic_writes:
                         self.make_dynamic(prop.setter)
                 for table in (cls.fields, cls.class_attrs):
-                    if name in table:
+                    if name in table and (name in attrs or is_callable(table[name].var)):
                         if name in self.dynamic_writes:
                             self.solver.set_any(table[name].var)
                         else:

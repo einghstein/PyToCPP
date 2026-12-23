@@ -5,7 +5,7 @@ import ast
 from typing import Any, Optional
 
 from ..model import (
-    ClassInfo, FuncInfo, PropertyInfo, Special, StubClass, VarInfo, WithManager,
+    DYNAMIC_CLASS, ClassInfo, FuncInfo, PropertyInfo, Special, StubClass, VarInfo, WithManager,
 )
 from ..stubs import find_stub_method
 from ..types import (
@@ -416,8 +416,30 @@ class StatementMixin(CallMixin):
             self.block(node.body if const else node.orelse)
             return
         facts = self.cond(node.test)
+        saved = self.one_of
+        self.one_of = {**saved, **self._name_tests(node.test, node.body)}
         self.branch(node.body, facts)
+        self.one_of = saved
         self.branch(node.orelse, self.negated(node.test))
+
+    def _name_tests(self, test: ast.expr, body: list[ast.stmt]) -> dict[VarInfo, frozenset[str]]:
+        """`if name in ("x", "y")`: what ``name`` can be in the body, for getattr and setattr."""
+        if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
+            return {v: names for t in test.values for v, names in self._name_tests(t, body).items()}
+        if not (isinstance(test, ast.Compare) and len(test.ops) == 1):
+            return {}
+        info, right = getattr(test.left, "sym", None), test.comparators[0]
+        if isinstance(test.ops[0], ast.Eq):
+            items = [right]
+        elif isinstance(test.ops[0], ast.In) and isinstance(right, (ast.Tuple, ast.List, ast.Set)):
+            items = right.elts
+        else:
+            return {}
+        names = [e.value for e in items if isinstance(e, ast.Constant) and isinstance(e.value, str)]
+        if not isinstance(info, VarInfo) or info.assign_count > 1 or len(names) != len(items) \
+                or info in stored_variables(body):
+            return {}
+        return {info: frozenset(names)}
 
     def st_While(self, node: ast.While) -> None:
         stored = stored_variables([node])
@@ -449,13 +471,19 @@ class StatementMixin(CallMixin):
         if node.type is not None:
             classes = self.class_operand(node.type)
         for c in classes:
-            if not isinstance(c, (ClassInfo, StubClass)) or not c.is_exception:
+            if c is not DYNAMIC_CLASS and (
+                    not isinstance(c, (ClassInfo, StubClass)) or not c.is_exception):
                 raise self.fail("only exception classes can be caught", node.type)
         node.exc_classes = classes                            # type: ignore[attr-defined]
         info: Optional[VarInfo] = node.info                   # type: ignore[attr-defined]
         if info is not None:
             for c in classes or [self.registry.cls("BaseException")]:
-                self.flow(Con(c) if c.is_stub else InstT(c), info.var)
+                if c is DYNAMIC_CLASS:
+                    made = self.made_by(self.expr(node.type)) if len(classes) == 1 else ANY
+                    if made is not BOTTOM or self.settling:
+                        self.flow(made if made and made is not BOTTOM else ANY, info.var)
+                else:
+                    self.flow(Con(c) if c.is_stub else InstT(c), info.var)
         self.block(node.body)
 
     def st_Raise(self, node: ast.Raise) -> None:

@@ -145,7 +145,8 @@ class FlowMixin(EmitterBase):
     @staticmethod
     def _catches_all(handler: ast.ExceptHandler) -> bool:
         classes = getattr(handler, "exc_classes", None) or []
-        return handler.type is None or any(c.is_stub and c.name == "BaseException" for c in classes)
+        return handler.type is None or any(
+            isinstance(c, StubClass) and c.name == "BaseException" for c in classes)
 
     def _handlers(self, node: ast.Try, error: str) -> None:
         opened = False
@@ -163,11 +164,12 @@ class FlowMixin(EmitterBase):
                 else:
                     self._handler_body(handler, info, used, f"{error}.exc()", start, note)
                 return
-            classes = [self.class_ref(c) for c in handler.exc_classes]
+            classes = [c if isinstance(c, ast.expr) else self.class_ref(c)
+                       for c in self._class_list(handler.type)]
             word = "} else if" if opened else "if"
             opened = True
             bound = None
-            if used and len(classes) == 1 and not info.needs_cell:
+            if used and len(classes) == 1 and not info.needs_cell and isinstance(classes[0], str):
                 kind = "auto"
                 same = slot(info.var)
                 if self.types.cpp(same) != f"py::Ref<{classes[0]}>":
@@ -175,7 +177,9 @@ class FlowMixin(EmitterBase):
                 self.vars.declared.add(info)
                 self.out.line(f"{word} ({kind} {info.cpp_name} = {error}.as<{classes[0]}>()) {{")
             else:
-                tests = " || ".join(f"{error}.is<{c}>()" for c in classes)
+                tests = " || ".join(
+                    f"{error}.is<{c}>()" if isinstance(c, str)
+                    else f"py::catches({error}, {self.value(c, ANY).code})" for c in classes)
                 self.out.line(f"{word} ({tests}) {{")
                 if used:
                     ty = slot(info.var)
@@ -478,6 +482,8 @@ class FlowMixin(EmitterBase):
                 raise self.error(f"a sequence pattern cannot match a value of type {ty!r}", node)
             tests.append(f"({subject.code}.is<py::List<py::Any>>() || "
                          f"{subject.code}.is<py::VTuple<py::Any>>())")
+        elif isinstance(ty, Con):
+            tests.append(f"!py::is_none({subject.code})")
         count = len(patterns) - (star is not None)
         tests.append(f"py::len({subject.code}) {'==' if star is None else '>='} {count}")
         elem = self.element_of(ty, node)
@@ -499,6 +505,8 @@ class FlowMixin(EmitterBase):
             tests.append(f"{subject.code}.is<py::Dict<py::Any, py::Any>>()")
         elif not self._is_dict(ty):
             raise self.error(f"a mapping pattern cannot match a value of type {ty!r}", node)
+        else:
+            tests.append(f"!py::is_none({subject.code})")
         elem = self._element_type(ty, ANY)
         for key, pattern in zip(node.keys, node.patterns):
             code = self.own(key).code

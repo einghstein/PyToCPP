@@ -294,6 +294,17 @@ class CallMixin(EmitterBase):
     def _construct_by_name(self, cls: ClassInfo, node: ast.Call) -> Optional[Ex]:
         """`Item(**data)`: the arguments are only matched to the parameters at run time,
         and any of them may be given, so every parameter is taken."""
+        method = "__new__" if cls.is_namedtuple else "__init__"
+        parts = self._whole_constructor(cls, f"{cls.name}.{method}")
+        if parts is None:
+            return None
+        signature, code, meta = parts
+        return Ex(f"py::call_bound<{signature}>({{{meta}, .method = true}}, {code}, "
+                  f"{self.args_object(node).code})", ANY)
+
+    def _whole_constructor(self, cls: ClassInfo, name: str) -> Optional[tuple[str, str, str]]:
+        """Signature, C++ function and py::FuncMeta fields of a constructor that takes
+        every parameter and knows its defaults."""
         params = cls.ctor_params()
         kinds = [p.kind for p in params]
         if set(kinds) - {"pos", "kwonly"} or kinds != sorted(kinds, reverse=True):
@@ -319,16 +330,13 @@ class CallMixin(EmitterBase):
                            f"{self._late_default(cls, p)}; }})"
                 types[i] = "py::Any"
         head = ", ".join(f"{t} {n}" for t, n in zip(types, names))
-        method = "__new__" if cls.is_namedtuple else "__init__"
-        meta = f'{{.name = "{cls.name}.{method}", .params = {{' \
-               + ", ".join(f'"{p.name}"' for p in params)
-        meta += "}" + (f", .defaults = {{{', '.join(defaults)}}}" if defaults else "")
-        meta += (f", .kwonly = {kinds.count('kwonly')}" if "kwonly" in kinds else "")
-        meta += ", .method = true}"
-        args = self.args_object(node).code
-        return Ex(f"py::call_bound<py::Ref<{self.class_ref(cls)}>({', '.join(types)})>({meta}, "
-                  f"[]({head}) {{ return py::make<{self.class_ref(cls)}>({', '.join(given)}); }}, "
-                  f"{args})", ANY)
+        meta = f'.name = "{name}"'
+        if params:
+            meta += f""", .params = {{{', '.join(f'"{p.name}"' for p in params)}}}"""
+        meta += f", .defaults = {{{', '.join(defaults)}}}" if defaults else ""
+        meta += f", .kwonly = {kinds.count('kwonly')}" if "kwonly" in kinds else ""
+        make = f"[]({head}) {{ return py::make<{self.class_ref(cls)}>({', '.join(given)}); }}"
+        return f"py::Ref<{self.class_ref(cls)}>({', '.join(types)})", make, meta
 
     def _late_default(self, cls: ClassInfo, param: ParamInfo) -> str:
         """A constructor default that is not a plain constant."""
@@ -485,6 +493,8 @@ class CallMixin(EmitterBase):
         wanted = type_of(target) if target is not None else None
         if name == "Callable" or isinstance(wanted, FuncT):
             ex = self.expr(node, wanted)
+            if not self._takes_callable(ann) and ".type" in (ex.meta or ""):
+                return self.types.convert(ex, ex.ty, explicit=True)     # {Cat: 1}.get(Cat)
             if isinstance(ex.ty, FuncT):
                 return self._with_defaults(ex, wanted)
             return ex if isinstance(ex.ty, ClassT) else self._callable_from(ex, wanted)
@@ -498,6 +508,11 @@ class CallMixin(EmitterBase):
         if ex.void or not self.types.same(ex.ty, wanted):
             return self.types.convert(ex, wanted, explicit=not ex.raw)
         return ex
+
+    @staticmethod
+    def _takes_callable(ann: Optional[ast.expr]) -> bool:
+        return ann is not None and any(isinstance(n, ast.Name) and n.id == "Callable"
+                                       for n in ast.walk(ann))
 
     def _with_defaults(self, ex: Ex, wanted: Optional[Type]) -> Ex:
         """A bare C++ function loses its default arguments: wrap it when they are needed."""
@@ -708,6 +723,17 @@ class CallMixin(EmitterBase):
         ty = self.ty(node)
         if not isinstance(ty, FuncT):
             ty = cls.as_func_type()
+        if ty is not None and isinstance(want, FuncT) and ty.least <= len(want.params) < len(ty.params):
+            ty = FuncT(ty.params[:len(want.params)], ty.ret, least=ty.least)
+        boxed = ""
+        optional = ty is not None and cls.ctor_arity()[0] < len(cls.ctor_params())
+        if not cls.is_enum and (ty is None or optional):
+            parts = self._whole_constructor(cls, cls.name)
+            if parts is not None:
+                boxed = f"py::func<{parts[0]}>({parts[1]}, " \
+                        f"{{{parts[2]}{self._class_tag(cls, node)}}})"
+                if ty is None:
+                    return Ex(boxed, ANY)
         if ty is None:
             raise self.error(f"class '{cls.name}' cannot be used as a value: its constructor "
                              "does not take plain positional parameters", node,
@@ -718,8 +744,18 @@ class CallMixin(EmitterBase):
         code = f"[]({head}) {{ return py::make<{self.class_ref(cls)}>(" \
                f"{', '.join(n for _, n in params)}); }}"
         names = ", ".join(f'"{info.name}"' for info in cls.ctor_params())
-        meta = f'{{.name = "{cls.name}"' + (f", .params = {{{names}}}}}" if names else "}")
-        return Ex(code, ty, raw=True, meta=meta)
+        meta = f'{{.name = "{cls.name}"' + (f", .params = {{{names}}}" if names else "")
+        meta += self._class_tag(cls, node)
+        if boxed:
+            meta += f", .whole = {boxed}"
+        return Ex(code, ty, raw=True, meta=meta + "}", boxed=boxed)
+
+    def _class_tag(self, cls, node: ast.expr) -> str:
+        """The part of a py::FuncMeta that makes a function a class."""
+        module = cls.module if cls.is_stub else \
+            "__main__" if cls.module.is_main else cls.module.name
+        return f", .type = &py::class_tag<{self._boxed_name(cls, node)}>" + (
+            "" if module == "__main__" else f', .module = "{module}"')
 
     def _stub_class_value(self, cls: StubClass, node: ast.expr, want: Optional[Type]) -> Ex:
         converters = {"int": "py::int_", "float": "py::float_", "bool": "py::bool_",
@@ -733,16 +769,21 @@ class CallMixin(EmitterBase):
             make = f"{self.types.cpp(result)}::make"
         elif cls.is_ref and not cls.type_params:
             make = f"py::make<{cls.cpp}>"
+        elif cls.name in ("list", "tuple", "dict", "set", "frozenset"):
+            make = f"{self._boxed_name(cls, node)}::make"
         else:
             raise self.error(f"'{cls.name}' cannot be used as a value here", node,
                              "wrap it in a lambda")
+        if not isinstance(ty, FuncT) and want is None:
+            ty = FuncT((Var(ANY),), Var(ANY))
         if count == 0:
-            return Ex(f"[] {{ return {make}(); }}", ty, raw=True)
+            return Ex(f"[] {{ return {make}(); }}", ty, raw=True,
+                      meta=f'{{.name = "{cls.name}"{self._class_tag(cls, node)}}}')
         if isinstance(ty, FuncT):
             names = [f"x{i + 1}" if count > 1 else "x" for i in range(count)]
             head = ", ".join(f"{self.types.slot(p)} {n}" for p, n in zip(ty.params, names))
             return Ex(f"[]({head}) {{ return {make}({', '.join(names)}); }}", ty, raw=True,
-                      meta=f'{{.name = "{cls.name}"}}')
+                      meta=f'{{.name = "{cls.name}"{self._class_tag(cls, node)}}}')
         return Ex(f"[](const auto& x) {{ return {make}(x); }}", ty, raw=True)
 
     def stub_value(self, stubs: list[StubFunc], node: ast.expr, want: Optional[Type]) -> Ex:

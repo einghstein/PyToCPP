@@ -1,7 +1,8 @@
 // Tuples.
 //
 //   Tuple<A, B>   tuple[A, B]: a plain value, get<0>(t), auto [a, b] = t
-//   VTuple<T>     tuple[T, ...]: a handle to an immutable array; null is None
+//   VTuple<T>     tuple[T, ...]: a handle to an immutable array; null is None.  Up to
+//                 three numbers are stored in the handle itself (it then has no get())
 //
 // Inside an Any both are a VTuple<Any>.
 #pragma once
@@ -188,41 +189,144 @@ class VTupleObj final : public Object {
   [[gnu::cold]] bool py_binop(BinOp op, const Any& other, bool reflected, Any& result) override;
 };
 
+namespace detail {
+// Where a VTuple keeps its items: up to three numbers inside the handle, anything else in a
+// VTupleObj.
+template <class T>
+inline constexpr bool small_items = std::is_trivially_copyable_v<T> && sizeof(T) <= 8;
+template <class T, bool Small = small_items<T>>
+class VTupleData {
+ public:
+  VTupleData() noexcept = default;
+  explicit VTupleData(VTupleObj<T>* p) noexcept : p_(p) {}
+  static VTupleData of(Buffer<T> items) {
+    VTupleData d(new VTupleObj<T>);
+    d.p_.get()->items = std::move(items);
+    return d;
+  }
+  bool null() const noexcept { return !p_.get(); }
+  VTupleObj<T>* object() const noexcept { return p_.get(); }
+  std::span<const T> view() const noexcept { return {p_.get()->items.data(), p_.get()->items.size()}; }
+  bool same(const VTupleData& o) const noexcept { return p_.get() == o.p_.get(); }
+
+ private:
+  Ref<VTupleObj<T>> p_;
+};
+template <class T>
+class VTupleData<T, true> {
+ public:
+  static constexpr std::size_t kMax = 3;
+  VTupleData() noexcept = default;
+  explicit VTupleData(VTupleObj<T>* p) noexcept {
+    if (!p) return;
+    p->py_incref();
+    raw_.count = kHeap;
+    std::memcpy(raw_.bytes, &p, sizeof p);
+  }
+  VTupleData(const VTupleData& o) noexcept : raw_(o.raw_) {
+    if (raw_.count == kHeap) [[unlikely]] object()->py_incref();
+  }
+  VTupleData(VTupleData&& o) noexcept : raw_(o.raw_) {
+    if (raw_.count == kHeap) [[unlikely]] o.raw_.count = kNone;
+  }
+  VTupleData& operator=(VTupleData o) noexcept {
+    std::swap(raw_, o.raw_);
+    return *this;
+  }
+  ~VTupleData() {
+    if (raw_.count == kHeap) [[unlikely]] object()->py_decref();
+  }
+  static VTupleData of(Buffer<T> items) {
+    VTupleData d;
+    if (items.size() <= kMax) {
+      d.raw_.count = static_cast<std::int64_t>(items.size());
+      std::uninitialized_copy_n(items.data(), items.size(), d.slots());
+    } else {
+      d = VTupleData(new VTupleObj<T>);
+      d.object()->items = std::move(items);
+    }
+    return d;
+  }
+  template <class... Us>
+    requires(sizeof...(Us) <= kMax)
+  PYRT_INLINE static VTupleData of_items(const Us&... us) {
+    VTupleData d;
+    d.raw_.count = sizeof...(Us);
+    [[maybe_unused]] T* p = d.slots();
+    (static_cast<void>(new (static_cast<void*>(p++)) T(us)), ...);
+    return d;
+  }
+  bool null() const noexcept { return raw_.count == kNone; }
+  std::span<const T> view() const noexcept {
+    if (raw_.count == kHeap) [[unlikely]] return {object()->items.data(), object()->items.size()};
+    return {const_cast<VTupleData*>(this)->slots(), static_cast<std::size_t>(raw_.count)};
+  }
+  bool same(const VTupleData& o) const noexcept {
+    if (raw_.count != o.raw_.count) return false;
+    const std::size_t used = raw_.count == kHeap ? sizeof(void*) : raw_.count == kNone ? 0 : static_cast<std::size_t>(raw_.count) * sizeof(T);
+    return std::memcmp(raw_.bytes, o.raw_.bytes, used) == 0;
+  }
+
+ private:
+  static constexpr std::int64_t kNone = -1, kHeap = -2;
+  struct Raw {
+    std::int64_t count = kNone;  // or kHeap: the bytes are a VTupleObj<T>*
+    alignas(8) std::byte bytes[kMax * 8] = {};
+  };
+  T* slots() noexcept { return std::launder(reinterpret_cast<T*>(raw_.bytes)); }
+  VTupleObj<T>* object() const noexcept {
+    VTupleObj<T>* p;
+    std::memcpy(&p, raw_.bytes, sizeof p);
+    return p;
+  }
+  Raw raw_;
+};
+}  // namespace detail
+
 template <class T>
 class VTuple {
+  using Data = detail::VTupleData<T>;
+  static constexpr bool kSmall = detail::small_items<T>;
+
  public:
   using value_type = T;
   using object_type = VTupleObj<T>;
+  using reference = std::conditional_t<kSmall, T, const T&>;  // a small tuple may be a temporary
   static constexpr const char* py_name = "tuple";
 
   class iterator {
    public:
     using value_type = T;
-    explicit iterator(Ref<VTupleObj<T>> t) noexcept : t_(std::move(t)) {}
-    const T& operator*() const noexcept { return t_.get()->items[i_]; }
+    explicit iterator(Data t) noexcept : t_(std::move(t)) {}
+    reference operator*() const noexcept { return t_.view()[i_]; }
     iterator& operator++() noexcept {
       ++i_;
       return *this;
     }
-    friend bool operator!=(const iterator& it, IterEnd) noexcept { return it.i_ < it.t_.get()->items.size(); }
+    friend bool operator!=(const iterator& it, IterEnd) noexcept { return it.i_ < it.t_.view().size(); }
 
    private:
-    Ref<VTupleObj<T>> t_;
+    Data t_;
     std::size_t i_ = 0;
   };
 
   VTuple() noexcept = default;
   VTuple(NoneType) noexcept {}
-  explicit VTuple(VTupleObj<T>* p) noexcept : p_(p) {}
-  VTuple(std::initializer_list<T> items) : p_(new VTupleObj<T>) {
-    p_.get()->items.reserve(items.size());
-    for (const T& x : items) p_.get()->items.push_back(x);
+  explicit VTuple(VTupleObj<T>* p) noexcept : data_(p) {}
+  VTuple(std::initializer_list<T> items) {
+    Buffer<T> out;
+    out.reserve(items.size());
+    for (const T& x : items) out.push_back(x);
+    data_ = Data::of(std::move(out));
   }
-  static VTuple make() { return VTuple(new VTupleObj<T>); }
+  static VTuple make() { return adopt({}); }
   template <class X>
   static VTuple make(X&& iterable) {
     if constexpr (std::same_as<std::remove_cvref_t<X>, VTuple>) {
-      return iterable;  // tuple(t) is t
+      iterable.items();  // tuple(None) is an error
+      return iterable;   // tuple(t) is t
+    } else if constexpr (requires { iterable.all_items([](const auto&) { return true; }); }) {
+      return of(iterable);
     } else {
       return adopt(std::move(List<T>::make(std::forward<X>(iterable)).get()->items));
     }
@@ -232,36 +336,58 @@ class VTuple {
     return make(std::forward<X>(iterable));
   }
   static VTuple adopt(Buffer<T> items) {
-    VTuple t = make();
-    t.p_.get()->items = std::move(items);
+    VTuple t;
+    t.data_ = Data::of(std::move(items));
     return t;
   }
+  template <class... Us>
+  static VTuple of(const Tuple<Us...>& t) {
+    return [&]<std::size_t... I>(std::index_sequence<I...>) __attribute__((always_inline)) {
+      if constexpr (requires { Data::of_items(to_value<T>(t.template at<I>())...); }) {
+        VTuple out;
+        out.data_ = Data::of_items(to_value<T>(t.template at<I>())...);
+        return out;
+      } else {
+        Buffer<T> out;
+        out.reserve(sizeof...(Us));
+        (out.push_back(to_value<T>(t.template at<I>())), ...);
+        return adopt(std::move(out));
+      }
+    }(std::index_sequence_for<Us...>());
+  }
 
-  VTupleObj<T>* get() const noexcept { return p_.get(); }
-  const Buffer<T>& items() const {
-    if (!p_.get()) [[unlikely]] throw_none_item("is not iterable");
-    return p_.get()->items;
+  bool null() const noexcept { return data_.null(); }
+  bool same(const VTuple& o) const noexcept { return data_.same(o.data_); }
+  VTupleObj<T>* get() const noexcept
+    requires(!kSmall)
+  {
+    return data_.object();
+  }
+  std::span<const T> view() const noexcept { return data_.view(); }  // not of a null tuple
+  std::span<const T> items() const {
+    if (null()) [[unlikely]] throw_none_item("is not iterable");
+    return view();
   }
   std::size_t size() const {
-    if (!p_.get()) [[unlikely]] throw_none_len();
-    return p_.get()->items.size();
+    if (null()) [[unlikely]] throw_none_len();
+    return view().size();
   }
   iterator begin() const {
     items();
-    return iterator(p_);
+    return iterator(data_);
   }
   IterEnd end() const noexcept { return {}; }
 
-  const T& operator[](const Int& i) const {
-    if (!p_.get()) [[unlikely]] throw_none_item("is not subscriptable");
-    const Buffer<T>& xs = p_.get()->items;
+  reference operator[](const Int& i) const {
+    if (null()) [[unlikely]] throw_none_item("is not subscriptable");
+    const std::span<const T> xs = view();
     const std::int64_t k = wrap_index(index_i64(i), static_cast<std::int64_t>(xs.size()));
     if (k < 0) [[unlikely]] throw_index_error("tuple index out of range");
     return xs[static_cast<std::size_t>(k)];
   }
   VTuple slice(const OptInt& a = None, const OptInt& b = None, const OptInt& c = None) const {
-    if (!p_.get()) [[unlikely]] throw_none_item("is not subscriptable");
-    const Buffer<T>& xs = p_.get()->items;
+    if (null()) [[unlikely]] throw_none_item("is not subscriptable");
+    const std::span<const T> xs = view();
     const SliceRange s = resolve_slice(a, b, c, static_cast<std::int64_t>(xs.size()));
     Buffer<T> out;
     out.reserve(static_cast<std::size_t>(s.count));
@@ -270,15 +396,15 @@ class VTuple {
   }
   template <class U>
   Int count(const U& value) const {
-    if (!p_.get()) [[unlikely]] throw_none_attr("count");
+    if (null()) [[unlikely]] throw_none_attr("count");
     std::int64_t n = 0;
-    for (const T& x : p_.get()->items) n += item_eq(x, value);
+    for (const T& x : view()) n += item_eq(x, value);
     return n;
   }
   template <class U>
   Int index(const U& value, const OptInt& start = None, const OptInt& stop = None) const {
-    if (!p_.get()) [[unlikely]] throw_none_attr("index");
-    const Buffer<T>& xs = p_.get()->items;
+    if (null()) [[unlikely]] throw_none_attr("index");
+    const std::span<const T> xs = view();
     const auto [a, b] = index_bounds(start, stop, static_cast<std::int64_t>(xs.size()));
     for (std::int64_t i = a; i < b; ++i) {
       if (item_eq(xs[static_cast<std::size_t>(i)], value)) return i;
@@ -287,8 +413,8 @@ class VTuple {
   }
   template <class U>
   bool contains(const U& value) const {
-    if (!p_.get()) [[unlikely]] throw_type_error("argument of type 'NoneType' is not iterable");
-    for (const T& x : p_.get()->items) {
+    if (null()) [[unlikely]] throw_type_error("argument of type 'NoneType' is not iterable");
+    for (const T& x : view()) {
       if (item_eq(x, value)) return true;
     }
     return false;
@@ -310,6 +436,10 @@ class VTuple {
   friend VTuple operator*(const Int& n, const VTuple& t) { return t.repeat(n); }
   template <class A, class B>
   static VTuple concat(const A& a, const B& b) {
+    if constexpr (requires { a.null(); })
+      if (a.null()) throw_type_error("unsupported operand type(s) for +: 'NoneType' and '" + type_name(b).to_std() + "'");
+    if constexpr (requires { b.null(); })
+      if (b.null()) throw_type_error("can only concatenate tuple (not \"NoneType\") to tuple");
     List<T> out = List<T>::make(a);
     out.extend(b);
     return adopt(std::move(out.get()->items));
@@ -317,6 +447,7 @@ class VTuple {
 
  private:
   VTuple repeat(const Int& n) const {
+    if (null()) throw_type_error("unsupported operand type(s) for *: 'NoneType' and 'int'");
     Buffer<T> out;
     const std::int64_t k = clamp_i64(n);
     if (k > 0) {
@@ -326,7 +457,7 @@ class VTuple {
     return adopt(std::move(out));
   }
 
-  Ref<VTupleObj<T>> p_;
+  Data data_;
 };
 
 // ---- Generic functions -----------------------------------------------------
@@ -341,7 +472,9 @@ Str type_name(const Tuple<Ts...>&) { return "tuple"; }
 template <class T>
 Int len(const VTuple<T>& t) { return t.size(); }
 template <class T>
-bool truthy(const VTuple<T>& t) { return t.get() && !t.get()->items.empty(); }
+bool is_none(const VTuple<T>& t) { return t.null(); }
+template <class T>
+bool truthy(const VTuple<T>& t) { return !t.null() && !t.view().empty(); }
 template <class U, class... Ts>
 bool contains(const Tuple<Ts...>& t, const U& item) { return t.contains(item); }
 template <class T, class U>
@@ -355,10 +488,11 @@ std::int64_t hash_raw(const Tuple<Ts...>& t) {
 }
 template <class T>
 std::int64_t hash_raw(const VTuple<T>& t) {
-  if (!t.get()) return hash_raw(None);
+  if (t.null()) return hash_raw(None);
   detail::TupleHash h;
-  for (const T& x : t.get()->items) h.add(hash_raw(x));
-  return h.finish(t.get()->items.size());
+  const std::span<const T> items = t.view();
+  for (const T& x : items) h.add(hash_raw(x));
+  return h.finish(items.size());
 }
 template <class... Ts>
 Int hash(const Tuple<Ts...>& t) { return hash_raw(t); }
@@ -377,18 +511,22 @@ void append_repr(std::string& out, const Tuple<Ts...>& t) {
 }
 template <class T>
 void append_repr(std::string& out, const VTuple<T>& t) {
-  if (!t.get()) {
+  if (t.null()) {
     out += "None";
     return;
   }
-  const ReprGuard guard(t.get());
-  if (guard.nested()) {
-    out += "(...)";
-    return;
+  const auto write = [&] {
+    out += '(';
+    append_items(out, t.view());
+    out += t.view().size() == 1 ? ",)" : ")";
+  };
+  if constexpr (Handle<VTuple<T>>) {
+    const ReprGuard guard(t.get());
+    if (guard.nested()) out += "(...)";
+    else write();
+  } else {
+    write();
   }
-  out += '(';
-  append_items(out, t.get()->items);
-  out += t.get()->items.size() == 1 ? ",)" : ")";
 }
 template <class... Ts>
 Str repr(const Tuple<Ts...>& t) {
@@ -426,14 +564,18 @@ bool eq(const Tuple<As...>& a, const Tuple<Bs...>& b) {
 }
 template <class A, class B>
 bool eq(const VTuple<A>& a, const VTuple<B>& b) {
-  if (!a.get() || !b.get()) return !a.get() && !b.get();
-  return static_cast<const Object*>(a.get()) == b.get() || equal_items(a.get()->items, b.get()->items);
+  if (a.null() || b.null()) return a.null() && b.null();
+  if constexpr (Handle<VTuple<A>> && Handle<VTuple<B>>)
+    if (static_cast<const Object*>(a.get()) == b.get()) return true;
+  return equal_items(a.view(), b.view());
 }
 template <class... As, class B>
 bool eq(const Tuple<As...>& a, const VTuple<B>& b) {
-  if (!b.get() || b.get()->items.size() != sizeof...(As)) return false;
+  if (b.null()) return false;
+  const std::span<const B> items = b.view();
+  if (items.size() != sizeof...(As)) return false;
   std::size_t i = 0;
-  return a.all_items([&](const auto& x) { return item_eq(x, b.get()->items[i++]); });
+  return a.all_items([&](const auto& x) { return item_eq(x, items[i++]); });
 }
 template <class A, class... Bs>
 bool eq(const VTuple<A>& a, const Tuple<Bs...>& b) { return eq(b, a); }
@@ -446,9 +588,9 @@ bool eq(const VTuple<A>& a, const Tuple<Bs...>& b) { return eq(b, a); }
   }                                                                                                      \
   template <class A, class B>                                                                            \
   bool name(const VTuple<A>& a, const VTuple<B>& b) {                                                    \
-    if (!a.get() || !b.get()) [[unlikely]] return name(Any(a), Any(b)); /* TypeError */                  \
+    if (a.null() || b.null()) [[unlikely]] return name(Any(a), Any(b)); /* TypeError */                  \
     return compare_items(                                                                                \
-        a.get()->items, b.get()->items, [](const auto& x, const auto& y) { return name(x, y); },         \
+        a.view(), b.view(), [](const auto& x, const auto& y) { return name(x, y); },         \
         [](std::size_t x, std::size_t y) { return x op y; });                                            \
   }                                                                                                      \
   template <class... As, class B>                                                                        \
@@ -469,16 +611,11 @@ PYRT_TUPLE_ORDER(ge, >=)
 template <class T, class U>
   requires(!std::same_as<T, U>)
 struct CastTraits<VTuple<T>, VTuple<U>> {
-  static VTuple<T> cast(const VTuple<U>& t) { return t.get() ? VTuple<T>::make(t) : VTuple<T>(); }
+  static VTuple<T> cast(const VTuple<U>& t) { return t.null() ? VTuple<T>() : VTuple<T>::make(t); }
 };
 template <class T, class... Us>
 struct CastTraits<VTuple<T>, Tuple<Us...>> {
-  static VTuple<T> cast(const Tuple<Us...>& t) {
-    Buffer<T> out;
-    out.reserve(sizeof...(Us));
-    t.each([&](const auto& x) { out.push_back(to_value<T>(x)); });
-    return VTuple<T>::adopt(std::move(out));
-  }
+  static VTuple<T> cast(const Tuple<Us...>& t) { return VTuple<T>::of(t); }
 };
 template <class... Ts, class... Us>
   requires(sizeof...(Ts) == sizeof...(Us) && !std::same_as<Tuple<Ts...>, Tuple<Us...>>)
@@ -496,7 +633,7 @@ struct CastTraits<Tuple<Ts...>, VTuple<U>> {
       throw_type_error("expected a tuple of " + std::to_string(sizeof...(Ts)) + " items, got " + std::to_string(t.size()));
     }
     return [&]<std::size_t... I>(std::index_sequence<I...>) {
-      return Tuple<Ts...>(to_value<Ts>(t.get()->items[I])...);
+      return Tuple<Ts...>(to_value<Ts>(t.view()[I])...);
     }(std::index_sequence_for<Ts...>());
   }
 };

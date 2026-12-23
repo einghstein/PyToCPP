@@ -217,7 +217,7 @@ class AssignMixin(EmitterBase):
             elem = self.element_of(ex.ty, target)
             ex = self.types.convert(ex, ex.ty, explicit=ex.raw)
             if star is None:
-                ex = Ex(f"{self.support('unpack')}<{len(elts)}>({ex.code})",
+                ex = Ex(f"py::unpack<{len(elts)}>({ex.code})",
                         TupleT(tuple(Var(elem) for _ in elts)))
             else:
                 after = len(elts) - star - 1

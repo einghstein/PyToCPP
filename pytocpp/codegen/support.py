@@ -26,25 +26,6 @@ inline py::Any type_of(const py::Any& x) {
     return py::Any(py::Ref<ClassValue>(new ClassValue(py::type_name(x))));
 }"""
 
-_UNPACK = """// a, b = iterable
-template <std::size_t N, class X>
-auto unpack(const X& iterable) {
-    using T = py::elem_t<const X>;
-    auto items = py::List<T>::make();
-    for (auto&& item : iterable) {
-        if (std::size_t(items.size()) == N)
-            py::throw_error<py::ValueError>(
-                "too many values to unpack (expected " + std::to_string(N) + ")");
-        items.append(item);
-    }
-    if (std::size_t(items.size()) < N)
-        py::throw_error<py::ValueError>("not enough values to unpack (expected " +
-            std::to_string(N) + ", got " + std::to_string(items.size()) + ")");
-    return [&]<std::size_t... I>(std::index_sequence<I...>) {
-        return py::Tuple<std::remove_cvref_t<decltype((void(I), std::declval<T>()))>...>{items[I]...};
-    }(std::make_index_sequence<N>());
-}"""
-
 _UNPACK_STAR = """// first, *rest, last = iterable
 template <std::size_t Before, std::size_t After, class X>
 auto unpack_star(const X& iterable) {
@@ -122,7 +103,7 @@ inline const char* intern(const py::Str& name) {
 }"""
 
 NAMESPACE = "pygen"
-HELPERS = {"type_of": _CLASS_VALUE, "unpack": _UNPACK, "unpack_star": _UNPACK_STAR,
+HELPERS = {"type_of": _CLASS_VALUE, "unpack_star": _UNPACK_STAR,
            "exit_context": _EXIT_CONTEXT, "as_plain": _AS_PLAIN,
            "intern": _INTERN}
 

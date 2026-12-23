@@ -91,7 +91,7 @@ class TypeSpeller:
         source = ex.ty
         if isinstance(source, FuncT) and ex.raw and to is ANY:
             meta = ex.meta or "{}"
-            code = f"py::func<{self.signature(source)}>({ex.code}, {meta})"
+            code = ex.boxed or f"py::func<{self.signature(source)}>({ex.code}, {meta})"
             return Ex(f"py::Any({code})" if explicit else code, ANY)
         if isinstance(source, FuncT) and isinstance(to, FuncT) and ex.raw and self._keeps_meta(ex):
             return Ex(f"py::func<{self.signature(source)}>({ex.code}, {ex.meta})", to)
@@ -111,7 +111,7 @@ class TypeSpeller:
     def _keeps_meta(self, ex: Ex) -> bool:
         """Does a py::Func need more than the callable: defaults, *args or its name?"""
         return bool(ex.meta) and (self.gen.function_names or any(
-            part in ex.meta for part in (".defaults", ".varargs", ".kwargs", ".kwonly")))
+            part in ex.meta for part in (".defaults", ".varargs", ".kwargs", ".kwonly", ".type")))
 
     def _implicit(self, source: Type, to: Type) -> bool:
         if to is ANY:

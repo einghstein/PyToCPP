@@ -78,7 +78,7 @@ class Generator:
         self.program = program
         self.options = program.options
         self.effects = EffectAnalysis()
-        self.effects.dynamic = program.dynamic_attrs
+        self.effects.dynamic = program.all_open_attrs()
         self._in_init = False
         self._callees: set[int] = set()
         registry = getattr(program, "registry", None)
@@ -132,7 +132,8 @@ class Generator:
             self.uses_asdict |= call.target == "dataclass_asdict"
             if call.target in ("getattr", "hasattr"):
                 name = getattr(node.args[1], "value", None)
-                self.method_values |= {name} if isinstance(name, str) else self.program.dynamic_attrs
+                self.method_values |= {name} if isinstance(name, str) \
+                    else self.program.all_open_attrs()
         if isinstance(node, ast.Call):
             self._callees.add(id(node.func))
         elif isinstance(node, ast.Attribute) and getattr(node, "access", "") == "dynamic" \

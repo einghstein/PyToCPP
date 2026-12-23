@@ -5,6 +5,19 @@
 
 namespace py {
 
+// A class used as a value (`kinds = [Cat, Dog]`) is a function that makes instances.
+// Its ClassTag, one per class, tells classes apart and recognises their instances.
+struct ClassTag {
+  bool (*is)(const Any& x);           // isinstance(x, C)
+  bool (*exactly)(const Any& x);      // type(x) is C
+  bool (*is_exception)();
+};
+
+// isinstance(x, classes), type(x) is c and `except classes`, for classes in variables.
+bool is_instance(const Any& x, const Any& classes);
+bool type_is(const Any& x, const Any& c);
+bool catches(const Raised& error, const Any& classes);
+
 // What a dynamic call needs to know about a function.  `params` are the names
 // of all parameters except *args and **kwargs: first the positional ones, then
 // `kwonly` keyword-only ones.  `defaults` belong to the last parameters; use
@@ -18,6 +31,9 @@ struct FuncMeta {
   bool kwargs = false;
   int kwonly = 0;
   bool method = false;                // a bound method: messages count self
+  const ClassTag* type = nullptr;     // for a class used as a value
+  const char* module = "__main__";    // where that class is defined
+  Any whole{};                        // the class with all its arguments, if this function takes fewer
 
   static Any required();
   static Any computed();  // a default that given() works out in the callable
@@ -28,6 +44,9 @@ class FuncBase : public Object {
   Str name() const;                   // __name__
   Str qualname() const;               // __qualname__
   Str py_type_name() override;
+  const ClassTag* py_class() override;
+  bool py_eq(const Any& other) override;
+  Int py_hash() override;
   Str py_repr() override;
   Any py_getattr(std::string_view name) override;
   bool py_hasattr(std::string_view name) override;

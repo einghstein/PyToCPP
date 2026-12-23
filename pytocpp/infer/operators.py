@@ -7,7 +7,7 @@ from typing import Any, Optional
 from ..model import ClassInfo, FuncInfo, OpCall
 from ..stubs import find_stub_method
 from ..types import (
-    ANY, BOOL, BOTTOM, FLOAT, INT, NONE, STR, ClassT, Con, InstT, TupleT, Type, Var,
+    ANY, BOOL, BOTTOM, FLOAT, INT, NONE, STR, ClassT, Con, FixedVar, InstT, TupleT, Type, Var,
 )
 from .classes import signature
 from .engine import REFERENCES, EngineBase
@@ -512,7 +512,10 @@ class OperatorMixin(EngineBase):
             args = base.cls.base_args(base, self.dict_cls) if self.is_con(base, "dict") else None
             if args is not None:
                 self.flow(index, args[0])
-                self.flow(value, args[1])
+                if not isinstance(args[1], FixedVar):
+                    self.flow(value, args[1])
+                elif value is FLOAT:
+                    self.error(f"a {base.cls.name} can only hold {args[1]!r} values here", node)
                 return
             found = find_stub_method(base.cls, "__setitem__")
             if found is not None and not is_slice:

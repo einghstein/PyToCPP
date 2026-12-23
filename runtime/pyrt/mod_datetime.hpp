@@ -221,6 +221,12 @@ class date : public Object {
     if (name == "weekday") return weekday();
     if (name == "isoweekday") return isoweekday();
     if (name == "toordinal") return toordinal();
+    if (name == "isocalendar" && args.pos.empty()) return Any(isocalendar());
+    if (name == "ctime" && args.pos.empty()) return ctime();
+    if (name == "replace") {
+      const BoundArgs a(name, args, {"year", "month", "day"}, 0);
+      return Any(replace(a[0], a[1], a[2]));
+    }
     return Object::py_call_method(name, args);
   }
 
@@ -355,6 +361,14 @@ class datetime : public date {
     if (name == "second") return second();
     if (name == "microsecond") return microsecond();
     return py::datetime::date::py_getattr(name);
+  }
+  [[gnu::cold]] Any py_call_method(std::string_view name, const Args& args) override {
+    if (name == "timestamp" && args.pos.empty()) return timestamp();
+    if (name == "replace") {
+      const BoundArgs a(name, args, {"year", "month", "day", "hour", "minute", "second", "microsecond"}, 0);
+      return Any(replace(a[0], a[1], a[2], a[3], a[4], a[5], a[6]));
+    }
+    return py::datetime::date::py_call_method(name, args);
   }
 
  private:

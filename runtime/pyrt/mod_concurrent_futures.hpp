@@ -70,6 +70,18 @@ class FutureObj : public Object {
   virtual Any boxed_result() = 0;
   virtual void set_boxed(const Any& value) = 0;
 
+  // An exception in a callback is reported and otherwise ignored, as in CPython.
+  template <class F, class X>
+  static void run_callback(F&& callback, const X& future) {
+    try {
+      callback();
+    } catch (const Raised& error) {
+      std::string text = "exception calling callback for " + repr(future).to_std() + "\n";
+      py::detail::append_traceback(text, *error.exc());
+      write_err(text);
+    }
+  }
+
   Str py_type_name() override { return "Future"; }
   std::string_view py_module() override { return "concurrent.futures._base"; }
   Any py_call_method(std::string_view name, const Args& args) override {
@@ -83,6 +95,11 @@ class FutureObj : public Object {
     if (name == "running") return running();
     if (name == "cancelled") return cancelled();
     if (name == "cancel") return cancel();
+    if (name == "add_done_callback") {
+      const Any fn = BoundArgs(name, args, {"fn"}, 1)[0], self(static_cast<Object*>(this));
+      on_done([fn, self] { run_callback([&] { fn.call(self); }, self); });
+      return Any();
+    }
     return Object::py_call_method(name, args);
   }
 
@@ -160,17 +177,10 @@ class Future {
   void set_exception(const Ref<E>& exception) const { p_->fail(exception); }
   bool set_running_or_notify_cancel() const { return p_->start_running(); }
 
-  // An exception in a callback is reported and otherwise ignored, as in CPython.
   template <class F>
   void add_done_callback(F callback) const {
     p_->on_done([callback = std::move(callback), future = *this]() mutable {
-      try {
-        callback(future);
-      } catch (const Raised& error) {
-        std::string text = "exception calling callback for " + repr(future).to_std() + "\n";
-        py::detail::append_traceback(text, *error.exc());
-        write_err(text);
-      }
+      FutureObj::run_callback([&] { callback(future); }, future);
     });
   }
 
@@ -324,6 +334,27 @@ class ThreadPoolExecutor : public Object {
       const Any fn = call.pos[0];
       call.pos.erase(call.pos.begin());
       return submit([fn, call = std::move(call)] { return fn.call_args(call); });
+    }
+    if (name == "map" && args.pos.size() >= 2) {
+      Args options;
+      options.kw = args.kw;
+      const BoundArgs a("map", options, {"timeout", "chunksize"}, 0);
+      if (a.has(1) && to_index(a[1]) < Int(1)) throw_error<ValueError>("chunksize must be >= 1.");
+      const Any fn = args.pos[0];
+      std::vector<Iter<Any>> sources;
+      for (std::size_t i = 1; i < args.pos.size(); ++i) sources.push_back(Iter<Any>(args.pos[i]));
+      const auto start = [&](Args call) { return submit([fn, call = std::move(call)] { return fn.call_args(call); }); };
+      std::vector<decltype(start(Args()))> futures;
+      for (bool more = true; more;) {
+        Args call;
+        for (const Iter<Any>& source : sources) {
+          Any x;
+          if (!(more = source.get()->py_step(x))) break;
+          call.pos.push_back(x);
+        }
+        if (more) futures.push_back(start(std::move(call)));
+      }
+      return Any(results(std::move(futures), sync::deadline_after(a[0])));
     }
     if (name == "shutdown") {
       const BoundArgs a("shutdown", args, {"wait", "cancel_futures"}, 0);

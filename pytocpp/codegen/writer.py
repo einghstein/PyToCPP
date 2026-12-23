@@ -32,6 +32,7 @@ class Ex:
     ``"x"`` a ``const char*``); they convert implicitly but must be wrapped where
     C++ would deduce the type.  ``void`` marks calls that return nothing.
     ``meta`` describes a raw C++ callable to dynamic callers (py::FuncMeta).
+    ``boxed`` is a class with all its optional arguments, for dynamic callers.
     """
 
     code: str
@@ -40,6 +41,7 @@ class Ex:
     raw: bool = False
     void: bool = False
     meta: str = ""
+    boxed: str = ""         # the code to use inside a py::Any, when it differs
 
     def paren(self, minimum: int) -> str:
         """The code, parenthesised when it binds looser than ``minimum``."""

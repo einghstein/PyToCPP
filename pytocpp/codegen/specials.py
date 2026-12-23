@@ -4,6 +4,7 @@ from __future__ import annotations
 import ast
 from typing import Optional
 
+from ..infer.exprs import module_docstring
 from ..model import CallInfo, ClassInfo, FuncInfo, Special, StubClass
 from ..types import (ANY, BOOL, FLOAT, INT, NONE, STR, ClassT, Con, FuncT, InstT, TupleT, Type, Var)
 from .base import EmitterBase
@@ -21,6 +22,9 @@ class SpecialMixin(EmitterBase):
             return Ex(string_literal(name), STR, raw=True)
         if sym.name == "__file__":
             return Ex(string_literal(self.module.path), STR, raw=True)
+        if sym.name == "__doc__":
+            text = module_docstring(self.module.tree)
+            return Ex("py::None", NONE) if text is None else Ex(string_literal(text), STR, raw=True)
         if sym.name == "__debug__":
             return Ex("true", BOOL)
         if sym.name == "print":
@@ -114,11 +118,13 @@ class SpecialMixin(EmitterBase):
         if isinstance(sym, Special) and sym.name in ("Callable", "Iterable", "Sequence", "Mapping",
                                                      "Hashable", "Sized", "Number"):
             return [sym]
-        raise self.error("isinstance() needs classes that are known when translating", spec)
+        return [spec]                       # a variable that holds a class or several
 
     def instance_test(self, subject: Ex, cls, node: ast.AST) -> Ex:
         """isinstance(subject, cls) as C++."""
         ty = subject.ty
+        if isinstance(cls, ast.expr):
+            return Ex(f"py::is_instance({subject.code}, {self.value(cls, ANY).code})", BOOL)
         not_none = Ex(f"!py::is_none({subject.code})", BOOL, 15)
         if cls is None:
             return Ex(f"py::is_none({subject.code})", BOOL)
@@ -204,6 +210,11 @@ class SpecialMixin(EmitterBase):
                 if len(same) + sym.is_stub > 1:
                     raise self.error(f"there are several classes called '{sym.name}'", node)
                 sides.append(string_literal(sym.name))
+            elif isinstance(self.ty(node), FuncT) or self.ty(node) is ANY:
+                other = subjects[0] or subjects[1]
+                pair = [self.own(other).code, self.value(node, ANY).code]
+                negated = "!" if isinstance(op, (ast.IsNot, ast.NotEq)) else ""
+                return Ex(f"{negated}py::type_is({', '.join(pair)})", BOOL, 15)
             else:
                 raise self.error("types can only be compared with classes or type(x)", node)
         sign = "!=" if isinstance(op, (ast.IsNot, ast.NotEq)) else "=="
@@ -401,7 +412,7 @@ class SpecialMixin(EmitterBase):
         items = self.expr(node.args[0])
         items = self.types.convert(items, items.ty, explicit=items.raw)
         count = len(cls.dataclass_fields)
-        source = self.temp(Ex(f"{self.support('unpack')}<{count}>({items.code})", ANY))
+        source = self.temp(Ex(f"py::unpack<{count}>({items.code})", ANY))
         elem = self.element_of(items.ty, node)
         args = [self.types.convert(Ex(f"py::get<{i}>({source.code})", slot(elem)), p.info.var).code
                 for i, p in enumerate(cls.dataclass_fields)]

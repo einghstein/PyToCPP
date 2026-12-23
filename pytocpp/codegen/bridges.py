@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from ..model import ClassInfo, FuncInfo
+from ..stubs import is_callable
 from ..types import ANY, BOOL, FLOAT, INT, NONE, STR, Con, InstT, Type, Var, type_of
 from .base import EmitterBase
 from .cpptypes import slot
@@ -304,11 +305,18 @@ class BridgeMixin(EmitterBase):
 
     # -- attributes by name ------------------------------------------------
     def _dynamic_names(self, cls: ClassInfo, out: list[Bridge]) -> None:
-        attrs = self.gen.program.dynamic_attrs
+        attrs = self.gen.program.attrs_of(cls)
         methods = self.gen.program.dynamic_methods
         reads: list[tuple[str, str]] = []
         writes: list[str] = []
+        not_callable: list[str] = []            # x.items(), where x.items is a dict
         for name, info in sorted(cls.fields.items()):
+            if name in methods - attrs:
+                if is_callable(info.var):
+                    reads.append((name, mine(info.cpp_name)))
+                else:
+                    not_callable.append(f'if (name == "{name}") return '
+                                        f"py::Any({mine(info.cpp_name)}).call_args(args);")
             if name in attrs:
                 reads.append((name, mine(info.cpp_name)))
                 if cls.is_namedtuple:
@@ -324,7 +332,7 @@ class BridgeMixin(EmitterBase):
                            f"{self.types.convert(Ex('value', ANY), info.var).code};",
                            "    return;", "}"]
         for name, prop in sorted(cls.properties.items()):
-            if name in attrs:
+            if name in attrs | methods:
                 getter = self._result(prop.getter, "")
                 reads.append((name, self.types.convert(getter, ANY).code))
                 if prop.setter is not None:
@@ -332,7 +340,9 @@ class BridgeMixin(EmitterBase):
                     writes += [f'if (name == "{name}") {{',
                                f"    {mine(prop.setter.cpp_name)}({value.code});", "    return;", "}"]
         for name, info in sorted(cls.class_attrs.items()):
-            if name in attrs and name not in cls.fields and not cls.is_enum:
+            if name in methods - attrs and not is_callable(info.var):
+                continue
+            if name in attrs | methods and name not in cls.fields and not cls.is_enum:
                 reads.append((name, mine(info.cpp_name)))
         if cls.is_dataclass and self.gen.uses_asdict:
             reads.append(("__asdict__", self.record_dict(
@@ -357,6 +367,7 @@ class BridgeMixin(EmitterBase):
         calls = [f'if (name == "{n}") return {self._bound_call(f)};'
                  for n, f in sorted(cls.methods.items()) if n in methods
                  and f.kind in ("method", "staticmethod", "classmethod")]
+        calls += not_callable
         if cls.is_namedtuple:
             calls += self._namedtuple_calls(cls, methods)
         if calls:

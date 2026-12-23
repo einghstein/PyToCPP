@@ -110,6 +110,21 @@ def common_decorator(func: FuncInfo, d: ast.expr, scope: Scope, lookup: Lookup) 
 
 
 # --------------------------------------------------------------------------
+def _split_unpacking(stmt: ast.stmt) -> list[ast.stmt]:
+    """``a, b = x, y`` in a class body as two assignments, when the order cannot matter."""
+    if not (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], (ast.Tuple, ast.List))
+            and isinstance(stmt.value, (ast.Tuple, ast.List))):
+        return [stmt]
+    targets, values = stmt.targets[0].elts, stmt.value.elts
+    names = {t.id for t in targets if isinstance(t, ast.Name)}
+    if len(names) != len(values) or len(targets) != len(values) \
+            or any(isinstance(v, ast.Starred) for v in values) \
+            or any(isinstance(n, ast.Name) and n.id in names for n in ast.walk(stmt.value)):
+        return [stmt]
+    return [ast.copy_location(ast.Assign([t], v), stmt) for t, v in zip(targets, values)]
+
+
 class ClassBuilder:
     def __init__(self, lookup: Lookup, declarer: Declarer):
         self.lookup = lookup
@@ -224,6 +239,7 @@ class ClassBuilder:
     # -- class body ----------------------------------------------------------
     def _body(self, cls: ClassInfo) -> None:
         body = cls.node.body
+        body[:] = [part for stmt in body for part in _split_unpacking(stmt)]
         i = 0
         while i < len(body):
             stmt = body[i]

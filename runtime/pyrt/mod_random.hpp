@@ -387,6 +387,26 @@ class Random final : public Object {
       const BoundArgs a(name, args, {"population", "k"}, 2);
       return Any(sample(a[0], to_index(a[1])));
     }
+    if (name == "choices") {
+      const BoundArgs a(name, args, {"population", "weights", "cum_weights", "k"}, 1);
+      if (args.pos.size() > 2) throw_type_error("Random.choices() takes from 2 to 3 positional arguments");
+      return Any(choices(a[0], a[1], a[2], a.has(3) ? to_index(a[3]) : Int(1)));
+    }
+    if (name == "getstate" && args.pos.empty()) return getstate();
+    if (name == "setstate") return setstate(BoundArgs(name, args, {"state"}, 1)[0]), None;
+    if (name == "triangular") {
+      const BoundArgs a(name, args, {"low", "high", "mode"}, 0);
+      return triangular(a.get<double>(0, 0.0), a.get<double>(1, 1.0), a.has(2) ? a[2] : Any());
+    }
+    if (name == "expovariate") return expovariate(BoundArgs(name, args, {"lambd"}, 0).get<double>(0, 1.0));
+    if (name == "gammavariate" || name == "betavariate") {
+      const BoundArgs a(name, args, {"alpha", "beta"}, 2);
+      return name == "gammavariate" ? gammavariate(a.get<double>(0), a.get<double>(1)) : betavariate(a.get<double>(0), a.get<double>(1));
+    }
+    if (name == "lognormvariate") {
+      const BoundArgs a(name, args, {"mu", "sigma"}, 0);
+      return lognormvariate(a.get<double>(0, 0.0), a.get<double>(1, 1.0));
+    }
     if (name == "gauss" || name == "normalvariate") {
       const BoundArgs a(name, args, {"mu", "sigma"}, 0);
       const double mu = a.get<double>(0, 0.0), sigma = a.get<double>(1, 1.0);

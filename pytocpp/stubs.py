@@ -8,7 +8,9 @@ from typing import Optional, Union
 from .errors import TranslateError
 from .model import Special, StubClass, StubFunc, StubModule, StubParam
 from .names import cpp_ident
-from .types import ANY, BOOL, Con, FLOAT, INT, NONE, STR, Type, Var
+from .types import (
+    ANY, BOOL, FLOAT, INT, NONE, STR, Con, FixedVar, FuncT, InstT, Type, TypeLike, Var, type_of,
+)
 
 STUB_DIR = Path(__file__).resolve().parent / "stubs"
 
@@ -110,7 +112,7 @@ def _base_slot(expr: ast.expr, env: dict[str, Var]) -> Var:
     if isinstance(expr, ast.Name) and expr.id in env:
         return env[expr.id]
     if isinstance(expr, ast.Name) and expr.id in _SCALARS:
-        return Var(_SCALARS[expr.id])
+        return FixedVar(_SCALARS[expr.id])
     return Var(ANY)
 
 
@@ -295,6 +297,16 @@ def _type_vars(node: Union[ast.AST], scope: dict[str, StubClass]) -> tuple[str, 
             if isinstance(n, ast.Name) and is_type_var(n.id) and n.id not in scope and n.id not in out:
                 out.append(n.id)
     return tuple(out)
+
+
+def is_callable(t: TypeLike) -> bool:
+    """Can a value of this type be called?"""
+    t = type_of(t)
+    if isinstance(t, InstT):
+        return t.cls.find_method("__call__") is not None
+    if isinstance(t, Con):
+        return find_stub_method(t.cls, "__call__") is not None
+    return t is ANY or isinstance(t, FuncT)
 
 
 def find_stub_method(cls: StubClass, name: str) -> Optional[tuple[StubClass, list[StubFunc]]]:

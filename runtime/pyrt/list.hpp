@@ -368,6 +368,8 @@ class List {
       xs.reserve(xs.size() + n);  // ys may be xs: index afresh below
       for (std::size_t i = 0; i < n; ++i) xs.push_back(to_value<T>(ys[i]));
     } else {
+      if constexpr (Nullable<std::remove_cvref_t<X>>)
+        if (is_none(iterable)) throw_none_item("is not iterable");
       if constexpr (requires { iterable.size(); }) xs.reserve(xs.size() + static_cast<std::size_t>(iterable.size()));
       auto source = cursor(std::forward<X>(iterable));
       typename decltype(source)::value_type item{};
@@ -562,9 +564,9 @@ bool contains(const List<T>& xs, const U& item) {
   return xs.contains(item);
 }
 
-// Elementwise comparison of two arrays, for list and VTuple.
+// Elementwise comparison of two arrays, for list (Buffer) and VTuple (std::span).
 template <class A, class B>
-bool equal_items(const Buffer<A>& a, const Buffer<B>& b) {
+bool equal_items(const A& a, const B& b) {
   if (a.size() != b.size()) return false;
   for (std::size_t i = 0; i < a.size() && i < b.size(); ++i) {
     if (!item_eq(a[i], b[i])) return false;
@@ -573,14 +575,14 @@ bool equal_items(const Buffer<A>& a, const Buffer<B>& b) {
 }
 // Applies `less` to the first differing pair, or `sizes` to the lengths.
 template <class A, class B, class Items, class Sizes>
-bool compare_items(const Buffer<A>& a, const Buffer<B>& b, Items items, Sizes sizes) {
+bool compare_items(const A& a, const B& b, Items items, Sizes sizes) {
   for (std::size_t i = 0; i < a.size() && i < b.size(); ++i) {
     if (!item_eq(a[i], b[i])) return items(a[i], b[i]);
   }
   return sizes(a.size(), b.size());
 }
-template <class T>
-void append_items(std::string& out, const Buffer<T>& items) {
+template <class Items>
+void append_items(std::string& out, const Items& items) {
   for (std::size_t i = 0; i < items.size(); ++i) {
     if (i) out += ", ";
     append_repr(out, items[i]);

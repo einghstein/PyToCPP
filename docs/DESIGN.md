@@ -204,7 +204,7 @@ nodes (plain attributes):
 | `ClassDef` | `.cls`: `ClassInfo` |
 | comprehensions | `.scope`: `dict[str, VarInfo]` of its loop variables |
 | `With` items | `.enter_ty`, `.managers`: how enter/exit are called |
-| `ExceptHandler` | `.exc_classes`: list of ClassInfo/StubClass; `.info`: VarInfo of the name |
+| `ExceptHandler` | `.exc_classes`: list of ClassInfo/StubClass/`DYNAMIC_CLASS`; `.info`: VarInfo of the name |
 | `If`, `IfExp`, `While` | `.const`: `True`/`False` when statically decided (`__name__ == "__main__"`, `TYPE_CHECKING`), else `None` |
 
 A slot's C++ type comes from its Var; an expression's from `.ty`. **Codegen compares
@@ -218,6 +218,26 @@ Dynamic access on Any by name: arguments flow into every user method of that nam
 ANY), and that method's result / that field flows to ANY, so its containers widen.
 Classmethods using `cls` that are called through a subclass are cloned into it.
 Attributes missing on a base class but present in subclasses are accessed dynamically.
+
+A class held in a variable (`kinds = [Cat, Dog]`) is a `py::Func` that makes instances. Its
+`FuncMeta::type` points to the one `py::class_tag<T>` of that class, which decides `is`, `==`,
+hashing, `isinstance(x, kinds)` (`py::is_instance`), `type(x) is c` (`py::type_is`) and
+`except errors` (`py::catches`). Inside a `py::Any` such a function takes all constructor
+arguments with their defaults (`Ex.boxed`, `FuncT.rest`); as a typed `py::Func` it takes a fixed
+number. `getattr`/`setattr` with a variable name open only the attributes of classes the object
+can belong to (`Program.open_attrs`), and only the listed names when the variable comes from a
+loop over string constants (`EngineBase.constant_loops`) or was tested with
+`if name in ("x", "y")` (`one_of`). `setattr` lets the type of its value flow into those fields.
+Classes with optional arguments join with shorter signatures (`FuncT.least`); a call with more
+arguments than the joined signature goes through `FuncMeta::whole`, the full constructor.
+`x.items()` on an Any registers `items` in `Program.dynamic_methods` only, so fields of that
+name stay typed unless they can be called; `py_call_method` then raises Python's TypeError.
+A tuple that can also be None is a `py::VTuple<T>` if all its items have one type, else an Any.
+Up to three numbers are stored inside the `VTuple` (`VTupleData`), without the heap; such a type
+is `Nullable` but no `Handle`. Tuples have no identity, so `is` between two of them is refused.
+
+Closing a generator destroys its frame. Only a `yield` inside `try` or `with` (emitted as
+`co_yield py::in_try(x)`) gets GeneratorExit thrown into it, because C++ exceptions are slow.
 Functions never called keep annotation seeds, everything else ANY.
 
 `CallInfo.kind == 'special'` names: `print isinstance issubclass type super hasattr getattr

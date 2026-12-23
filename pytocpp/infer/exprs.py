@@ -22,6 +22,15 @@ _CONSTANTS = {int: INT, float: FLOAT, bool: BOOL, str: STR, type(None): NONE}
 _CLASS_NAMES = ("__name__", "__qualname__")
 
 
+def module_docstring(tree: ast.Module) -> Optional[str]:
+    """``__doc__`` as Python shows it: the compiler removes common indentation."""
+    if ast.get_docstring(tree, clean=False) is None:
+        return None
+    names: dict[str, Any] = {}
+    exec(compile(ast.Module(tree.body[:1], []), "<docstring>", "exec"), names)
+    return names["__doc__"]
+
+
 class ExprMixin(OperatorMixin):
     # -- entry points --------------------------------------------------------
     def ref(self, node: ast.expr) -> Type:
@@ -198,6 +207,8 @@ class ExprMixin(OperatorMixin):
         if isinstance(sym, Special):
             if sym.name in ("__name__", "__file__"):
                 return STR
+            if sym.name == "__doc__":
+                return NONE if module_docstring(self.module.tree) is None else STR
             if sym.name == "NotImplemented":
                 return ANY
             if sym.name == "__debug__":
@@ -295,6 +306,7 @@ class ExprMixin(OperatorMixin):
 
     def iterate(self, holder: Any, iterable: ast.expr, target: ast.expr) -> None:
         """`for target in iterable` of a loop or comprehension."""
+        self._constant_names(iterable, target)
         t = self.ref(iterable)
         if isinstance(t, REFERENCES) and not (isinstance(t, ClassT) and not t.cls.is_stub
                                               and t.cls.is_enum):
@@ -303,6 +315,20 @@ class ExprMixin(OperatorMixin):
         self.flow(self.elem_of(t, holder), slot)
         holder.elem_ty = slot
         self.assign(target, slot.type)
+
+    def _constant_names(self, iterable: ast.expr, target: ast.expr) -> None:
+        """`for name in ("x", "y")`: remember what ``name`` can be, for getattr and setattr."""
+        if not isinstance(iterable, (ast.Tuple, ast.List, ast.Set)):
+            return
+        rows = [e.elts if isinstance(target, ast.Tuple) and isinstance(e, ast.Tuple) else [e]
+                for e in iterable.elts]
+        for i, t in enumerate(target.elts if isinstance(target, ast.Tuple) else [target]):
+            info = getattr(t, "sym", None)
+            values = [row[i].value if i < len(row) and isinstance(row[i], ast.Constant) else None
+                      for row in rows]
+            if isinstance(info, VarInfo) and info.assign_count == 1 \
+                    and all(isinstance(v, str) for v in values):
+                self.constant_loops[info] = frozenset(values)
 
     def _comprehension(self, node: Any, cls: StubClass) -> Type:
         result = self.con(node, "display", cls)
@@ -486,8 +512,10 @@ class ExprMixin(OperatorMixin):
         """Decided at run time, by name."""
         self.access(node, "dynamic", None)
         self.box(base)
-        if name not in self.program.dynamic_attrs:
-            self.program.dynamic_attrs.add(name)
+        used = self.program.dynamic_methods if getattr(node, "called", False) \
+            else self.program.dynamic_attrs
+        if name not in used:
+            used.add(name)
             self.solver.changed = True
         return ANY
 

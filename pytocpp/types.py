@@ -83,11 +83,14 @@ class TupleT(Type):
 class FuncT(Type):
     """A callable value with a fixed positional signature (py::Func<R(A...)>)."""
 
-    __slots__ = ("params", "ret")
+    __slots__ = ("params", "ret", "rest", "least")
 
-    def __init__(self, params: tuple["Var", ...], ret: "Var"):
+    def __init__(self, params: tuple["Var", ...], ret: "Var", rest: tuple["Var", ...] = (),
+                 least: Optional[int] = None):
         self.params = tuple(params)
         self.ret = ret
+        self.rest = rest        # more parameters, which only dynamic calls can reach
+        self.least = len(self.params) if least is None else least   # a class may take fewer
 
     def __repr__(self) -> str:
         return f"({', '.join(map(show, self.params))}) -> {show(self.ret)}"
@@ -155,6 +158,13 @@ class Var:
 
     def __repr__(self) -> str:
         return show(self)
+
+
+class FixedVar(Var):
+    """What a runtime class prescribes, like the counts of a Counter: stored values are
+    converted to it."""
+
+    __slots__ = ()
 
 
 TypeLike = Union[Type, Var]
@@ -273,7 +283,7 @@ class Solver:
             for v in t.elems:
                 self.widen_inner(v)
         elif isinstance(t, FuncT):
-            for v in t.params:
+            for v in (*t.params, *t.rest):
                 if v.type is not ANY:
                     self.set_any(v)
             self.widen_inner(t.ret)
@@ -311,9 +321,9 @@ class Solver:
         if a is ANY or b is ANY:
             return ANY
         if a is NONE:
-            return b if nullable(b) else ANY
+            return b if nullable(b) else self._optional_tuple(b)
         if b is NONE:
-            return a if nullable(a) else ANY
+            return a if nullable(a) else self._optional_tuple(a)
         if isinstance(a, Prim) or isinstance(b, Prim):
             if self.fast_float and {a, b} == {INT, FLOAT}:
                 return FLOAT
@@ -336,17 +346,36 @@ class Solver:
                 self.unify(x, y)
             return a
         if isinstance(a, FuncT) and isinstance(b, FuncT):
-            if len(a.params) != len(b.params):
+            count = min(len(a.params), len(b.params))
+            least = max(a.least, b.least)
+            if least > count:
                 return ANY
             for x, y in zip(a.params, b.params):
                 self.unify(x, y)
             self.unify(a.ret, b.ret)
-            return a
+            rest = list(a.rest)
+            for v in (*a.params[count:], *b.params[count:], *b.rest):
+                if all(v.find() is not w.find() for w in rest):
+                    rest.append(v)
+            if len(a.params) == count and len(rest) == len(a.rest) and least == a.least:
+                return a
+            return FuncT(a.params[:count], a.ret, tuple(rest), least)
         if isinstance(a, (Con, InstT)) and isinstance(b, (Con, InstT)):
             return self._join_classes(a, b)
         return ANY
 
     var_tuple_class: PyAny = None  # set by the stub loader: StubClass "tuple"
+
+    def _optional_tuple(self, t: Type) -> Type:
+        """``(x, y)`` or None: py::VTuple<T> can be null, if the items have one type."""
+        if not isinstance(t, TupleT) or not t.elems:
+            return ANY
+        known = [e.type for e in t.elems if e.type is not BOTTOM]
+        if any(k is NONE or not _same(k, known[0]) for k in known):
+            return ANY
+        for e in t.elems[1:]:
+            self.unify(t.elems[0], e)
+        return Con(self.var_tuple_class, (t.elems[0],))
 
     def _to_var_tuple(self, a: TupleT, b: TupleT) -> Type:
         elems = a.elems + b.elems
@@ -423,6 +452,7 @@ def _same(a: Type, b: Type) -> bool:
             len(a.params) == len(b.params)
             and all(x.find() is y.find() for x, y in zip(a.params, b.params))
             and a.ret.find() is b.ret.find()
+            and (len(a.rest), a.least) == (len(b.rest), b.least)
         )
     if isinstance(a, (InstT, ClassT)):
         return a.cls is b.cls

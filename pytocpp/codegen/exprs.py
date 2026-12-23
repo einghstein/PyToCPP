@@ -416,8 +416,15 @@ class ExpressionMixin(EmitterBase):
                 ex = Ex(f"py::is_none({other.code})", BOOL)
                 break
         else:
+            if self.is_tuple(a.ty) and self.is_tuple(b.ty):
+                raise self.error("`is` between tuples is not supported: in C++ they are plain values "
+                                 "without an identity", left, "compare them with `==`")
             ex = Ex(f"py::is_({a.code}, {b.code})", BOOL)
         return self.negate(ex) if isinstance(op, ast.IsNot) else ex
+
+    @staticmethod
+    def is_tuple(t: Type) -> bool:
+        return isinstance(t, TupleT) or isinstance(t, Con) and t.cls.name == "tuple"
 
     def _membership(self, item: ast.expr, container: ast.expr, call, node: ast.AST,
                     done: Optional[tuple[Ex, Ex]]) -> Ex:
@@ -845,10 +852,23 @@ class ExpressionMixin(EmitterBase):
         value = Ex("py::None", NONE)
         if node.value is not None:
             value = self.value(node.value, self.func.yield_var)
+        if self._in_try(node):
+            return Ex(f"co_yield py::in_try({value.code})", ANY, P_ASSIGN)
         return Ex(f"co_yield {value.paren(P_ASSIGN)}", ANY, P_ASSIGN)
+
+    def _in_try(self, node: ast.expr) -> bool:
+        """Is this yield inside a `try` or `with` of the generator?"""
+        body = self.func.node
+        if not hasattr(body, "guarded_yields"):
+            body.guarded_yields = {y for stmt in ast.walk(body)
+                                   if isinstance(stmt, (ast.Try, ast.TryStar, ast.With))
+                                   for y in ast.walk(stmt)
+                                   if isinstance(y, (ast.Yield, ast.YieldFrom))}
+        return node in body.guarded_yields
 
     def _x_YieldFrom(self, node: ast.YieldFrom, want: Optional[Type]) -> Ex:
         source = self.own(node.value).code
         if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
             source = f"py::Str({source})"
-        return Ex(f"co_await py::yield_from({source})", ANY, P_UNARY)
+        guard = ", /*in_try=*/true" if self._in_try(node) else ""
+        return Ex(f"co_await py::yield_from({source}{guard})", ANY, P_UNARY)

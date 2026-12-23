@@ -5,10 +5,12 @@ import ast
 from typing import Any, Optional
 
 from ..model import (
-    BoundArg, CallInfo, ClassInfo, FuncInfo, ParamInfo, PropertyInfo, StubClass, VarInfo,
+    DYNAMIC_CLASS, BoundArg, CallInfo, ClassInfo, FuncInfo, ParamInfo, PropertyInfo, StubClass,
+    VarInfo,
 )
 from ..types import (
     ANY, BOOL, BOTTOM, INT, NONE, STR, ClassT, Con, FuncT, InstT, TupleT, Type, Var,
+    type_of,
 )
 from .engine import REFERENCES, FuncRef, SpecialRef, StubRef
 from .patterns import PAny
@@ -35,6 +37,7 @@ class CallMixin(StubCallMixin):
         self.expand_stars(node)
         if isinstance(node.func, ast.Attribute) and node.func.attr in _DIRECT_DUNDERS:
             self.direct_dunder(node, node.func)
+        node.func.called = True                               # type: ignore[attr-defined]
         callee = self.ref(node.func)
         if isinstance(callee, FuncRef):
             return self.call_function(node, callee)
@@ -556,7 +559,10 @@ class CallMixin(StubCallMixin):
         return NONE
 
     def class_operand(self, node: ast.expr) -> list[Any]:
-        """The classes named by the second argument of isinstance / except."""
+        """The classes named by the second argument of isinstance / except.
+
+        DYNAMIC_CLASS stands for a variable that holds a class or a tuple of classes.
+        """
         if isinstance(node, ast.Tuple):
             out = [c for e in node.elts for c in self.class_operand(e)]
             node.ty = ANY                                     # type: ignore[attr-defined]
@@ -573,12 +579,29 @@ class CallMixin(StubCallMixin):
             return [t.cls]
         if isinstance(t, SpecialRef):
             return [t.special]
+        if t is ANY or t is BOTTOM or self.made_by(t) is not None:
+            return [DYNAMIC_CLASS]
         raise self.fail(f"'{ast.unparse(node)}' is not a class known to the translator", node)
+
+    def made_by(self, t: Type) -> Optional[Type]:
+        """What the classes in a variable of type ``t`` make; None if ``t`` holds no classes."""
+        if t is ANY or t is BOTTOM:
+            return t
+        if isinstance(t, FuncT):
+            return type_of(t.ret)
+        items = t.items if isinstance(t, TupleT) else t.args \
+            if isinstance(t, Con) and t.cls.name == "tuple" else ()
+        made = [self.made_by(type_of(item)) for item in items]
+        if not made or None in made:
+            return None
+        return made[0] if len(made) == 1 else BOTTOM if BOTTOM in made else ANY
 
     def s_isinstance(self, node: ast.Call) -> Type:
         self._plain(node, (2,))
         self.comparable(node.args[0])
         node.classes = self.class_operand(node.args[1])       # type: ignore[attr-defined]
+        if DYNAMIC_CLASS in node.classes:                     # type: ignore[attr-defined]
+            self.box(self.expr(node.args[0]))
         return BOOL
 
     def s_issubclass(self, node: ast.Call) -> Type:
@@ -597,49 +620,66 @@ class CallMixin(StubCallMixin):
         self.expr(node.args[0])
         return BOOL
 
-    def _attribute_name(self, node: ast.Call) -> Optional[str]:
+    def _attribute_names(self, node: ast.Call) -> Optional[frozenset[str]]:
+        """The names getattr / setattr can be called with; None if they are unknown."""
         name = node.args[1]
         self.expr(name)
-        return name.value if isinstance(name, ast.Constant) and isinstance(name.value, str) else None
+        if isinstance(name, ast.Constant) and isinstance(name.value, str):
+            return frozenset({name.value})
+        info = getattr(name, "sym", None)
+        if not isinstance(info, VarInfo):
+            return None
+        return self.one_of.get(info) or self.constant_loops.get(info)
 
-    def _open_attributes(self, t: Type, name: Optional[str], write: bool) -> None:
-        """getattr / setattr with a name: that attribute is reached dynamically."""
+    def _open_attributes(self, t: Type, only: Optional[frozenset[str]],
+                         value: Optional[Type] = None) -> None:
+        """getattr / setattr: these attributes, or all of them, are reached dynamically."""
+        if self.pending(t):
+            return
         self.box(t)
-        if name is not None:
-            names = {name}
-        else:
-            names = set()
-            for cls in self.program.classes:
-                names |= {*cls.fields, *cls.properties, *cls.class_attrs}
-                names |= {n for n in cls.methods if not n.startswith("__")}
-        fresh = names - self.program.dynamic_attrs
-        if write:
-            fresh |= names - self.dynamic_writes
-            self.dynamic_writes |= names
-        self.program.dynamic_attrs |= names
-        if fresh:
-            self.solver.changed = True
+        for cls in self.program.classes:
+            if isinstance(t, (InstT, Con)):                   # x is a t: only its relatives
+                if t.cls not in cls.mro and cls not in getattr(t.cls, "mro", ()):
+                    continue
+            elif t is not ANY:
+                continue
+            names = set(only) if only is not None else {
+                *cls.fields, *cls.properties, *cls.class_attrs,
+                *(n for n in cls.methods if not n.startswith("__"))}
+            known = self.program.open_attrs.setdefault(cls, set())
+            if not names <= known:
+                known |= names
+                self.solver.changed = True
+            if value is not None and not self.pending(value):
+                for name in names:
+                    for table in (cls.fields, cls.class_attrs):
+                        if name in table:
+                            self.flow(value, table[name].var)
+                    prop = cls.properties.get(name)
+                    if prop is not None and prop.setter is not None:
+                        self.flow(value, prop.setter.params[0].info.var)
 
     def s_getattr(self, node: ast.Call) -> Type:
         self._plain(node, (2, 3))
         t = self.expr(node.args[0])
-        name = self._attribute_name(node)
+        names = self._attribute_names(node)
         if len(node.args) == 3:
             self.box(self.expr(node.args[2]))
-        self._open_attributes(t, name, False)
+        self._open_attributes(t, names)
         return ANY
 
     def s_hasattr(self, node: ast.Call) -> Type:
         self._plain(node, (2,))
         t = self.expr(node.args[0])
-        self._open_attributes(t, self._attribute_name(node), False)
+        self._open_attributes(t, self._attribute_names(node))
         return BOOL
 
     def s_setattr(self, node: ast.Call) -> Type:
         self._plain(node, (3,))
         t = self.expr(node.args[0])
-        self.box(self.expr(node.args[2]))
-        self._open_attributes(t, self._attribute_name(node), True)
+        value = self.expr(node.args[2])
+        self.box(value)
+        self._open_attributes(t, self._attribute_names(node), value)
         return NONE
 
     def s_exit(self, node: ast.Call) -> Type:

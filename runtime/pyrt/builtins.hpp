@@ -452,4 +452,51 @@ PYRT_MIN_MAX(min, Less)
 PYRT_MIN_MAX(max, Greater)
 #undef PYRT_MIN_MAX
 
+// ---- a, b = iterable ---------------------------------------------------------------------------
+namespace detail {
+[[noreturn]] PYRT_COLD inline void unpack_failed(std::size_t wanted, std::size_t got) {
+  const std::string expected = "values to unpack (expected " + std::to_string(wanted);
+  throw_value_error(got > wanted ? "too many " + expected + ")" : "not enough " + expected + ", got " + std::to_string(got) + ")");
+}
+[[noreturn]] PYRT_COLD inline void cannot_unpack(const Any& x) {
+  throw_type_error("cannot unpack non-iterable " + type_name(x).to_std() + " object");
+}
+template <class T, std::size_t N, class Items>
+auto first_items(const Items& items) {
+  return [&]<std::size_t... I>(std::index_sequence<I...>) {
+    return Tuple<std::remove_cvref_t<decltype((void(I), std::declval<T>()))>...>{T(items[I])...};
+  }(std::make_index_sequence<N>());
+}
+template <class T, std::size_t N, class Items>
+auto exactly(const Items& items) {
+  if (items.size() != N) unpack_failed(N, items.size());
+  return first_items<T, N>(items);
+}
+}  // namespace detail
+template <std::size_t N, class X>
+auto unpack(const X& iterable) {
+  using T = std::remove_cvref_t<elem_t<const X>>;
+  if constexpr (Nullable<X>)
+    if (is_none(iterable)) detail::cannot_unpack(None);
+  if constexpr (std::same_as<X, List<T>>) {
+    return detail::exactly<T, N>(iterable.get()->items);
+  } else if constexpr (std::same_as<X, VTuple<T>>) {
+    return detail::exactly<T, N>(iterable.view());
+  } else {
+    if constexpr (std::same_as<X, Any>) {
+      if (auto* tuple = detail::object_cast<VTupleObj<Any>>(iterable.object())) return detail::exactly<Any, N>(tuple->items);
+      if (auto* list = detail::object_cast<ListObj<Any>>(iterable.object())) return detail::exactly<Any, N>(list->items);
+      if (!iterable.is_object() && !iterable.is_str()) detail::cannot_unpack(iterable);
+    }
+    std::array<T, N> items{};
+    std::size_t count = 0;
+    for (auto&& item : iterable) {
+      if (count == N) detail::unpack_failed(N, N + 1);
+      items[count++] = item;
+    }
+    if (count < N) detail::unpack_failed(N, count);
+    return detail::first_items<T, N>(items);
+  }
+}
+
 }  // namespace py

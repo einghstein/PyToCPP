@@ -207,7 +207,8 @@ class ClassInfo:
         if not hasattr(self, "_self_var"):
             self._self_var = Var(InstT(self))
         count = most if self.value_arity is None else self.value_arity
-        return FuncT(tuple(p.info.var for p in params[:count]), self._self_var)
+        return FuncT(tuple(p.info.var for p in params[:count]), self._self_var,
+                     tuple(p.info.var for p in params[count:]), least)
 
     def ctor_arity(self) -> tuple[int, int]:
         """The least and most positional arguments the constructor takes; (1, 0) if it
@@ -254,7 +255,15 @@ class Program:
     uses_threads: bool = False
     stub_modules: set[str] = field(default_factory=set)      # e.g. {'math', 'heapq'}
     dynamic_attrs: set[str] = field(default_factory=set)     # names read/written on Any
+    open_attrs: dict[ClassInfo, set[str]] = field(default_factory=dict)   # by getattr, setattr
     dynamic_methods: set[str] = field(default_factory=set)   # names called on Any
+
+    def attrs_of(self, cls: ClassInfo) -> set[str]:
+        """Names of attributes that objects of ``cls`` must offer at run time."""
+        return self.dynamic_attrs | self.open_attrs.get(cls, set())
+
+    def all_open_attrs(self) -> set[str]:
+        return self.dynamic_attrs.union(*self.open_attrs.values())
 
 
 # --------------------------------------------------------------------------
@@ -346,6 +355,9 @@ class Special:
     @property
     def full(self) -> str:
         return f"{self.module}.{self.name}"
+
+
+DYNAMIC_CLASS = Special("", "a class held in a variable")   # isinstance(x, kinds), except errors
 
 
 @dataclass(eq=False)

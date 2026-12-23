@@ -29,6 +29,8 @@ Python object.
 
 ## Use
 
+New here? [docs/QUICKSTART.md](docs/QUICKSTART.md) is the one-page version.
+
 You need Python 3.13 and g++ 14 or clang++ 19. There is nothing to install.
 
 | Command | What it does |
@@ -61,11 +63,32 @@ and threads. Running an unchanged program again with `--run` starts at once.
 | sieve (integers, lists) | 0.54 s | 0.026 s | 21x |
 | particles (many objects) | 1.65 s | 0.087 s | 19x |
 | word_count (strings, dicts) | 0.76 s | 0.295 s | 2.6x |
+| `examples/dungeon.py --demo --quiet --seed 8` (a whole game) | 0.67 s | 0.10 s | 6.6x |
+| the same game with `--plain` instead of `--quiet` (draws every frame) | 1.12 s | 0.23 s | 4.8x |
+
+The last two rows are processor time and not part of `bench.py`.
 
 Code whose types stay dynamic (`py::Any`) gains much less and can even be a little slower
-than Python. Methods whose decorator takes `*args, **kwargs` also run at
-about Python's speed; with written-out parameters they are as fast as other methods. `--types` shows where that happens; adding a type hint or not mixing ints and
-floats in one variable often helps.
+than Python. `--types` shows where that happens. Common causes:
+
+- **Values from `json.loads`** are dynamic, and so is every variable or field they are stored
+  in. Convert them on the way in: `self.turn = int(state["turn"])`. A type hint alone does
+  not help here.
+- **`setattr` with a variable name** and a dynamic value makes the fields it can reach
+  dynamic. With a value of a known type it costs nothing. A fixed list of names, as in
+  `for name in ("hp", "xp")`, limits it to those fields.
+- **Ints and floats** mixed in one variable.
+- **Exceptions** cost about 4 times as much as in Python (1.7 against 0.4 microseconds each),
+  so avoid them in inner loops. Leaving a generator early while it is inside `try` or `with`
+  counts as one.
+- **Methods whose decorator takes `*args, **kwargs`** run at about Python's speed; with
+  written-out parameters they are as fast as other methods.
+
+## Example
+
+`examples/dungeon.py` is a 1,000-line dungeon game for the terminal. Play it with
+`./py2cpp examples/dungeon.py --run`, or let the computer play with
+`./py2cpp examples/dungeon.py --run -- --demo`. Compiling it takes one to two minutes; after that `--run` starts at once.
 
 ## What works
 
@@ -101,6 +124,9 @@ floats in one variable often helps.
 
 - Threads take turns, as in standard Python. They make waiting faster, not calculations.
 - Objects that refer to each other in a circle are never freed.
+- When a generator is left early, its `finally` and `with` clean-up can run a little later
+  (at the end of the statement), and nested generators can clean up in another order.
+- `is` between two tuples is refused; `is None` works.
 - Endless recursion ends the program with `RecursionError`; it cannot be caught.
 - `sum()` of an empty list of floats is `0.0`, not `0`.
 - Sorting a list that contains `NaN` can give a different order.
@@ -110,6 +136,8 @@ floats in one variable often helps.
 - `print(re.I)` shows the number `2`; other flags are plain numbers too.
 - Calling a method on a variable that is unexpectedly `None` raises `AttributeError` as in
   Python, but the message does not always name the method.
+- `f(*x)` and `[*x]` with something that cannot be looped over raise `TypeError` as in
+  Python, but the message is the shorter `'NoneType' object is not iterable`.
 - An error from `os.rename` or `Path.rename` names only the first of the two files.
 - Uncaught exceptions print the final error line, without the list of calls.
 

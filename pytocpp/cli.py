@@ -70,7 +70,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                       help="copy the pyrt headers into the output folder so that it is self-contained")
     p.add_argument("--traceback", action="store_true", help="show the Python traceback of internal errors")
     p.add_argument("--version", action="version", version=f"PyToCPP {__version__}")
-    args = p.parse_args(argv)
+    args, unknown = p.parse_known_args(argv)
+    if unknown:
+        hint = "; arguments for the program go after --" if args.run else ""
+        p.error(f"unrecognized arguments: {' '.join(unknown)}{hint}")
     args.program_args = program_args
     if program_args and not args.run:
         p.error("arguments after -- are for the program and need --run")

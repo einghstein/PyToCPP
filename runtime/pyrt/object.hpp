@@ -41,6 +41,8 @@ template <class Sig> class Func;            // Func<R(A...)>
 enum class BinOp { Add, Sub, Mul, TrueDiv, FloorDiv, Mod, Pow, MatMul, And, Or, Xor, LShift, RShift };
 enum class UnaryOp { Neg, Pos, Invert, Abs };
 
+struct ClassTag;  // func.hpp
+
 class Object {
  public:
   Object() = default;
@@ -59,6 +61,7 @@ class Object {
   // support; defaults behave like a plain Python object or raise TypeError /
   // AttributeError with CPython's wording.
   virtual Str py_type_name() = 0;                       // "list", "Dog"
+  virtual const ClassTag* py_class() { return nullptr; }  // the class, if this is a class used as a value
   virtual std::string_view py_module() { return "__main__"; }  // type(x).__module__
   virtual Str py_repr();                                // <__main__.Dog object at 0x..>
   virtual Str py_str();                                 // py_repr()

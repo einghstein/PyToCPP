@@ -1156,6 +1156,7 @@ class Match : public Object {
   Any py_getitem(const Any& key) override { return group(key); }
   Any py_getattr(std::string_view name) override;
   [[gnu::cold]] Any py_call_method(std::string_view name, const Args& args) override {
+    if (name == "expand") return expand(BoundArgs(name, args, {"template"}, 1).get<Str>(0));
     if (args.kw.empty() && args.pos.size() <= 1) {
       const Any g = args.pos.empty() ? Any(Int(0)) : args.pos[0];
       if (name == "group") return group(g);
@@ -1381,6 +1382,36 @@ class Pattern : public Object {
     return get<0>(subn(std::forward<F>(repl), string, count));
   }
 
+  [[gnu::cold]] Any py_getattr(std::string_view name) override {
+    if (name == "pattern") return pattern();
+    if (name == "flags") return flags();
+    if (name == "groups") return groups();
+    if (name == "groupindex") return Any(groupindex());
+    return Object::py_getattr(name);
+  }
+  [[gnu::cold]] Any py_call_method(std::string_view name, const Args& args) override {
+    const bool all = name == "findall", each = name == "finditer", full = name == "fullmatch", start = name == "match";
+    if (all || each || full || start || name == "search") {
+      const BoundArgs a(name, args, {"string", "pos", "endpos"}, 1);
+      const Str s = a.get<Str>(0);
+      const Int from = a.has(1) ? to_index(a[1]) : Int(0), to = a.has(2) ? to_index(a[2]) : Int(detail::kNoEnd);
+      if (all) return Any(findall(s, from, to));
+      if (each) return Any(finditer(s, from, to));
+      return Any(full ? fullmatch(s, from, to) : start ? match(s, from, to) : search(s, from, to));
+    }
+    if (name == "split") {
+      const BoundArgs a(name, args, {"string", "maxsplit"}, 1);
+      return Any(split(a.get<Str>(0), a.has(1) ? to_index(a[1]) : Int(0)));
+    }
+    if (name == "sub" || name == "subn") {
+      const BoundArgs a(name, args, {"repl", "string", "count"}, 2);
+      const Int count = a.has(2) ? to_index(a[2]) : Int(0);
+      const auto result = a[0].is_str() ? subn(a[0].as_str(), a.get<Str>(1), count)
+                                        : subn([&](const Ref<Match>& m) { return a[0].call(Any(m)); }, a.get<Str>(1), count);
+      return name == "sub" ? Any(get<0>(result)) : Any(result);
+    }
+    return Object::py_call_method(name, args);
+  }
   Str py_type_name() override { return "Pattern"; }
   std::string_view py_module() override { return "re"; }
   Str py_repr() override {

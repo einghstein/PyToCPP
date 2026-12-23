@@ -433,6 +433,10 @@ class Condition : public ContextManager<Condition> {
     if (method == "wait") return wait(BoundArgs("wait", args, {"timeout"}, 0).get<Any>(0, None));
     if (method == "notify") return notify(BoundArgs("notify", args, {"n"}, 0).get<Int>(0, 1)), Any();
     if (method == "notify_all") return notify_all(), Any();
+    if (method == "wait_for") {
+      const BoundArgs a("wait_for", args, {"predicate", "timeout"}, 1);
+      return Any(wait_for([&] { return a[0].call(); }, a[1]));
+    }
     return ContextManager::py_call_method(method, args);
   }
 
@@ -567,6 +571,18 @@ class Barrier : public Object {
   Int parties() const { return parties_; }
   Int n_waiting() const { return waiting_; }
   bool broken() const { return broken_; }
+  [[gnu::cold]] Any py_getattr(std::string_view name) override {
+    if (name == "parties") return parties();
+    if (name == "n_waiting") return n_waiting();
+    if (name == "broken") return broken();
+    return Object::py_getattr(name);
+  }
+  [[gnu::cold]] Any py_call_method(std::string_view method, const Args& args) override {
+    if (method == "wait") return wait(BoundArgs("wait", args, {"timeout"}, 0).get<Any>(0, None));
+    if (method == "reset" && args.pos.empty()) return reset(), Any();
+    if (method == "abort" && args.pos.empty()) return abort(), Any();
+    return Object::py_call_method(method, args);
+  }
   Str py_type_name() override { return "Barrier"; }
   std::string_view py_module() override { return "threading"; }
 
