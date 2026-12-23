@@ -1,0 +1,102 @@
+// Callable values: Func<R(A...)>, dynamic argument binding, recursive().
+#pragma once
+
+#include "ops.hpp"
+
+namespace py {
+
+// What a dynamic call needs to know about a function.  `params` are the names
+// of all parameters except *args and **kwargs: first the positional ones, then
+// `kwonly` keyword-only ones.  `defaults` belong to the last parameters; use
+// FuncMeta::required() to fill a gap before a keyword-only default.  With
+// varargs / kwargs the C++ callable takes a trailing VTuple<T> / Dict<Str, T>.
+struct FuncMeta {
+  const char* name = "<lambda>";      // __qualname__, used in messages
+  std::vector<const char*> params{};
+  std::vector<Any> defaults{};
+  bool varargs = false;
+  bool kwargs = false;
+  int kwonly = 0;
+  bool method = false;                // a bound method: messages count self
+
+  static Any required();
+  static Any computed();  // a default that given() works out in the callable
+};
+
+class FuncBase : public Object {
+ public:
+  Str name() const;                   // __name__
+  Str qualname() const;               // __qualname__
+  Str py_type_name() override;
+  Str py_repr() override;
+  Any py_getattr(std::string_view name) override;
+  bool py_hasattr(std::string_view name) override;
+
+  std::shared_ptr<const FuncMeta> meta;   // null for plain C++ callables
+};
+
+// Binds dynamic arguments to C++ parameters and calls f(a...).  Used by Func
+// and by generated py_call / py_call_method overrides:
+//     return py::call_bound<void(Int)>(meta, [&](Int n) { deposit(n); }, args);
+template <class Sig, class F>
+Any call_bound(const FuncMeta& meta, F&& f, const Args& args);
+// The argument, or make_default() when it was left out: see FuncMeta::computed().
+template <class T, class F>
+T given(const Any& argument, F&& make_default);
+
+template <class Sig>
+class FuncObj;
+template <class R, class... A>
+class FuncObj<R(A...)> : public FuncBase {
+ public:
+  virtual R invoke(A... args) = 0;
+  Any py_call(const Args& args) override;
+};
+
+template <class R, class... A>
+class Func<R(A...)> {
+ public:
+  using object_type = FuncObj<R(A...)>;
+  static constexpr const char* py_name = "function";
+
+  Func() noexcept = default;
+  Func(NoneType) noexcept {}
+  explicit Func(object_type* p) noexcept : p_(p) {}
+  // From any C++ callable whose result is, or can be cast to, R.
+  template <class F>
+    requires(!PyValue<F> && std::invocable<std::decay_t<F>&, A...>)
+  Func(F&& f);
+
+  R operator()(A... args) const {
+    if (!p_) [[unlikely]] throw_type_error("'NoneType' object is not callable");
+    return p_->invoke(std::forward<A>(args)...);
+  }
+  object_type* get() const noexcept { return p_.get(); }
+  bool is_none() const noexcept { return !p_.get(); }
+  Str name() const { return p_->name(); }
+  Str qualname() const { return p_->qualname(); }
+
+ private:
+  Ref<object_type> p_;
+};
+
+template <class Sig, class F>
+Func<Sig> func(F&& f, FuncMeta meta);
+
+// A lambda that can call itself: recursive([&](auto& self, Int n) -> Int {...}).
+template <class F>
+class Recursive {
+ public:
+  explicit Recursive(F f) : f_(std::move(f)) {}
+  template <class... A>
+  decltype(auto) operator()(A&&... args) const { return f_(*this, std::forward<A>(args)...); }
+
+ private:
+  F f_;
+};
+template <class F>
+Recursive<std::decay_t<F>> recursive(F&& f) {
+  return Recursive<std::decay_t<F>>(std::forward<F>(f));
+}
+
+}  // namespace py

@@ -1,0 +1,860 @@
+"""Calls: user functions, methods, constructors, runtime functions, callables as values."""
+from __future__ import annotations
+
+import ast
+import builtins
+import re
+from typing import Callable, Optional
+
+from ..model import (BoundArg, CallInfo, ClassInfo, FuncInfo, ParamInfo, StubClass, StubFunc,
+                     StubParam)
+from ..names import cpp_ident
+from ..types import ANY, BOOL, FLOAT, INT, NONE, STR, ClassT, Con, FuncT, InstT, Type, Var, type_of
+from .base import EmitterBase
+from .context import class_has_member
+from .cpptypes import slot
+from .literals import string_literal
+from .writer import P_PRIMARY, Ex, join_code
+
+Part = tuple[Optional[ast.AST], Callable[[], Ex]]
+
+# Runtime consumers that use up their argument before returning: a generator
+# expression passed to them can be computed eagerly.
+_EAGER = frozenset("""list tuple set frozenset dict sorted sum min max join extend update deque
+Counter union intersection difference issubset issuperset isdisjoint prod fsum mean median
+heapify nlargest nsmallest shuffle OrderedDict writelines""".split())
+_PRIM_ANN = {"int": INT, "float": FLOAT, "bool": BOOL, "str": STR, "Any": ANY}
+
+
+def ann_name(ann: Optional[ast.expr]) -> str:
+    """The outermost name of a stub annotation."""
+    if isinstance(ann, ast.Subscript):
+        ann = ann.value
+    return ann.id if isinstance(ann, ast.Name) else ""
+
+
+class CallMixin(EmitterBase):
+
+    def _x_Call(self, node: ast.Call, want: Optional[Type]) -> Ex:
+        call: Optional[CallInfo] = getattr(node, "call", None)
+        if call is None:
+            raise self.error("internal: unresolved call", node)
+        handler = getattr(self, f"_call_{call.kind}", None)
+        if handler is None:
+            raise self.error(f"internal: unknown call kind '{call.kind}'", node)
+        return handler(node, call)
+
+    # -- arguments ---------------------------------------------------------
+    def user_parts(self, func: Optional[FuncInfo], args: list[BoundArg],
+                   node: ast.AST, always: bool = False) -> list[Part]:
+        """Arguments for a user function; trailing defaults are left to C++."""
+        args = list(args)
+        always = always or (func is not None and self._needs_all_args(func))
+        while args and not always and self._omitted(args[-1]):
+            if func is not None and args[-1].param.default is not None:
+                self._check_same_default(func, args[-1].param, node)
+            args.pop()
+        return [self._user_part(func, arg, node) for arg in args]
+
+    @staticmethod
+    def _omitted(arg: BoundArg) -> bool:
+        if arg.param is None:
+            return False
+        if arg.param.kind in ("vararg", "kwarg"):
+            return not arg.items and not arg.kw_items
+        return arg.is_default
+
+    def _user_part(self, func: Optional[FuncInfo], arg: BoundArg, node: ast.AST) -> Part:
+        param: ParamInfo = arg.param
+        target = arg.target if arg.target is not None else param.info.var
+        if param.kind == "vararg":
+            items = arg.items or []
+            tup = type_of(param.info.var)
+            holder = ast.Tuple(elts=items, ctx=ast.Load())
+            holder.ty = tup                 # type: ignore[attr-defined]
+            ast.copy_location(holder, node)
+            return holder, lambda: self._vararg(items, holder, tup)
+        if param.kind == "kwarg":
+            keys = [None if k is None else ast.copy_location(ast.Constant(k), node)
+                    for k, _ in arg.kw_items or []]
+            holder = ast.Dict(keys=keys, values=[v for _, v in arg.kw_items or []])
+            holder.ty = type_of(param.info.var)     # type: ignore[attr-defined]
+            for key in keys:
+                if key is not None:
+                    key.ty = STR
+            ast.copy_location(holder, node)
+            return holder, lambda: self.expr(holder)
+        if arg.is_default:
+            return None, lambda: self.default_value(func, param)
+        return arg.expr, lambda: self.value(arg.expr, target)
+
+    def _vararg(self, items: list[ast.expr], holder: ast.Tuple, tup: Type) -> Ex:
+        if len(items) == 1 and isinstance(items[0], ast.Starred):
+            inner = self.own(items[0].value)
+            if self.types.same(inner.ty, tup):
+                return inner
+            return Ex(f"{self.types.cpp(tup)}::make({inner.code})", tup)
+        return self.expr(holder)
+
+    def default_value(self, func: Optional[FuncInfo], param: ParamInfo) -> Ex:
+        """A default argument written out."""
+        ty = slot(param.info.var)
+        if param.static_default and func is not None and func.kind != "lambda":
+            name = self.static_default_name(func, param)
+            if func.cls is not None and func.cls is not self.cls:
+                name = f"{self.class_ref(func.cls)}::{name}"
+            elif func.kind == "function":
+                name = self.global_name(func.module, name)
+            return Ex(name, ty)
+        return self.value(param.default, ty)
+
+    def needs_factory(self, param: ParamInfo) -> bool:
+        """Does a dataclass default use functions or variables of the program?  C++ declares
+        them after the class, so such a default becomes a static member function."""
+        if not param.default_factory:
+            return False
+        tree = param.default
+        bound = {a.arg for n in ast.walk(tree) if isinstance(n, ast.Lambda)
+                 for a in ast.walk(n.args) if isinstance(a, ast.arg)}
+        plain = bound | set(dir(builtins)) | {c.name for c in self.gen.program.classes}
+        return any(isinstance(n, ast.Name) and n.id not in plain
+                   or isinstance(n, ast.Attribute) for n in ast.walk(tree))
+
+    @staticmethod
+    def static_default_name(func: FuncInfo, param: ParamInfo) -> str:
+        return f"{func.cpp_name.strip('_') or 'init'}_{param.info.cpp_name}_default"
+
+    def _check_same_default(self, func: FuncInfo, param: ParamInfo, node: ast.AST) -> None:
+        """C++ takes defaults from the static type, Python from the dynamic one."""
+        if func.kind != "method" or not func.is_overridden or func.cls is None:
+            return
+        index = func.params.index(param)
+        for cls in func.cls.all_subclasses():
+            other = cls.methods.get(func.name)
+            if other is None or index >= len(other.params):
+                continue
+            theirs = other.params[index].default
+            if theirs is None or ast.dump(theirs) != ast.dump(param.default):
+                raise self.error(f"{other.qualname}() overrides {func.qualname}() with another "
+                                 f"default for '{param.name}'; pass the argument explicitly", node)
+
+    def invoke(self, target: str, parts: list[Part], func: FuncInfo) -> Ex:
+        args = self.operands(parts)
+        return self.call_result(f"{target}({', '.join(a.code for a in args)})", func)
+
+    # -- user functions ----------------------------------------------------
+    def func_name(self, func: FuncInfo) -> str:
+        """How to name a function that is called or used as a value."""
+        if func.kind == "function":
+            return self.global_name(func.module, func.cpp_name, adl=True)
+        if func.kind in ("staticmethod", "classmethod") and func.cls is not None:
+            if self.cls is not None and func.cls in self.cls.mro \
+                    and self.cls.find_method(func.name) is func and not self._hidden(func.cpp_name):
+                return func.cpp_name
+            return f"{self.class_ref(func.cls)}::{func.cpp_name}"
+        return func.cpp_name
+
+    def _call_func(self, node: ast.Call, call: CallInfo) -> Ex:
+        func: FuncInfo = call.target
+        if func.decorated_as is not None:
+            return self.call_value(self.read_var(func.decorated_as), node, call)
+        if func.kind in ("staticmethod", "classmethod") and func.is_overridden \
+                and call.recv is not None and not isinstance(
+                    getattr(call.recv, "sym", None), ClassInfo):
+            raise self.error(f"{func.qualname}() is overridden in a subclass and called through "
+                             "an instance", node, "call it on the class, or make it a method")
+        if func.kind == "method":           # Base.method(self, ...)
+            return self._call_unbound(node, call)
+        return self.invoke(self.func_name(func), self.user_parts(func, call.args, node), func)
+
+    def _call_unbound(self, node: ast.Call, call: CallInfo) -> Ex:
+        func = call.target
+        if call.recv is None:
+            raise self.error("calling a method through its class needs an instance", node)
+        parts: list[Part] = [(call.recv, lambda: Ex(self.receiver(call.recv), ANY))]
+        recv, *args = self.operands(parts + self.user_parts(func, call.args, node), ordered=False)
+        name = f"{self.class_ref(func.cls)}::{func.cpp_name}"
+        code = f"{recv.code}->{name}" if not self.is_self(call.recv) else name
+        return self.call_result(f"{code}({', '.join(a.code for a in args)})", func)
+
+    def method_receiver(self, recv: ast.expr, func: FuncInfo) -> Ex:
+        """``recv->`` ready to be followed by the method name; empty for self."""
+        if self.is_self(recv):
+            return Ex("this->" if self._hidden(func.cpp_name) else "", ANY)
+        return Ex(self.receiver(recv) + "->", ANY)
+
+    def _call_method(self, node: ast.Call, call: CallInfo) -> Ex:
+        func: FuncInfo = call.target
+        if func.kind in ("staticmethod", "classmethod"):
+            return self._call_func(node, call)
+        parts: list[Part] = [(call.recv, lambda: self.method_receiver(call.recv, func))]
+        parts += self.user_parts(func, call.args, node)
+        # The receiver is evaluated before the arguments, but those are unordered.
+        with self.capture() as buffer:
+            recv = self.method_receiver(call.recv, func)
+        args = self.operands(parts[1:])
+        writes = any(self.gen.effects.of(call.recv).conflicts(self.gen.effects.of(p))
+                     for p, _ in parts[1:] if p is not None)
+        if buffer.lines or writes:
+            recv, *args = self.operands(parts, ordered=True)
+        return self.call_result(f"{recv.code}{func.cpp_name}({', '.join(a.code for a in args)})",
+                                func)
+
+    def _call_super(self, node: ast.Call, call: CallInfo) -> Ex:
+        func: FuncInfo = call.target
+        parts = self.user_parts(func, call.args, node, always=bool(call.targets))
+        if self.cls is not None and self.cls.virtual_bases and call.targets:
+            return self.invoke(self.super_name(self.cls, func), parts, func)
+        prefix = "" if self.self_expr == "this" else f"{self.self_expr}->"
+        return self.invoke(f"{prefix}{self.class_ref(func.cls)}::{func.cpp_name}", parts, func)
+
+    @staticmethod
+    def super_name(cls: ClassInfo, func: FuncInfo) -> str:
+        """The virtual method that continues after ``cls`` in the real MRO."""
+        return f"super_{cls.cpp_name}_{func.cpp_name.strip('_')}"
+
+    def _call_super_stub(self, node: ast.Call, call: CallInfo) -> Ex:
+        stub: Optional[StubFunc] = call.target
+        if stub is None:
+            return Ex("py::None", NONE)         # object.__init__ does nothing
+        base = stub.cls
+        name = "__init__" if stub.name == "__init__" else stub.cpp
+        owner = next((b for b in (self.cls.mro if self.cls else [])
+                      if b.is_stub and base in b.mro), base)
+        args = self.operands(self.stub_parts(stub, call, node))
+        void = stub.name == "__init__" or self.ty(node) is NONE
+        return Ex(f"{owner.cpp}::{name}({', '.join(a.code for a in args)})", self.ty(node),
+                  void=void)
+
+    def _call_ctor(self, node: ast.Call, call: CallInfo) -> Ex:
+        cls: ClassInfo = call.target
+        missing = self.missing_methods(cls)
+        if missing:
+            return self._abstract_instance(cls, missing, node)
+        init = cls.find_method("__init__")
+        name = self.class_ref(cls)
+        if call.args and any(not isinstance(a.param, ParamInfo) for a in call.args):
+            parts = [(a.expr, lambda a=a: self.expr(a.expr)) for a in call.args if a.expr]
+            for arg in call.args:
+                for item in arg.items or []:
+                    if isinstance(item, ast.Starred):
+                        raise self.error("* arguments are not supported here", node)
+                    parts.append((item, lambda i=item: self.own(i)))
+        else:
+            parts = self.user_parts(init, call.args, node)
+        args = self.operands(parts)
+        return Ex(f"py::make<{name}>({', '.join(a.code for a in args)})", InstT(cls))
+
+    def _abstract_instance(self, cls: ClassInfo, missing: list[str], node: ast.Call) -> Ex:
+        """Creating an abstract class fails when the program gets there."""
+        for arg in [*node.args, *(k.value for k in node.keywords)]:
+            if not isinstance(arg, (ast.Constant, ast.Name)):
+                self.out.line(f"static_cast<void>({self.own(arg).code});")
+        names = ", ".join(f"'{m}'" for m in missing)
+        text = (f"Can't instantiate abstract class {cls.name} without an implementation for "
+                f"abstract method{'s' if len(missing) > 1 else ''} {names}")
+        ty = InstT(cls)
+        return Ex(f"[]() -> {self.types.cpp(ty)} {{ "
+                  f"py::throw_error<py::TypeError>({string_literal(text)}); }}()", ty)
+
+    def _call_enum_ctor(self, node: ast.Call, call: CallInfo) -> Ex:
+        cls: ClassInfo = call.target
+        arg = call.args[0].expr if call.args else node.args[0]
+        return Ex(f"{self.class_ref(cls)}::py_from_value({self.own(arg).code})", InstT(cls))
+
+    # -- values ------------------------------------------------------------
+    def _call_value(self, node: ast.Call, call: CallInfo) -> Ex:
+        return self.call_value(None, node, call)
+
+    def call_value(self, callee: Optional[Ex], node: ast.Call, call: CallInfo) -> Ex:
+        """Call a py::Func (or an Any) held in a variable."""
+        ty = callee.ty if callee is not None else self.ty(node.func)
+        if not isinstance(ty, FuncT):
+            return self._dynamic_call(callee or self.expr(node.func), node)
+        args = [a.expr for a in call.args if a.expr is not None] or list(node.args)
+        if any(isinstance(a, ast.Starred) for a in args) or len(args) != len(ty.params):
+            boxed = self.types.convert(callee or self.expr(node.func), ANY, explicit=True)
+            return self.types.convert(self._dynamic_call(boxed, node), slot(self.ty(node)))
+        parts: list[Part] = [(node.func, lambda: callee or self.expr(node.func))]
+        parts += [(a, lambda a=a, p=p: self.value(a, p)) for a, p in zip(args, ty.params)]
+        target, *done = self.operands(parts)
+        code = f"{target.paren(P_PRIMARY)}({', '.join(d.code for d in done)})"
+        if type_of(ty.ret) is NONE:
+            return Ex(code, NONE, void=True)
+        return Ex(code, slot(ty.ret))
+
+    def _call_dynamic(self, node: ast.Call, call: CallInfo) -> Ex:
+        if isinstance(call.target, ClassInfo) and self._needs_args(node):
+            made = self._construct_by_name(call.target, node)
+            if made is not None:
+                return made
+        target = self.types.convert(self.expr(node.func), ANY, explicit=True)
+        return self._dynamic_call(target, node)
+
+    def _construct_by_name(self, cls: ClassInfo, node: ast.Call) -> Optional[Ex]:
+        """`Item(**data)`: the arguments are only matched to the parameters at run time,
+        and any of them may be given, so every parameter is taken."""
+        params = cls.ctor_params()
+        kinds = [p.kind for p in params]
+        if set(kinds) - {"pos", "kwonly"} or kinds != sorted(kinds, reverse=True):
+            return None
+        types = [self.types.slot(p.info.var) for p in params]
+        names = [cpp_ident(p.name) for p in params]
+        given = list(names)
+        defaults = []
+        for i, p in enumerate(params):
+            if p.default is None:
+                if defaults:
+                    defaults.append("py::FuncMeta::required()")
+            elif not p.default_factory and isinstance(p.default, ast.Constant):
+                defaults.append(self.value(p.default, ANY).code)
+            elif p.default_factory and isinstance(p.default, ast.Name) \
+                    and p.default.id in ("list", "dict", "set"):
+                kind = {"list": "List<py::Any>", "dict": "Dict<py::Any, py::Any>",
+                        "set": "Set<py::Any>"}[p.default.id]
+                defaults.append(f"py::Any(py::{kind}::make())")
+            else:  # worked out only when the argument is missing
+                defaults.append("py::FuncMeta::computed()")
+                given[i] = f"py::given<{types[i]}>({names[i]}, [] {{ return " \
+                           f"{self._late_default(cls, p)}; }})"
+                types[i] = "py::Any"
+        head = ", ".join(f"{t} {n}" for t, n in zip(types, names))
+        method = "__new__" if cls.is_namedtuple else "__init__"
+        meta = f'{{.name = "{cls.name}.{method}", .params = {{' \
+               + ", ".join(f'"{p.name}"' for p in params)
+        meta += "}" + (f", .defaults = {{{', '.join(defaults)}}}" if defaults else "")
+        meta += (f", .kwonly = {kinds.count('kwonly')}" if "kwonly" in kinds else "")
+        meta += ", .method = true}"
+        args = self.args_object(node).code
+        return Ex(f"py::call_bound<py::Ref<{self.class_ref(cls)}>({', '.join(types)})>({meta}, "
+                  f"[]({head}) {{ return py::make<{self.class_ref(cls)}>({', '.join(given)}); }}, "
+                  f"{args})", ANY)
+
+    def _late_default(self, cls: ClassInfo, param: ParamInfo) -> str:
+        """A constructor default that is not a plain constant."""
+        for c in cls.mro:
+            if not c.is_stub and "__init__" in c.methods:
+                return self.default_value(c.methods["__init__"], param).code
+            if not c.is_stub and (c.is_dataclass or c.is_namedtuple):
+                break
+        if param.static_default:
+            return f"{self.class_ref(param.info.owner)}::{param.info.cpp_name}_default"
+        if self.needs_factory(param):
+            return f"{self.class_ref(param.info.owner)}::{param.info.cpp_name}_factory()"
+        with self.capture() as buffer:
+            ex = self.value(param.default, slot(param.info.var))
+        if buffer.lines or "\n" in ex.code:
+            raise self.error(f"the default of '{param.name}' is too complex", param.default,
+                             "move it into a function")
+        return ex.code.replace("[&]", "[]")
+
+    def _dynamic_call(self, target: Ex, node: ast.Call) -> Ex:
+        if self._needs_args(node):
+            return Ex(f"{target.paren(P_PRIMARY)}.call_args({self.args_object(node).code})", ANY)
+        args = self.operands([(a, lambda a=a: self.value(a, ANY)) for a in node.args])
+        return Ex(f"{target.paren(P_PRIMARY)}({', '.join(a.code for a in args)})", ANY)
+
+    @staticmethod
+    def _needs_args(node: ast.Call) -> bool:
+        return bool(node.keywords) or any(isinstance(a, ast.Starred) for a in node.args)
+
+    def args_object(self, node: ast.Call) -> Ex:
+        """A py::Args with every positional and keyword argument."""
+        stars = any(isinstance(a, ast.Starred) for a in node.args) or any(
+            k.arg is None for k in node.keywords)
+        if not stars:
+            parts = [(a, lambda a=a: self.value(a, ANY)) for a in node.args]
+            parts += [(k.value, lambda k=k: self.value(k.value, ANY)) for k in node.keywords]
+            done = [d.code for d in self.operands(parts, ordered=True)]
+            count = len(node.args)
+            named = [f'{{"{k.arg}", {v}}}' for k, v in zip(node.keywords, done[count:])]
+            return Ex(f"py::Args{{{{{', '.join(done[:count])}}}, {{{', '.join(named)}}}}}", ANY)
+        out = self.names.fresh("args")
+        with self.capture() as buffer:
+            self.out.line(f"py::Args {out};")
+            for arg in node.args:
+                if isinstance(arg, ast.Starred):
+                    self.out.line(f"for (py::Any item : {self.own(arg.value).code}) "
+                                  f"{out}.pos.push_back(item);")
+                else:
+                    self.out.line(f"{out}.pos.push_back({self.value(arg, ANY).code});")
+            for keyword in node.keywords:
+                if keyword.arg is None:
+                    mapping = self.own(keyword.value)
+                    if mapping.ty is ANY:
+                        name = self.names.fresh("mapping")
+                        self.out.line(f"for (const py::Any {name} = {mapping.code}; "
+                                      f"py::Any key : {name}) {out}.kw.emplace_back("
+                                      f"py::cast<py::Str>(key), {name}.getitem(key));")
+                        continue
+                    self.out.line(f"for (auto [key, item] : {mapping.code}.items()) "
+                                  f"{out}.kw.emplace_back(py::cast<py::Str>(key), item);")
+                else:
+                    self.out.line(f'{out}.kw.emplace_back("{keyword.arg}", '
+                                  f"{self.value(keyword.value, ANY).code});")
+        self._no_yield(buffer.lines, node)
+        return Ex(join_code("[&] {", [*buffer.lines, f"return {out};"], "}()"), ANY)
+
+    def _call_dynamic_method(self, node: ast.Call, call: CallInfo) -> Ex:
+        recv = self.types.convert(self.expr(call.recv), ANY, explicit=True)
+        name = string_literal(call.target)
+        if self._needs_args(node):
+            return Ex(f"{recv.paren(P_PRIMARY)}.call_method_args({name}, "
+                      f"{self.args_object(node).code})", ANY)
+        if any(self.gen.effects.of(call.recv).conflicts(self.gen.effects.of(a))
+               for a in node.args):
+            recv = self.temp(recv)
+        args = self.operands([(a, lambda a=a: self.value(a, ANY)) for a in node.args])
+        return Ex(f"{recv.paren(P_PRIMARY)}.call_method({', '.join([name, *(a.code for a in args)])})",
+                  ANY)
+
+    # -- runtime functions -------------------------------------------------
+    def stub_parts(self, stub: StubFunc, call: CallInfo, node: ast.AST) -> list[Part]:
+        """Arguments in C++ order: positional, keyword-only, then *args items."""
+        by_kind: dict[str, list[BoundArg]] = {"pos": [], "kwonly": [], "vararg": [], "kwarg": []}
+        for arg in call.args:
+            by_kind[arg.param.kind if arg.param is not None else "pos"].append(arg)
+        items = [i for a in by_kind["vararg"] for i in a.items or []]
+        named = [k for a in by_kind["kwarg"] for k in a.kw_items or []]
+        fixed = by_kind["pos"] + by_kind["kwonly"]
+        while fixed and not items and fixed[-1].is_default:
+            fixed.pop()
+        parts = [self._stub_part(stub, call, arg) for arg in fixed]
+        if call.star:
+            parts.append(self._star_items(items, node))
+        else:
+            target = next((a.target for a in by_kind["vararg"]), None)
+            ann = next((a.param.ann for a in by_kind["vararg"]), None)
+            parts += [(i, lambda i=i: self.stub_value_arg(i, ann, target, stub)) for i in items]
+        if stub.name != "format" and any(p.kind == "kwarg" for p in stub.params):
+            parts.insert(len(fixed), self._keyword_dict(named, node))
+        elif named:
+            raise self.error("keyword arguments are not supported here", node)
+        return parts
+
+    def _keyword_dict(self, named: list, node: ast.AST) -> Part:
+        """**kwargs of a runtime function: one dict in front of the *args items."""
+        name = "py::Dict<py::Str, py::Any>"
+        if any(key is None for key, _ in named):
+            if len(named) > 1:
+                raise self.error("** next to other keyword arguments is not supported here", node)
+            return named[0][1], lambda: Ex(f"{name}::make({self.own(named[0][1]).code})", ANY)
+
+        def build() -> Ex:
+            done = self.operands([(v, lambda v=v: self.value(v, ANY)) for _, v in named])
+            pairs = ", ".join(f'{{"{k}", {v.code}}}' for (k, _), v in zip(named, done))
+            return Ex(f"{name}{{{pairs}}}" if pairs else f"{name}::make()", ANY)
+        return node if named else None, build
+
+    def _star_items(self, items: list[ast.expr], node: ast.AST) -> Part:
+        if len(items) == 1 and isinstance(items[0], ast.Starred):
+            return items[0].value, lambda: self.own(items[0].value)
+        first = next(i for i in items if isinstance(i, ast.Starred))
+        ty = Con(self._list_class(node), (getattr(first, "elem_ty", None) or _any_var(),))
+        return node, lambda: self._starred_display(items, ty)
+
+    def _stub_part(self, stub: StubFunc, call: CallInfo, arg: BoundArg) -> Part:
+        param: StubParam = arg.param
+        if arg.is_default:
+            return None, lambda: self._stub_default(param, call)
+        return arg.expr, lambda: self.stub_value_arg(arg.expr, param.ann if param else None,
+                                                     arg.target, stub)
+
+    def _stub_default(self, param: StubParam, call: CallInfo) -> Ex:
+        default = param.default
+        if isinstance(default, ast.Tuple) and not default.elts:
+            names = [n.id for n in ast.walk(param.ann) if isinstance(n, ast.Name)
+                     and n.id in call.type_args] if param.ann is not None else []
+            elem = self.types.slot(call.type_args[names[0]]) if names else ""
+            return Ex(f"py::List<{elem}>::make()" if elem else "py::VTuple<py::Any>::make()", ANY)
+        if isinstance(default, ast.Constant):
+            from .literals import constant
+            ex = constant(default.value)
+            if ex is not None:
+                return ex
+        if isinstance(default, ast.UnaryOp) and isinstance(default.operand, ast.Constant):
+            return Ex(f"-{default.operand.value}", INT, raw=True)
+        raise self.error(f"internal: cannot write the default of '{param.name}'", default)
+
+    def stub_value_arg(self, node: ast.expr, ann: Optional[ast.expr], target,
+                       stub: StubFunc) -> Ex:
+        """One argument of a runtime function, converted as its annotation says."""
+        if isinstance(node, ast.GeneratorExp) and stub.name in _EAGER | {"__init__"}:
+            return self.eager_generator(node)
+        name = ann_name(ann)
+        wanted = type_of(target) if target is not None else None
+        if name == "Callable" or isinstance(wanted, FuncT):
+            ex = self.expr(node, wanted)
+            if isinstance(ex.ty, FuncT):
+                return self._with_defaults(ex, wanted)
+            return ex if isinstance(ex.ty, ClassT) else self._callable_from(ex, wanted)
+        if name in _PRIM_ANN:
+            return self.value(node, _PRIM_ANN[name])
+        if name in ("Iterable", "Mapping", "Iterator") or isinstance(ann, ast.BinOp):
+            return self._deduced(self.own(node))
+        if wanted is None:
+            return self.own(node)
+        ex = self.expr(node, wanted)
+        if ex.void or not self.types.same(ex.ty, wanted):
+            return self.types.convert(ex, wanted, explicit=not ex.raw)
+        return ex
+
+    def _with_defaults(self, ex: Ex, wanted: Optional[Type]) -> Ex:
+        """A bare C++ function loses its default arguments: wrap it when they are needed."""
+        if not ex.raw or ".defaults" not in (ex.meta or ""):
+            return ex
+        if not isinstance(wanted, FuncT):
+            return self.types.convert(ex, ANY, explicit=True)
+        count = len(wanted.params)
+        if count >= len(ex.ty.params):
+            return ex
+        names = [f"x{i + 1}" for i in range(count)]
+        head = ", ".join(f"{self.types.slot(p)} {n}" for p, n in zip(wanted.params, names))
+        boxed = self.types.convert(ex, ANY, explicit=True)
+        result = self.types.convert(Ex(f"f({', '.join(names)})", ANY), wanted.ret)
+        back = "" if type_of(wanted.ret) is NONE else "return "
+        return Ex(f"[f = {boxed.code}]({head}) {{ {back}{result.code}; }}", wanted, raw=True)
+
+    def _callable_from(self, ex: Ex, wanted: Optional[Type]) -> Ex:
+        """An object, Any or None where the runtime expects something it can call."""
+        cls = self.user_class(ex.ty)
+        method = cls.find_method("__call__") if cls is not None else None
+        if method is not None:
+            params = [(self.types.slot(p.info.var), p.info.cpp_name) for p in method.params]
+            back = "" if self.return_type(method) == "void" else "return "
+            return Ex(f"[call = {ex.code}]({', '.join(f'{t} {n}' for t, n in params)}) {{ {back}"
+                      f"call->{method.cpp_name}({', '.join(n for _, n in params)}); }}",
+                      self._func_type(method), raw=True)
+        if ex.ty is NONE or wanted is None or ex.ty is ANY:
+            return ex
+        return self.types.convert(ex, wanted)
+
+    def _deduced(self, ex: Ex) -> Ex:
+        return self.types.convert(ex, ex.ty, explicit=True) if ex.raw and ex.ty is STR else ex
+
+    def stub_name(self, stub: StubFunc, call: CallInfo) -> str:
+        """The C++ name with ``{T}`` filled in and the ``_star`` suffix applied."""
+        name = stub.cpp
+        if call.star:
+            head, angle, rest = name.partition("<")
+            name = f"{head}_star{angle}{rest}"
+        for var, ty in call.type_args.items():
+            name = name.replace(f"{{{var}}}", self.types.slot(ty))
+        return name
+
+    def stub_result(self, code: str, node: ast.Call) -> Ex:
+        ty = self.ty(node)
+        return Ex(code, ty, void=ty is NONE)
+
+    def _call_stub_func(self, node: ast.Call, call: CallInfo) -> Ex:
+        stub: StubFunc = call.target
+        quick = self._generator_shortcut(node, stub)
+        if quick is not None:
+            return quick
+        args = self.operands(self.stub_parts(stub, call, node))
+        return self.stub_result(
+            f"{self.stub_name(stub, call)}({', '.join(a.code for a in args)})", node)
+
+    def _generator_shortcut(self, node: ast.Call, stub: StubFunc) -> Optional[Ex]:
+        """any(...), all(...) and sum(...) over a generator expression."""
+        if len(node.args) != 1 or node.keywords or not isinstance(node.args[0], ast.GeneratorExp) \
+                or not stub.cpp.startswith("py::") or stub.cpp.count("::") != 1:
+            return None
+        if stub.name in ("any", "all"):
+            return self.quantifier(node.args[0], stub.name == "any")
+        if stub.name == "sum" and self.ty(node) is INT:
+            return self.integer_sum(node.args[0])
+        return None
+
+    def _call_stub_method(self, node: ast.Call, call: CallInfo) -> Ex:
+        stub: StubFunc = call.target
+        if stub.name == "format" and node.keywords and self.ty(call.recv) is STR:
+            return self._format_with_names(node, call)
+        parts = self.stub_parts(stub, call, node)
+        if stub.is_static:
+            args = ", ".join(a.code for a in self.operands(parts))
+            home = stub.cls if stub.cls is not None and stub.cls.is_ref else None
+            owner = "" if "::" in stub.cpp else \
+                (home.cpp if home is not None else self.types.cpp(self.ty(node))) + "::"
+            return self.stub_result(f"{owner}{self.stub_name(stub, call)}({args})", node)
+        if "::" in stub.cpp:
+            recv = (call.recv, lambda: self.own(call.recv))
+            args = ", ".join(a.code for a in self.operands([recv, *parts]))
+            return self.stub_result(f"{self.stub_name(stub, call)}({args})", node)
+        base = self.ty(call.recv)
+        arrow = "->" if self._is_ref(base) else "."
+        name = self.stub_name(stub, call)
+
+        def target() -> Ex:
+            if self.is_self(call.recv):
+                return Ex("this->" if self._hidden(name) else "", ANY)
+            return Ex(self.receiver(call.recv) + arrow, ANY)
+
+        effects = self.gen.effects.of(call.recv)
+        moved = any(effects.conflicts(self.gen.effects.of(n)) for n, _ in parts if n is not None)
+        if moved and not self.is_self(call.recv):
+            recv = Ex(self.temp(self.own(call.recv)).code + arrow, ANY)
+        else:
+            recv = target()
+        args = self.operands(parts)
+        return self.stub_result(f"{recv.code}{name}({', '.join(a.code for a in args)})", node)
+
+    def _format_with_names(self, node: ast.Call, call: CallInfo) -> Ex:
+        """"{x}".format(x=1): the names travel in a dict."""
+        if any(isinstance(a, ast.Starred) for a in node.args) or len(node.keywords) > 1 \
+                and any(k.arg is None for k in node.keywords):
+            raise self.error("this combination of arguments is not supported for format()", node)
+        recv = (call.recv, lambda: self.types.convert(self.expr(call.recv), STR, explicit=True))
+        parts = [recv, *((a, lambda a=a: self.own(a)) for a in node.args)]
+        parts += [(k.value, lambda k=k: self.value(k.value, ANY) if k.arg else self.own(k.value))
+                  for k in node.keywords]
+        done = [d.code for d in self.operands(parts, ordered=True)]
+        count = 1 + len(node.args)
+        names = done[count]
+        if node.keywords[0].arg is not None:
+            pairs = [f'{{"{k.arg}", {v}}}' for k, v in zip(node.keywords, done[count:])]
+            names = f"py::Dict<py::Str, py::Any>{{{', '.join(pairs)}}}"
+        return Ex(f"{done[0]}.format_kw({', '.join([names, *done[1:count]])})", STR)
+
+    def _call_stub_ctor(self, node: ast.Call, call: CallInfo) -> Ex:
+        cls: StubClass = call.target
+        stub = call.stub
+        ty = self.ty(node)
+        if len(node.args) == 1 and isinstance(node.args[0], ast.GeneratorExp) \
+                and cls.name in ("list", "set") and isinstance(ty, Con) and ty.cls is cls:
+            return self.eager_generator(node.args[0], ty)
+        args = self.operands(self.stub_parts(stub, call, node)) if stub is not None else []
+        code = ", ".join(a.code for a in args)
+        if stub is not None and "::" in stub.cpp:
+            return Ex(f"{self.stub_name(stub, call)}({code})", ty)
+        name = self.types.cpp(ty)
+        if cls.is_ref:
+            return Ex(f"py::make<{name.removeprefix('py::Ref<').removesuffix('>')}>({code})", ty)
+        return Ex(f"{name}::make({code})", ty)
+
+    # -- callables as values -----------------------------------------------
+    def func_value(self, func: FuncInfo, node: ast.AST) -> Ex:
+        return self.callable(func, self.func_name(func))
+
+    def callable(self, func: FuncInfo, code: str) -> Ex:
+        """``code``, a C++ function or lambda for ``func``, ready to become a py::Func."""
+        order = self.meta_order(func)
+        odd = [p for p in func.params if p.kind == "kwarg"
+               and slot(slot(p.info.var).args[0]) is not STR]
+        if order != func.params or odd:     # the runtime wants *args, **kwargs last
+            params, args = [], {}
+            for p in order:
+                name, ty = p.info.cpp_name, self.types.slot(p.info.var)
+                args[p.name] = f"{ty}::make({name})" if p in odd else name
+                if p in odd:
+                    ty = f"py::Dict<py::Str, {self.types.slot(slot(p.info.var).args[1])}>"
+                params.append(f"{ty} {name}")
+            plain = re.fullmatch(r"[\w:]+", code) is not None and func.parent is None
+            back = "" if self.return_type(func) == "void" else "return "
+            code = (f"[{'' if plain else 'f = ' + code}]({', '.join(params)}) {{ {back}"
+                    f"{code if plain else 'f'}({', '.join(args[p.name] for p in func.params)}); }}")
+        return Ex(code, self._func_type(func), raw=True, meta=self.func_meta(func))
+
+    @staticmethod
+    def meta_order(func: FuncInfo) -> list[ParamInfo]:
+        """Parameters in the order dynamic calls pass them."""
+        rank = {"pos": 0, "kwonly": 1, "vararg": 2, "kwarg": 3}
+        return sorted(func.params, key=lambda p: rank[p.kind])
+
+    def _func_type(self, func: FuncInfo) -> FuncT:
+        params = []
+        for param in self.meta_order(func):
+            var = param.info.var
+            if param.kind == "kwarg" and slot(slot(var).args[0]) is not STR:
+                var = Var(Con(slot(var).cls, (Var(STR), slot(var).args[1])))
+            params.append(var)
+        return FuncT(tuple(params), func.ret)
+
+    def _meta_name(self, func: FuncInfo) -> str:
+        if func.wraps is None or not self.gen.function_names:
+            return f'"{func.qualname if func.kind != "lambda" else "<lambda>"}"'
+        wrapped = getattr(func.wraps, "sym", None)          # @functools.wraps(wrapped)
+        if isinstance(wrapped, FuncInfo):
+            return f'"{wrapped.qualname}"'
+        ex = self.own(func.wraps)
+        name = f"{ex.code}.qualname()" if isinstance(ex.ty, FuncT) else \
+            f'py::str({self.types.convert(ex, ANY, explicit=True).code}.getattr("__qualname__"))'
+        return f"{self.support('intern')}({name})"
+
+    def func_meta(self, func: FuncInfo) -> str:
+        """The py::FuncMeta that lets dynamic callers bind keywords and defaults."""
+        named = [p for p in func.params if p.kind in ("pos", "kwonly")]
+        parts = [f".name = {self._meta_name(func)}"]
+        if named:
+            parts.append(".params = {" + ", ".join(f'"{p.name}"' for p in named) + "}")
+        first = next((i for i, p in enumerate(named) if p.default is not None), len(named))
+        if first < len(named):
+            values = [self.default_value(func, p).code if p.default is not None
+                      else "py::FuncMeta::required()" for p in named[first:]]
+            parts.append(f".defaults = {{{', '.join(values)}}}")
+        kinds = [p.kind for p in func.params]
+        if "vararg" in kinds:
+            parts.append(".varargs = true")
+        if "kwarg" in kinds:
+            parts.append(".kwargs = true")
+        if "kwonly" in kinds:
+            parts.append(f".kwonly = {kinds.count('kwonly')}")
+        return "{" + ", ".join(parts) + "}"
+
+    def class_value(self, cls, node: ast.expr, want: Optional[Type]) -> Ex:
+        """A class used as a function that makes instances."""
+        if isinstance(cls, StubClass):
+            return self._stub_class_value(cls, node, want)
+        ty = self.ty(node)
+        if not isinstance(ty, FuncT):
+            ty = cls.as_func_type()
+        if ty is None:
+            raise self.error(f"class '{cls.name}' cannot be used as a value: its constructor "
+                             "does not take plain positional parameters", node,
+                             "wrap it in a lambda")
+        params = [(f"{self.types.slot(p)}", cpp_ident(info.name))
+                  for p, info in zip(ty.params, cls.ctor_params())]
+        head = ", ".join(f"{t} {n}" for t, n in params)
+        code = f"[]({head}) {{ return py::make<{self.class_ref(cls)}>(" \
+               f"{', '.join(n for _, n in params)}); }}"
+        names = ", ".join(f'"{info.name}"' for info in cls.ctor_params())
+        meta = f'{{.name = "{cls.name}"' + (f", .params = {{{names}}}}}" if names else "}")
+        return Ex(code, ty, raw=True, meta=meta)
+
+    def _stub_class_value(self, cls: StubClass, node: ast.expr, want: Optional[Type]) -> Ex:
+        converters = {"int": "py::int_", "float": "py::float_", "bool": "py::bool_",
+                      "str": "py::str"}
+        ty = want if isinstance(want, FuncT) else self.ty(node)
+        result = type_of(ty.ret) if isinstance(ty, FuncT) else None
+        count = len(ty.params) if isinstance(ty, FuncT) else 1
+        if cls.name in converters:
+            make = converters[cls.name]
+        elif isinstance(result, Con) and not result.cls.is_ref:
+            make = f"{self.types.cpp(result)}::make"
+        elif cls.is_ref and not cls.type_params:
+            make = f"py::make<{cls.cpp}>"
+        else:
+            raise self.error(f"'{cls.name}' cannot be used as a value here", node,
+                             "wrap it in a lambda")
+        if count == 0:
+            return Ex(f"[] {{ return {make}(); }}", ty, raw=True)
+        if isinstance(ty, FuncT):
+            names = [f"x{i + 1}" if count > 1 else "x" for i in range(count)]
+            head = ", ".join(f"{self.types.slot(p)} {n}" for p, n in zip(ty.params, names))
+            return Ex(f"[]({head}) {{ return {make}({', '.join(names)}); }}", ty, raw=True,
+                      meta=f'{{.name = "{cls.name}"}}')
+        return Ex(f"[](const auto& x) {{ return {make}(x); }}", ty, raw=True)
+
+    def stub_value(self, stubs: list[StubFunc], node: ast.expr, want: Optional[Type]) -> Ex:
+        """A runtime function used as a value."""
+        ty = want if isinstance(want, FuncT) else self.ty(node)
+        name = stubs[0].cpp
+        if "{" in name:
+            raise self.error(f"'{stubs[0].name}' cannot be used as a value", node,
+                             "wrap it in a lambda")
+        meta = f'{{.name = "{stubs[0].name}"}}'
+        many = FuncT((Var(Con(self.gen.registry.cls("tuple"), (Var(ANY),))),), Var(ANY))
+        if not isinstance(want, FuncT) and len(stubs) == 1 and stubs[0].params \
+                and stubs[0].params[0].kind == "vararg":
+            back = "" if isinstance(ty, FuncT) and type_of(ty.ret) is NONE else "return "
+            return Ex(f"[](py::VTuple<py::Any> xs) {{ {back}{name}_star(xs); }}",
+                      FuncT(many.params, ty.ret if isinstance(ty, FuncT) else Var(ANY)), raw=True,
+                      meta=meta[:-1] + ", .varargs = true}")
+        own = self.ty(node)
+        if isinstance(own, FuncT) and len(own.params) > 1 and not isinstance(want, FuncT):
+            pass                            # inference knows how it is called
+        elif name in ("py::max", "py::min") and not isinstance(want, FuncT):
+            return Ex(f"[](py::VTuple<py::Any> xs) {{ return py::Any(py::len(xs) == 1 ? "
+                      f"{name}(xs[0]) : {name}_star(xs)); }}", many, raw=True,
+                      meta=meta[:-1] + ", .varargs = true}")
+        if isinstance(ty, FuncT):
+            names = ["x"] if len(ty.params) == 1 else [f"x{i + 1}" for i in range(len(ty.params))]
+            head = ", ".join(f"{self.types.slot(p)} {n}" for p, n in zip(ty.params, names))
+            body = f"{name}({', '.join(names)})"
+            back = "" if type_of(ty.ret) is NONE else "return "
+            return Ex(f"[]({head}) {{ {back}{body}; }}", ty, raw=True, meta=meta)
+        return Ex(f"[](const auto&... x) {{ return {name}(x...); }}", ty, raw=True, meta=meta)
+
+    def _attr_method(self, node: ast.Attribute, want: Optional[Type]) -> Ex:
+        """A bound method as a value (or Class.method, unbound)."""
+        func: FuncInfo = node.sym
+        ty = self._func_type(func)
+        if func.kind in ("staticmethod", "classmethod"):
+            return self.callable(func, self.func_name(func))
+        params = [(self.types.slot(p.info.var), p.info.cpp_name) for p in self.meta_order(func)]
+        recv = self.names.fresh("self" if self.is_self(node.value) else "obj")
+        if isinstance(getattr(node.value, "sym", None), ClassInfo):
+            return self._unbound_method(node, func, recv)
+        call = f"{recv}->{func.cpp_name}({', '.join(p.info.cpp_name for p in func.params)})"
+        back = "" if func.ret.type is NONE else "return "
+        meta = self.func_meta(func)[:-1] + ", .method = true}"
+        head = ", ".join(f"{t} {n}" for t, n in params)
+        return Ex(f"[{recv} = {self.own(node.value).code}]({head}) {{ {back}{call}; }}", ty,
+                  raw=True, meta=meta)
+
+    def _unbound_method(self, node: ast.Attribute, func: FuncInfo, recv: str) -> Ex:
+        """Class.method: a function that takes the object first."""
+        cls: ClassInfo = node.value.sym
+        whole = self.ty(node)
+        taken = slot(whole.params[0]) if isinstance(whole, FuncT) and whole.params else InstT(cls)
+        obj = recv                               # one decorator for several classes: any object
+        if not self.types.same(taken, InstT(cls)):
+            obj = self.types.convert(Ex(recv, taken), InstT(cls)).code
+        params, args = [f"{self.types.cpp(taken)} {recv}"], {}
+        for p in self.meta_order(func):
+            name, ty = p.info.cpp_name, self.types.slot(p.info.var)
+            args[p.name] = name
+            if p.kind == "kwarg" and slot(slot(p.info.var).args[0]) is not STR:
+                args[p.name] = f"{ty}::make({name})"
+                ty = f"py::Dict<py::Str, {self.types.slot(slot(p.info.var).args[1])}>"
+            params.append(f"{ty} {name}")
+        # Python takes the method of this very class, also for an object of a subclass.
+        owner = f"{self.class_ref(func.cls)}::" if func.is_overridden and not func.is_abstract else ""
+        call = f"{obj}->{owner}{func.cpp_name}({', '.join(args[p.name] for p in func.params)})"
+        back = "" if self.types.ret(func.ret) == "void" else "return "
+        first = (func.node.args.posonlyargs + func.node.args.args)[0].arg
+        meta = self.func_meta(func)
+        meta = meta.replace(".params = {", f'.params = {{"{first}", ', 1) if ".params = {" in meta \
+            else meta.replace(", ", f', .params = {{"{first}"}}, ', 1) if ", " in meta \
+            else meta[:-1] + f', .params = {{"{first}"}}}}'
+        ty = self._func_type(func)
+        return Ex(f"[]({', '.join(params)}) {{ {back}{call}; }}",
+                  FuncT((Var(taken), *ty.params), ty.ret), raw=True, meta=meta)
+
+    def _attr_stubmethod(self, node: ast.Attribute, want: Optional[Type]) -> Ex:
+        """xs.append or str.upper as a value."""
+        stubs: list[StubFunc] = node.sym if isinstance(node.sym, list) else [node.sym]
+        stub = stubs[0]
+        ty = want if isinstance(want, FuncT) else self.ty(node)
+        unbound = isinstance(getattr(node.value, "sym", None), StubClass)
+        if "::" in stub.cpp:
+            return self.stub_value(stubs, node, want)
+        void = isinstance(ty, FuncT) and type_of(ty.ret) is NONE
+        back = "" if void else "return "
+        if unbound:
+            cls: StubClass = node.value.sym
+            return Ex(f"[](const {cls.cpp if not cls.type_params else 'auto'}& x) "
+                      f"{{ {back}x.{stub.cpp}(); }}", ty, raw=True)
+        recv = self.names.fresh("obj")
+        arrow = "->" if self._is_ref(self.ty(node.value)) else "."
+        if isinstance(ty, FuncT):
+            names = [f"x{i + 1}" for i in range(len(ty.params))]
+            head = ", ".join(f"{self.types.slot(p)} {n}" for p, n in zip(ty.params, names))
+            args = ", ".join(names)
+        else:
+            head, args = "const auto&... x", "x..."
+        source = self.own(node.value)
+        code = source.code
+        if source.raw and source.ty is STR:                    # `"abc".index`
+            code = f"py::Str({code})"
+        return Ex(f"[{recv} = {code}]({head}) "
+                  f"{{ {back}{recv}{arrow}{stub.cpp}({args}); }}", ty, raw=True,
+                  meta=f'{{.name = "{stub.name}"}}')
+
+
+def _any_var():
+    from ..types import Var
+    return Var(ANY)
+
+
+__all__ = ["CallMixin", "Part", "class_has_member"]

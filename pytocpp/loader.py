@@ -1,0 +1,333 @@
+"""Finding and parsing the program: the main file and every module it imports.
+
+Annotates import statements (all plain attributes on the AST node):
+
+  Import       .bindings: [(bound name, ModuleInfo | StubModule)]
+  ImportFrom   .module_obj: ModuleInfo | StubModule | None,
+               .submodules: {name: ModuleInfo} for `from package import module`
+  both         .init_modules: [ModuleInfo] whose top-level code this import runs (once),
+                              in order
+               .type_only: True below `if TYPE_CHECKING:` (nothing runs)
+  If, IfExp, While   .const: True / False when decided before running, else None
+"""
+from __future__ import annotations
+
+import ast
+import re
+import sys
+import warnings
+from pathlib import Path
+from typing import Iterator, Optional, Union
+
+from .errors import TranslateError
+from .model import ModuleInfo, StubModule
+from .names import cpp_ident, namespace_ident
+from .stubs import StubRegistry
+
+AnyModule = Union[ModuleInfo, StubModule]
+
+C_EXTENSIONS = set("""numpy scipy pandas matplotlib torch tensorflow sklearn cv2 PIL jax numba
+cython lxml psycopg2 pygame h5py sympy networkx""".split())
+_NEVER_SHADOWED = {"sys", "time", "builtins", "typing", "abc"}
+
+
+def static_condition(test: ast.expr, is_main: bool) -> Optional[bool]:
+    """The value of a condition that is known before the program runs."""
+    if isinstance(test, ast.Constant):
+        return bool(test.value)
+    if isinstance(test, ast.Name) and test.id == "TYPE_CHECKING":
+        return False
+    if isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING":
+        return False
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        inner = static_condition(test.operand, is_main)
+        return None if inner is None else not inner
+    if isinstance(test, ast.Compare) and len(test.ops) == 1:
+        sides = [test.left, test.comparators[0]]
+        names = [s.id for s in sides if isinstance(s, ast.Name)]
+        texts = [s.value for s in sides if isinstance(s, ast.Constant)]
+        if names == ["__name__"] and texts == ["__main__"]:
+            if isinstance(test.ops[0], (ast.Eq, ast.Is)):
+                return is_main
+            if isinstance(test.ops[0], (ast.NotEq, ast.IsNot)):
+                return not is_main
+    return None
+
+
+def _mentions_type_checking(test: ast.expr) -> bool:
+    return any(isinstance(n, (ast.Name, ast.Attribute))
+               and (getattr(n, "id", None) or getattr(n, "attr", None)) == "TYPE_CHECKING"
+               for n in ast.walk(test))
+
+
+def child_statements(node: ast.AST) -> Iterator[ast.AST]:
+    """Children of ``node`` without the branches of an `if` that never run."""
+    if isinstance(node, ast.If) and getattr(node, "const", None) is not None:
+        yield node.test
+        yield from node.body if node.const else node.orelse     # type: ignore[attr-defined]
+        return
+    yield from ast.iter_child_nodes(node)
+
+
+class Loader:
+    def __init__(self, main_path: str, registry: StubRegistry):
+        self.registry = registry
+        self.main_path = Path(main_path)
+        self.root = self.main_path.resolve().parent
+        self.modules: dict[str, ModuleInfo] = {}
+        self.order: list[ModuleInfo] = []
+        self.stub_modules: set[str] = set()
+
+    def load(self) -> ModuleInfo:
+        main = self._read(self.main_path.stem, self.main_path, is_main=True)
+        self._imports(main)
+        self.order.append(main)
+        return main
+
+    # -- reading files -------------------------------------------------------
+    def _read(self, name: str, path: Path, is_main: bool = False,
+              is_package: bool = False) -> ModuleInfo:
+        try:
+            source = path.read_text(encoding="utf-8-sig")
+        except FileNotFoundError:
+            raise TranslateError("file not found", path=str(path)) from None
+        except UnicodeDecodeError as exc:
+            raise TranslateError(f"not valid UTF-8: {exc}", path=str(path)) from None
+        except OSError as exc:
+            raise TranslateError(str(exc), path=str(path)) from None
+        try:
+            tree = ast.parse(source, str(path))
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                compile(source, str(path), "exec", dont_inherit=True)   # `return` outside a
+                                                      # function and the like; nothing runs
+        except SyntaxError as exc:
+            at = ast.Pass(lineno=exc.lineno or 1, col_offset=max((exc.offset or 1) - 1, 0))
+            raise TranslateError(f"invalid Python: {exc.msg}", at, str(path)) from None
+        except ValueError as exc:
+            raise TranslateError(f"invalid Python: {exc}", path=str(path)) from None
+        namespace = "::".join(namespace_ident(re.sub(r"^(?=\d)|\W", "_", part)) for part in name.split("."))
+        module = ModuleInfo(name, str(path), tree, namespace, is_main=is_main,
+                            source=source, is_package=is_package)
+        module.submodules = {}                               # type: ignore[attr-defined]
+        self._settle_optional_imports(tree)
+        _mark_conditions(tree, is_main)
+        return module
+
+    def _settle_optional_imports(self, tree: ast.Module) -> None:
+        """`try: import x` / `except ImportError: ...`: decide now which one happens."""
+        for node in ast.walk(tree):
+            for field in ("body", "orelse", "finalbody"):
+                body = getattr(node, field, None)
+                if not isinstance(body, list):
+                    continue
+                for i in range(len(body) - 1, -1, -1):
+                    if _is_optional_import(body[i]):
+                        body[i:i + 1] = self._chosen_branch(body[i])
+
+    def _chosen_branch(self, node: ast.Try) -> list[ast.stmt]:
+        for stmt in node.body:
+            names = [a.name for a in stmt.names] if isinstance(stmt, ast.Import) else \
+                [stmt.module or ""] if stmt.level == 0 else []   # type: ignore[attr-defined]
+            for name in names:
+                if self._find(name) is None and self.registry.module(name) is None:
+                    return node.handlers[0].body + node.finalbody
+        return node.body + node.orelse + node.finalbody
+
+    def _find(self, name: str) -> Optional[tuple[Path, bool]]:
+        base = self.root.joinpath(*name.split("."))
+        if (base / "__init__.py").is_file():
+            return base / "__init__.py", True
+        if base.with_name(base.name + ".py").is_file():
+            return base.with_name(base.name + ".py"), False
+        if base.is_dir() and any(base.glob("*.py")):
+            return base, True                                # namespace package
+        return None
+
+    def _user_module(self, name: str) -> Optional[ModuleInfo]:
+        """Load module ``name`` (its parents must be loaded already)."""
+        if name in self.modules:
+            return self.modules[name]
+        if name.split(".")[0] in _NEVER_SHADOWED:
+            return None
+        found = self._find(name)
+        if found is None:
+            return None
+        path, is_package = found
+        if path.resolve() == self.main_path.resolve():
+            raise TranslateError("a module imports the main script; Python would run it twice",
+                                 path=str(path))
+        if path.is_dir():
+            module = ModuleInfo(name, str(path), ast.Module([], []),
+                                "::".join(map(namespace_ident, name.split("."))), is_package=True)
+            module.submodules = {}                           # type: ignore[attr-defined]
+        else:
+            module = self._read(name, path, is_package=is_package)
+        self.modules[name] = module
+        parent, _, last = name.rpartition(".")
+        if parent:
+            self.modules[parent].submodules[last] = module   # type: ignore[attr-defined]
+        self._imports(module)
+        self.order.append(module)
+        return module
+
+    # -- import statements ---------------------------------------------------
+    def _imports(self, module: ModuleInfo) -> None:
+        todo: list[tuple[ast.AST, bool]] = [(module.tree, False)]
+        while todo:
+            node, type_only = todo.pop(0)
+            if isinstance(node, ast.If) and _mentions_type_checking(node.test):
+                dead = node.orelse if node.const else node.body   # type: ignore[attr-defined]
+                todo = [(n, True) for n in dead] + todo
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                node.type_only = type_only                   # type: ignore[attr-defined]
+                node.init_modules = []                       # type: ignore[attr-defined]
+                if isinstance(node, ast.Import):
+                    self._import(node, module, type_only)
+                else:
+                    self._import_from(node, module, type_only)
+                if not type_only:
+                    for m in node.init_modules:              # type: ignore[attr-defined]
+                        if m not in module.imports:
+                            module.imports.append(m)
+            else:
+                todo = [(n, type_only) for n in child_statements(node)] + todo
+
+    def _resolve(self, name: str, node: ast.AST, module: ModuleInfo,
+                 inits: list[ModuleInfo]) -> AnyModule:
+        """The module ``name``, loading its parent packages first."""
+        parts = name.split(".")
+        found: Optional[ModuleInfo] = None
+        for i in range(len(parts)):
+            prefix = ".".join(parts[: i + 1])
+            found = self._user_module(prefix)
+            if found is None:
+                break
+            inits.append(found)
+        if found is not None:
+            return found
+        stub = None if inits else self.registry.module(name)
+        if stub is not None:
+            if self.registry.has_runtime(name):
+                self.stub_modules.add(name)
+            return stub
+        raise self._missing(name, node, module)
+
+    def _missing(self, name: str, node: ast.AST, module: ModuleInfo) -> TranslateError:
+        top = name.split(".")[0]
+        if top in C_EXTENSIONS:
+            text = (f"module '{name}' is built on compiled C/C++/Fortran extensions, "
+                    "which cannot be translated from Python source")
+            hint = "only pure Python modules next to the main file can be translated"
+        elif top in sys.stdlib_module_names:
+            text = f"standard library module '{name}' is not supported by the C++ runtime"
+            hint = "supported: " + ", ".join(sorted(
+                p.stem for p in self.registry.directory.glob("*.pyi") if p.stem != "builtins"))
+        else:
+            text = f"no module named '{name}'"
+            hint = f"looked in {self.root}; installed packages are not searched"
+        return TranslateError(text, node, module.path, hint)
+
+    def _import(self, node: ast.Import, module: ModuleInfo, type_only: bool) -> None:
+        bindings: list[tuple[str, AnyModule]] = []
+        for alias in node.names:
+            inits: list[ModuleInfo] = []
+            try:
+                target = self._resolve(alias.name, node, module, inits)
+            except TranslateError:
+                if type_only:
+                    continue
+                raise
+            node.init_modules += inits                       # type: ignore[attr-defined]
+            if alias.asname:
+                bindings.append((alias.asname, target))
+            else:
+                bindings.append((alias.name.split(".")[0], self._top(alias.name, target)))
+        node.bindings = bindings                             # type: ignore[attr-defined]
+
+    def _top(self, name: str, target: AnyModule) -> AnyModule:
+        """`import a.b` binds `a`, through which `a.b` is reachable."""
+        parts = name.split(".")
+        if len(parts) == 1:
+            return target
+        if isinstance(target, ModuleInfo):
+            return self.modules[parts[0]]
+        top = self.registry.module(parts[0])
+        if top is None:
+            top = StubModule(parts[0])
+            self.registry._modules[parts[0]] = top
+        holder = top
+        holder.__dict__.setdefault("submodules", {})[parts[1]] = target
+        return top
+
+    def _import_from(self, node: ast.ImportFrom, module: ModuleInfo, type_only: bool) -> None:
+        inits: list[ModuleInfo] = []
+        node.submodules = {}                                 # type: ignore[attr-defined]
+        node.module_obj = None                               # type: ignore[attr-defined]
+        name = self._absolute(node, module)
+        try:
+            target = self._resolve(name, node, module, inits)
+        except TranslateError:
+            if type_only:
+                return
+            raise
+        node.module_obj = target                             # type: ignore[attr-defined]
+        for alias in node.names:
+            if isinstance(target, ModuleInfo) and target.is_package and alias.name != "*":
+                if _binds(target.tree, alias.name):
+                    continue
+                sub = self._user_module(f"{name}.{alias.name}")
+                if sub is not None:
+                    node.submodules[alias.name] = sub        # type: ignore[attr-defined]
+                    inits.append(sub)
+            elif isinstance(target, StubModule):
+                sub_stub = self.registry.module(f"{name}.{alias.name}")
+                if sub_stub is not None:
+                    node.submodules[alias.name] = sub_stub   # type: ignore[attr-defined]
+                    self.stub_modules.add(sub_stub.name)
+        node.init_modules = inits                            # type: ignore[attr-defined]
+
+    def _absolute(self, node: ast.ImportFrom, module: ModuleInfo) -> str:
+        if not node.level:
+            return node.module or ""
+        if module.is_main:
+            raise TranslateError("relative import in the main script (Python rejects it too)",
+                                 node, module.path)
+        package = module.name.split(".")
+        if not module.is_package:
+            package = package[:-1]
+        if node.level - 1 >= len(package):
+            raise TranslateError("relative import goes above the top package", node, module.path)
+        package = package[: len(package) - (node.level - 1)]
+        return ".".join(package + ([node.module] if node.module else []))
+
+
+def _is_optional_import(node: ast.AST) -> bool:
+    if not isinstance(node, ast.Try) or len(node.handlers) != 1 or node.handlers[0].name:
+        return False
+    caught = node.handlers[0].type
+    return (all(isinstance(s, (ast.Import, ast.ImportFrom)) for s in node.body)
+            and (caught is None or (isinstance(caught, ast.Name) and caught.id in
+                                    ("ImportError", "ModuleNotFoundError", "Exception"))))
+
+
+def _binds(tree: ast.Module, name: str) -> bool:
+    """Does the top level of a package define ``name`` itself (not as a submodule)?"""
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.ClassDef)) and stmt.name == name:
+            return True
+        if isinstance(stmt, ast.ImportFrom):
+            relative_self = stmt.level == 1 and not stmt.module
+            if not relative_self and any((a.asname or a.name) == name for a in stmt.names):
+                return True
+        if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+            targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+            if any(isinstance(t, ast.Name) and t.id == name for t in targets):
+                return True
+    return False
+
+
+def _mark_conditions(tree: ast.Module, is_main: bool) -> None:
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.If, ast.IfExp, ast.While)):
+            node.const = static_condition(node.test, is_main)   # type: ignore[attr-defined]

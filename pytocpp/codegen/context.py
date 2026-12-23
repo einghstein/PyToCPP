@@ -1,0 +1,202 @@
+"""Program-wide facts shared by all emitters: names, usage, runtime symbols."""
+from __future__ import annotations
+
+import ast
+import re
+from functools import lru_cache
+from pathlib import Path
+from typing import Iterator, Optional
+
+from ..errors import TranslateError
+from ..model import ClassInfo, FuncInfo, ModuleInfo, Program, VarInfo
+from ..types import ANY, FuncT, type_of
+from .comments import Comments
+from .cpptypes import TypeSpeller
+from .effects import EffectAnalysis
+
+_COMMENT_OR_STRING = re.compile(
+    r"//[^\n]*|/\*.*?\*/|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'", re.S)
+_NAME_BEFORE_PAREN = re.compile(r"([A-Za-z_]\w*)\s*\(")
+
+
+def runtime_dir() -> Path:
+    here = Path(__file__).resolve()
+    for base in (here.parents[2], here.parents[1]):
+        if (base / "runtime" / "pyrt").is_dir():
+            return base / "runtime"
+    return here.parents[2] / "runtime"
+
+
+@lru_cache(maxsize=1)
+def runtime_functions() -> frozenset[str]:
+    """Functions that argument-dependent lookup can find in namespace py."""
+    found: set[str] = set()
+    for path in sorted((runtime_dir() / "pyrt").glob("*.hpp")):
+        text = _COMMENT_OR_STRING.sub('""', path.read_text(encoding="utf-8"))
+        text = re.sub(r"^\s*#.*?(?<!\\)$", "", text, flags=re.M | re.S)
+        for match in re.finditer(r"\bfriend\b[^;{]*", text):
+            found.update(_NAME_BEFORE_PAREN.findall(match.group()))
+        found.update(_namespace_level_functions(text))
+    return frozenset(found)
+
+
+def _namespace_level_functions(text: str) -> Iterator[str]:
+    stack: list[bool] = []              # is this brace a namespace?
+    start = 0
+    for match in re.finditer(r"[{};]", text):
+        head = text[start:match.start()]
+        start = match.end()
+        at_namespace = all(stack)
+        token = match.group()
+        if token != "}" and at_namespace and "namespace" not in head:
+            yield from _NAME_BEFORE_PAREN.findall(head)
+        if token == "{":
+            stack.append(bool(re.search(r"\bnamespace\b[^()]*$", head)))
+        elif token == "}" and stack:
+            stack.pop()
+
+
+class Names:
+    """Fresh identifiers for one top-level function."""
+
+    def __init__(self, reserved: set[str]) -> None:
+        self.used = set(reserved)
+
+    def fresh(self, base: str) -> str:
+        name, count = base, 1
+        while name in self.used:
+            count += 1
+            name = f"{base}{count}"
+        self.used.add(name)
+        return name
+
+
+class Generator:
+    """Everything the emitters need to know about the whole program."""
+
+    def __init__(self, program: Program) -> None:
+        self.program = program
+        self.options = program.options
+        self.effects = EffectAnalysis()
+        self.effects.dynamic = program.dynamic_attrs
+        self._in_init = False
+        self._callees: set[int] = set()
+        registry = getattr(program, "registry", None)
+        self.registry = registry
+        self.list_class = registry.cls("list") if registry is not None else None
+        self.comments: dict[ModuleInfo, Comments] = {}
+        self.identifiers: set[str] = set()          # every name in the sources
+        self.member_names: set[str] = set()         # C++ names of variables and functions
+        self.read: set[VarInfo] = set()             # variables somebody reads
+        self.shared: set[VarInfo] = set()           # globals used outside top-level code
+        self.function_names = False                 # does anything ask for f.__name__?
+        self.uses_asdict = False                    # dataclasses.asdict() is called
+        self.method_values: set[str] = set()        # methods read by name, not just called
+        self.support: set[str] = set()              # helpers of support.py in use
+        for module in program.modules:
+            source = getattr(module, "source", None)
+            if source is None:
+                source = Path(module.path).read_text(encoding="utf-8-sig")
+            self.comments[module] = Comments(source)
+            self._scan(module.tree, module, True)
+        for cls in program.classes:
+            for group in (cls.fields, cls.class_attrs, cls.methods):
+                self.member_names.update(info.cpp_name for info in group.values())
+            self.member_names.update(cls.properties)
+        for func in program.functions:
+            self.member_names.add(func.cpp_name)
+            self.member_names.update(info.cpp_name for info in func.locals.values())
+        for module in program.modules:
+            self.member_names.update(i.cpp_name for i in module.globals.values())
+
+    # -- pre-scan ----------------------------------------------------------
+    def _scan(self, node: ast.AST, module: ModuleInfo, top: bool) -> None:
+        if isinstance(node, ast.Name):
+            self.identifiers.add(node.id)
+            self._use(getattr(node, "sym", None), node.ctx, top)
+        elif isinstance(node, ast.Attribute):
+            self.identifiers.add(node.attr)
+            if node.attr in ("__name__", "__qualname__"):
+                ty = type_of(getattr(node.value, "ty", None) or ANY)
+                self.function_names |= ty is ANY or isinstance(ty, FuncT)
+            self._use(getattr(node, "sym", None), node.ctx, False)
+            if not isinstance(node.ctx, ast.Load) and not (
+                    self._in_init and getattr(node.value, "is_self", False)):
+                self.effects.mutable.add(getattr(node, "sym", None))
+        elif isinstance(node, ast.arg):
+            self.identifiers.add(node.arg)
+        elif isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+            self.identifiers.add(node.name)
+        call = getattr(node, "call", None)
+        if call is not None and call.kind == "special":
+            self.uses_asdict |= call.target == "dataclass_asdict"
+            if call.target in ("getattr", "hasattr"):
+                name = getattr(node.args[1], "value", None)
+                self.method_values |= {name} if isinstance(name, str) else self.program.dynamic_attrs
+        if isinstance(node, ast.Call):
+            self._callees.add(id(node.func))
+        elif isinstance(node, ast.Attribute) and getattr(node, "access", "") == "dynamic" \
+                and id(node) not in self._callees:
+            self.method_values.add(node.attr)
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                self.identifiers.add(alias.asname or alias.name.split(".")[0])
+                info = getattr(alias, "sym", None)
+                if isinstance(info, VarInfo):
+                    self.shared.add(info)
+        inner = top and not isinstance(node, (ast.FunctionDef, ast.Lambda, ast.ClassDef))
+        saved = self._in_init
+        if isinstance(node, (ast.FunctionDef, ast.Lambda)):
+            self._in_init = getattr(node, "name", "") in ("__init__", "__post_init__")
+        for child in ast.iter_child_nodes(node):
+            self._scan(child, module, inner)
+        self._in_init = saved
+
+    def _use(self, info: object, ctx: ast.expr_context, top: bool) -> None:
+        if isinstance(info, VarInfo):
+            if isinstance(ctx, ast.Load):
+                self.read.add(info)
+            if not top:
+                self.shared.add(info)
+
+    def is_local_global(self, info: VarInfo) -> bool:
+        """A module variable only its own top-level code uses: a local of py_init."""
+        return (info.kind == "global" and info not in self.shared and not info.captured
+                and isinstance(info.owner, ModuleInfo) and info.owner.is_main)
+
+    # -- names -------------------------------------------------------------
+    def speller(self, namespace: str) -> TypeSpeller:
+        return TypeSpeller(self, namespace)
+
+    def names(self) -> Names:
+        return Names(self.identifiers | self.member_names | {"py"})
+
+    def qualify(self, namespace: str, name: str, current: str, force: bool = False) -> str:
+        if namespace == current and not force:
+            return name
+        prefix = "::" if any(c.cpp_name == namespace.split("::")[0]
+                             for c in self.program.classes) else ""
+        return f"{prefix}{namespace}::{name}"
+
+    def is_ambiguous_type(self, cls: ClassInfo) -> bool:
+        """Is the class name also a variable or function somewhere?"""
+        return cls.cpp_name in self.member_names
+
+    def error(self, message: str, node: Optional[ast.AST], module: ModuleInfo,
+              hint: Optional[str] = None) -> TranslateError:
+        return TranslateError(message, node, module.path, hint)
+
+
+def class_has_member(cls: Optional[ClassInfo], name: str) -> bool:
+    """Would an unqualified ``name`` inside a method of ``cls`` find a member?"""
+    if cls is None:
+        return False
+    for base in cls.mro:
+        if base.is_stub:
+            if name in base.methods or name in base.attrs:
+                return True
+            continue
+        infos = [*base.fields.values(), *base.class_attrs.values(), *base.methods.values()]
+        if name in base.properties or any(i.cpp_name == name for i in infos):
+            return True
+    return False

@@ -1,0 +1,252 @@
+// The exception classes and the functions that raise them.
+#pragma once
+
+#include "exceptions.hpp"
+#include "func.hpp"
+
+namespace py {
+
+class BaseException : public Object {
+ public:
+  VTuple<Any> args;
+  Ref<BaseException> __cause__;       // raise ... from X
+  Ref<BaseException> __context__;     // what was being handled when this was raised
+  bool __suppress_context__ = false;  // set by `from`
+  std::vector<Str> notes;             // add_note()
+
+  template <class... A>
+  void __init__(const A&... a) { set_args(a...); }
+  // Called by py::make before __init__, as BaseException.__new__ does.
+  template <class... A>
+  void py_new_args(const A&... a) { set_args(a...); }
+
+  Str py_type_name() override { return "BaseException"; }
+  std::string_view py_module() override { return "builtins"; }
+  Str py_str() override;
+  Str py_repr() override;
+  Any py_getattr(std::string_view name) override;
+  bool py_hasattr(std::string_view name) override;
+  Any py_call_method(std::string_view name, const Args& call) override;
+
+  void add_note(const Str& note) { notes.push_back(note); }
+  Ref<BaseException> with_traceback(const Any&) { return self(this); }
+
+ private:
+  template <class... A>
+  void set_args(const A&... a) {
+    std::vector<Any> values;
+    values.reserve(sizeof...(A));
+    (values.push_back(Any(a)), ...);
+    args = VTuple<Any>::from(std::move(values));
+  }
+};
+
+class Exception : public BaseException {
+ public:
+  Str py_type_name() override { return "Exception"; }
+};
+
+#define X(name, base)                              \
+  class name : public base {                       \
+   public:                                         \
+    Str py_type_name() override { return #name; }  \
+  };
+PYRT_SIMPLE_EXCEPTIONS(X)
+
+class KeyError : public LookupError {
+ public:
+  Str py_type_name() override { return "KeyError"; }
+  Str py_str() override;  // repr of the key
+};
+
+class StopIteration : public Exception {
+ public:
+  Any value;
+  template <class... A>
+  void __init__(const A&... a) {
+    BaseException::__init__(a...);
+    if constexpr (sizeof...(A) > 0) value = args[0];
+  }
+  Str py_type_name() override { return "StopIteration"; }
+  Any py_getattr(std::string_view name) override;
+};
+
+class SystemExit : public BaseException {
+ public:
+  Any code;
+  template <class... A>
+  void __init__(const A&... a) {
+    BaseException::__init__(a...);
+    if constexpr (sizeof...(A) == 1) code = args[0];
+    if constexpr (sizeof...(A) > 1) code = Any(args);
+  }
+  Str py_type_name() override { return "SystemExit"; }
+  Any py_getattr(std::string_view name) override;
+};
+
+class OSError : public Exception {
+ public:
+  Any errno_, strerror, filename;
+  template <class... A>
+  void __init__(const A&... a) {
+    BaseException::__init__(a...);
+    if constexpr (sizeof...(A) >= 2) {
+      errno_ = args[0];
+      strerror = args[1];
+      if constexpr (sizeof...(A) >= 3) filename = args[2];
+      args = VTuple<Any>::from(std::vector<Any>{errno_, strerror});
+    }
+  }
+  Str py_type_name() override { return "OSError"; }
+  Str py_str() override;
+  Any py_getattr(std::string_view name) override;
+};
+PYRT_OS_EXCEPTIONS(X)
+#undef X
+
+// ---- Bodies ----------------------------------------------------------------
+inline Str BaseException::py_str() {
+  const Int n = len(args);
+  if (n == 0) return "";
+  return n == 1 ? str(args[0]) : repr(args);
+}
+inline Str BaseException::py_repr() {
+  std::string out = py_type_name().to_std();
+  if (len(args) == 1) {
+    out += '(';
+    append_repr(out, args[0]);
+    out += ')';
+  } else {
+    append_repr(out, args);
+  }
+  return out;
+}
+inline Any BaseException::py_getattr(std::string_view name) {
+  if (name == "args") return args;
+  if (name == "__cause__") return __cause__;
+  if (name == "__context__") return __context__;
+  if (name == "__suppress_context__") return __suppress_context__;
+  if (name == "__traceback__") return None;
+  return Object::py_getattr(name);
+}
+inline bool BaseException::py_hasattr(std::string_view name) {
+  return name == "args" || name == "__cause__" || name == "__context__" || name == "__traceback__" ||
+         Object::py_hasattr(name);
+}
+inline Any BaseException::py_call_method(std::string_view name, const Args& call) {
+  if (name == "add_note") {
+    add_note(BoundArgs(name, call, {"note"}, 1).get<Str>(0));
+    return None;
+  }
+  if (name == "with_traceback") return self(this);
+  return Object::py_call_method(name, call);
+}
+inline Str KeyError::py_str() { return len(args) == 1 ? repr(args[0]) : BaseException::py_str(); }
+inline Any StopIteration::py_getattr(std::string_view name) {
+  return name == "value" ? value : BaseException::py_getattr(name);
+}
+inline Any SystemExit::py_getattr(std::string_view name) {
+  return name == "code" ? code : BaseException::py_getattr(name);
+}
+inline Str OSError::py_str() {
+  if (errno_.is_none() && strerror.is_none()) return BaseException::py_str();
+  std::string out = "[Errno ";
+  append_str(out, errno_);
+  out += "] ";
+  append_str(out, strerror);
+  if (!filename.is_none()) {
+    out += ": ";
+    append_repr(out, filename);
+  }
+  return out;
+}
+inline Any OSError::py_getattr(std::string_view name) {
+  if (name == "errno") return errno_;
+  if (name == "strerror") return strerror;
+  if (name == "filename") return filename;
+  return BaseException::py_getattr(name);
+}
+
+inline Ref<BaseException> Raised::exc() const { return as<BaseException>(); }
+
+namespace detail {
+
+// The Python exception being handled right now, for __context__.
+PYRT_COLD inline Ref<BaseException> handled_exception() {
+  if (const auto current = std::current_exception()) {
+    try {
+      std::rethrow_exception(current);
+    } catch (const Raised& r) {
+      return r.exc();
+    } catch (...) {
+    }
+  }
+  return None;
+}
+
+PYRT_COLD inline void link_context(const Ref<BaseException>& e) {
+  auto context = handled_exception();
+  // Never link an exception to itself, however indirectly.
+  for (auto* x = context.get(); x; x = x->__context__.get())
+    if (x == e.get()) context = None;
+  if (context && !e->__context__) e->__context__ = context;
+}
+// Inlined: every C++ frame that has to be unwound costs time.
+[[noreturn]] PYRT_INLINE void do_raise(const Ref<BaseException>& e) {
+  link_context(e);
+  throw Raised(e);
+}
+
+inline Ref<BaseException> as_exception(const Any& e) {
+  auto* x = dynamic_cast<BaseException*>(e.object());
+  if (!x) throw_type_error("exceptions must derive from BaseException");
+  return Ref<BaseException>(x);
+}
+
+}  // namespace detail
+
+template <class E>
+[[noreturn]] void raise(const Ref<E>& e) {
+  if (!e) throw_type_error("exceptions must derive from BaseException");
+  detail::do_raise(e);
+}
+template <class E, class C>
+[[noreturn]] void raise(const Ref<E>& e, const C& cause) {
+  if (!e) throw_type_error("exceptions must derive from BaseException");
+  Ref<BaseException> x = e;
+  const Any c(cause);
+  x->__cause__ = c.is_none() ? Ref<BaseException>() : detail::as_exception(c);
+  x->__suppress_context__ = true;
+  detail::do_raise(x);
+}
+[[noreturn]] inline void raise(const Any& e) { detail::do_raise(detail::as_exception(e)); }
+[[noreturn]] inline void raise(const Any& e, const Any& cause) { raise(detail::as_exception(e), cause); }
+
+template <class E, class... A>
+[[noreturn]] PYRT_COLD void throw_new(A&&... args) {
+  detail::do_raise(make<E>(std::forward<A>(args)...));
+}
+template <class E>
+[[noreturn]] PYRT_COLD void throw_error(std::string_view message) {
+  detail::do_raise(make<E>(Str(message)));
+}
+
+[[noreturn]] PYRT_COLD inline void throw_int_overflow() {
+  throw_error<OverflowError>("integer result too large for 64 bits (translate with --bigint)");
+}
+[[noreturn]] PYRT_COLD inline void throw_zero_division(const char* m) { throw_error<ZeroDivisionError>(m); }
+[[noreturn]] PYRT_COLD inline void throw_value_error(std::string_view m) { throw_error<ValueError>(m); }
+[[noreturn]] PYRT_COLD inline void throw_type_error(std::string_view m) { throw_error<TypeError>(m); }
+[[noreturn]] PYRT_COLD inline void throw_overflow_error(std::string_view m) { throw_error<OverflowError>(m); }
+[[noreturn]] PYRT_COLD inline void throw_index_error(const char* m) { throw_error<IndexError>(m); }
+[[noreturn]] PYRT_COLD inline void throw_key_error(const Any& key) { throw_new<KeyError>(key); }
+[[noreturn]] PYRT_COLD inline void throw_stop_iteration() { throw Raised(make<StopIteration>()); }
+[[noreturn]] PYRT_COLD inline void throw_stop_iteration(const Any& v) { throw Raised(make<StopIteration>(v)); }
+[[noreturn]] PYRT_COLD inline void throw_attribute_error(std::string_view type, std::string_view attribute) {
+  throw_error<AttributeError>("'" + std::string(type) + "' object has no attribute '" + std::string(attribute) + "'");
+}
+[[noreturn]] PYRT_COLD inline void throw_none_attribute() {
+  throw_error<AttributeError>("'NoneType' object has no such attribute");
+}
+
+}  // namespace py

@@ -1,0 +1,238 @@
+// Func objects and dynamic argument binding.
+#pragma once
+
+#include "ops_impl.hpp"
+
+namespace py {
+
+namespace detail {
+
+class RequiredMarker final : public Object {
+ public:
+  Str py_type_name() override { return "required"; }
+};
+
+// Arguments sorted into parameters.
+struct Binding {
+  std::vector<Any> fixed;   // one per named parameter
+  std::vector<Any> extra;   // *args
+  std::vector<std::pair<Str, Any>> extra_kw;  // **kwargs
+};
+
+inline std::string quoted_list(const std::vector<std::string>& names) {  // 'a', 'b', and 'c'
+  std::string s;
+  for (std::size_t i = 0; i < names.size(); ++i) {
+    if (i > 0) s += names.size() == 2 ? " and " : i + 1 == names.size() ? ", and " : ", ";
+    s += "'" + names[i] + "'";
+  }
+  return s;
+}
+
+inline Binding bind_arguments(const FuncMeta& meta, const Args& args, std::size_t count) {
+  static const Any required = FuncMeta::required();
+  const std::string f = std::string(meta.name) + "()";
+  const std::size_t positional = count - static_cast<std::size_t>(meta.kwonly);
+  const auto name = [&](std::size_t i) { return i < meta.params.size() ? std::string(meta.params[i]) : "arg" + std::to_string(i + 1); };
+  Binding b;
+  b.fixed.assign(count, required);
+  const auto is_set = [&](std::size_t i) { return b.fixed[i].object() != required.object(); };
+  for (std::size_t i = 0; i < args.pos.size(); ++i) (i < positional ? b.fixed[i] : b.extra.emplace_back()) = args.pos[i];
+  std::size_t kwonly_given = 0;
+  for (const auto& [key, value] : args.kw) {
+    std::size_t i = 0;
+    while (i < count && key.view() != name(i)) ++i;
+    if (i < count) {
+      if (is_set(i)) throw_type_error(f + " got multiple values for argument '" + key.to_std() + "'");
+      b.fixed[i] = value;
+      kwonly_given += i >= positional;
+    } else if (meta.kwargs) {
+      b.extra_kw.emplace_back(key, value);
+    } else {
+      throw_type_error(f + " got an unexpected keyword argument '" + key.to_std() + "'");
+    }
+  }
+  const std::size_t first_default = count - std::min(count, meta.defaults.size());
+  const auto fallback = [&](std::size_t i) { return i < first_default ? required : meta.defaults[i - first_default]; };
+  if (!b.extra.empty() && !meta.varargs) {
+    const std::size_t self = meta.method ? 1 : 0, given = args.pos.size() + self, most = positional + self;
+    std::size_t least = self;
+    for (std::size_t i = 0; i < positional; ++i) least += fallback(i).object() == required.object();
+    const auto plural = [](std::size_t n) { return n == 1 ? std::string() : std::string("s"); };
+    std::string text = f + " takes " + (least < most ? "from " + std::to_string(least) + " to " : std::string()) +
+                       std::to_string(most) + " positional argument" + (least < most ? "s" : plural(most)) + " but " + std::to_string(given);
+    if (kwonly_given)
+      text += " positional argument" + plural(given) + " (and " + std::to_string(kwonly_given) + " keyword-only argument" + plural(kwonly_given) + ")";
+    throw_type_error(text + (given == 1 && !kwonly_given ? " was given" : " were given"));
+  }
+  for (const bool kwonly : {false, true}) {
+    std::vector<std::string> missing;
+    for (std::size_t i = kwonly ? positional : 0; i < (kwonly ? count : positional); ++i) {
+      if (is_set(i)) continue;
+      b.fixed[i] = fallback(i);
+      if (!is_set(i)) missing.push_back(name(i));
+    }
+    if (!missing.empty())
+      throw_type_error(f + " missing " + std::to_string(missing.size()) + " required " + (kwonly ? "keyword-only" : "positional") +
+                       " argument" + (missing.size() == 1 ? "" : "s") + ": " + quoted_list(missing));
+  }
+  return b;
+}
+
+template <class T>
+struct Rest {  // conversion of *args and **kwargs; other types never receive them
+  static T take(const Binding&) { throw_type_error("bad FuncMeta: no such parameter"); }
+};
+template <class T>
+struct Rest<VTuple<T>> {
+  static VTuple<T> take(const Binding& b) {
+    std::vector<T> items;
+    for (const Any& x : b.extra) items.push_back(cast<T>(x));
+    return VTuple<T>::from(std::move(items));
+  }
+};
+template <class K, class T>
+  requires(std::same_as<K, Str> || std::same_as<K, Any>)
+struct Rest<Dict<K, T>> {
+  static Dict<K, T> take(const Binding& b) {
+    auto d = Dict<K, T>::make();
+    for (const auto& [key, value] : b.extra_kw) d.set(K(key), cast<T>(value));
+    return d;
+  }
+};
+
+template <class Sig>
+struct Caller;
+template <class R, class... A>
+struct Caller<R(A...)> {
+  template <class T>
+  static T take(const Binding& b, std::size_t i) {
+    if (i < b.fixed.size()) return cast<T>(b.fixed[i]);
+    return Rest<T>::take(b);
+  }
+  template <class F>
+  static Any call(const FuncMeta& meta, F&& f, const Args& args) {
+    const Binding b = bind_arguments(meta, args, sizeof...(A) - meta.varargs - meta.kwargs);
+    return [&]<std::size_t... I>(std::index_sequence<I...>) {
+      if constexpr (std::is_void_v<R>) {
+        f(take<std::remove_cvref_t<A>>(b, I)...);
+        return Any();
+      } else {
+        return Any(f(take<std::remove_cvref_t<A>>(b, I)...));
+      }
+    }(std::index_sequence_for<A...>());
+  }
+};
+
+template <class F, class Sig>
+class FuncImpl;
+template <class F, class R, class... A>
+class FuncImpl<F, R(A...)> final : public FuncObj<R(A...)> {
+ public:
+  explicit FuncImpl(F f) : f_(std::move(f)) {}
+  R invoke(A... args) override {
+    using Q = std::invoke_result_t<F&, A...>;
+    if constexpr (std::is_void_v<R>) {
+      f_(std::forward<A>(args)...);
+    } else if constexpr (std::is_void_v<Q>) {
+      f_(std::forward<A>(args)...);
+      return cast<R>(None);
+    } else {
+      return cast<R>(f_(std::forward<A>(args)...));
+    }
+  }
+
+ private:
+  F f_;
+};
+
+}  // namespace detail
+
+inline Any FuncMeta::required() {
+  static const Any marker(static_cast<Object*>(new detail::RequiredMarker));
+  return marker;
+}
+
+inline Any FuncMeta::computed() {
+  static const Any marker(static_cast<Object*>(new detail::RequiredMarker));
+  return marker;
+}
+template <class T, class F>
+T given(const Any& argument, F&& make_default) {
+  if (argument.object() && argument.object() == FuncMeta::computed().object()) return to_value<T>(make_default());
+  return cast<T>(argument);
+}
+
+inline Str FuncBase::name() const {
+  if (!meta) return "<lambda>";
+  const std::string_view full(meta->name);
+  return full.substr(full.rfind('.') + 1);  // npos + 1 == 0
+}
+inline Str FuncBase::qualname() const { return meta ? meta->name : "<lambda>"; }
+inline Str FuncBase::py_type_name() { return "function"; }
+inline Str FuncBase::py_repr() {
+  char address[32];
+  std::snprintf(address, sizeof address, " at 0x%012llx>", static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(this)));
+  return "<function " + std::string(meta ? meta->name : "<lambda>") + address;
+}
+inline Any FuncBase::py_getattr(std::string_view attribute) {
+  if (attribute == "__name__") return name();
+  if (attribute == "__qualname__") return meta ? meta->name : "<lambda>";
+  return Object::py_getattr(attribute);
+}
+inline bool FuncBase::py_hasattr(std::string_view attribute) {
+  return attribute == "__name__" || attribute == "__qualname__" || attribute == "__call__";
+}
+
+template <class Sig, class F>
+Any call_bound(const FuncMeta& meta, F&& f, const Args& args) {
+  return detail::Caller<Sig>::call(meta, std::forward<F>(f), args);
+}
+template <class R, class... A>
+Any FuncObj<R(A...)>::py_call(const Args& args) {
+  static const FuncMeta plain;
+  return call_bound<R(A...)>(meta ? *meta : plain, [this](auto&&... a) -> R { return invoke(std::forward<decltype(a)>(a)...); }, args);
+}
+template <class R, class... A>
+template <class F>
+  requires(!PyValue<F> && std::invocable<std::decay_t<F>&, A...>)
+Func<R(A...)>::Func(F&& f) : p_(new detail::FuncImpl<std::decay_t<F>, R(A...)>(std::forward<F>(f))) {}
+
+template <class Sig, class F>
+Func<Sig> func(F&& f, FuncMeta meta) {
+  Func<Sig> r(std::forward<F>(f));
+  r.get()->meta = std::make_shared<const FuncMeta>(std::move(meta));
+  return r;
+}
+
+// Any callable object can serve as a Func: calls are converted.
+template <class R, class... A>
+struct AnyTraits<Func<R(A...)>> {
+  using F = Func<R(A...)>;
+  static Any box(const F& f) { return Any(static_cast<Object*>(f.get())); }
+  static bool is(const Any& a) { return callable(a); }
+  static F unbox(const Any& a) {
+    if (a.is_none()) return {};
+    if (auto* p = dynamic_cast<typename F::object_type*>(a.object())) return F(p);
+    if (!a.is_object()) detail::no_support(a, "is not callable");
+    return F([a](A... args) -> R {
+      if constexpr (std::is_void_v<R>) a.call(Any(args)...);
+      else return cast<R>(a.call(Any(args)...));
+    });
+  }
+};
+template <class R, class... A, class Q, class... B>
+  requires(sizeof...(A) == sizeof...(B))
+struct CastTraits<Func<R(A...)>, Func<Q(B...)>> {
+  static Func<R(A...)> cast(const Func<Q(B...)>& f) {
+    if (f.is_none()) return {};
+    Func<R(A...)> r([f](A... args) -> R {
+      if constexpr (std::is_void_v<R>) f(py::cast<B>(std::forward<A>(args))...);
+      else if constexpr (std::is_void_v<Q>) return f(py::cast<B>(std::forward<A>(args))...), py::cast<R>(None);
+      else return py::cast<R>(f(py::cast<B>(std::forward<A>(args))...));
+    });
+    r.get()->meta = f.get()->meta;
+    return r;
+  }
+};
+
+}  // namespace py

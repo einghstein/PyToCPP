@@ -1,0 +1,54 @@
+// print(), input() and buffered standard output.
+#pragma once
+
+#include "format.hpp"
+
+namespace py {
+
+// Standard output, buffered.  Flushed when full, on newlines if it is a
+// terminal, before stderr is written, before input() and at exit.
+class StdOut {
+ public:
+  void write(std::string_view s);
+  void put(char c);
+  void flush();
+  void flush_in_signal_handler() noexcept;
+
+ private:
+  static constexpr std::size_t kSize = 1 << 16;
+  void put_line_end();
+  char buffer_[kSize];
+  std::size_t used_ = 0;
+  int tty_ = -1;  // unknown until first used
+};
+inline StdOut out;
+
+void write_err(std::string_view s);        // flushes stdout first, then writes to stderr
+bool read_line(std::string& line);         // from stdin, with its newline; false at the end
+
+struct PrintOpts {
+  Str sep = " ";
+  Str end = "\n";
+  bool err = false;    // file=sys.stderr
+  bool flush = false;
+  Any file{};          // any other object with write()
+};
+
+// *xs inside a call to print: print(a, star(xs)).
+template <class T>
+struct Star {
+  T iterable;
+};
+template <class T>
+Star<T> star(const T& iterable) { return {iterable}; }
+
+template <class... A>
+void print(const A&... args);
+template <class... A>
+void print_to(const PrintOpts& opts, const A&... args);
+
+Str input();
+template <class T>
+Str input(const T& prompt);
+
+}  // namespace py

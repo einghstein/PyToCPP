@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+*_cpp/
+tests/out/
+.pytocpp-last*

@@ -1,0 +1,69 @@
+# Python's `sys`.  C++: pyrt/mod_sys.hpp, namespace py::sys.
+from _pytocpp import cpp, pure, ref, prop
+
+argv: list[str]
+maxsize: int
+maxunicode: int
+platform: str
+version: str
+byteorder: str
+executable: str
+
+@ref
+class _VersionInfo:                 # C++ names major_, minor_ (names.py)
+    major: int
+    minor: int
+    micro: int
+    releaselevel: str
+    serial: int
+    def __getitem__(self, index: Any) -> Any: ...
+    def __len__(self) -> int: ...
+
+version_info: _VersionInfo
+
+@ref
+class _FloatInfo:
+    max: float
+    min: float
+    epsilon: float
+    dig: int
+    mant_dig: int
+    max_exp: int
+    min_exp: int
+    max_10_exp: int
+    min_10_exp: int
+    radix: int
+    rounds: int
+
+float_info: _FloatInfo
+
+# The standard streams; C++ names stdin_, stdout_, stderr_.
+@ref
+class _StdIn:
+    def readline(self) -> str: ...
+    def read(self) -> str: ...
+    def readlines(self) -> list[str]: ...
+    def isatty(self) -> bool: ...
+    def fileno(self) -> int: ...
+    def __iter__(self) -> Iterator[str]: ...
+
+@ref
+class _StdOut:
+    def write(self, text: str) -> int: ...
+    def writelines(self, lines: Iterable[str]) -> None: ...
+    def flush(self) -> None: ...
+    def isatty(self) -> bool: ...
+    def fileno(self) -> int: ...
+
+stdin: _StdIn
+stdout: _StdOut
+stderr: _StdOut
+
+def exit(status: Any = None) -> NoReturn: ...
+def getrecursionlimit() -> int: ...
+def setrecursionlimit(limit: int) -> None: ...
+def intern(string: str) -> str: ...
+def getswitchinterval() -> float: ...
+def setswitchinterval(interval: float) -> None: ...
+def getdefaultencoding() -> str: ...
+def set_int_max_str_digits(maxdigits: int) -> None: ...

@@ -1,0 +1,198 @@
+# PyToCPP documentation
+
+PyToCPP translates a Python 3.13 program, with the modules it imports, into C++20.
+New here? Start with the [tutorial](TUTORIAL.md). How the translator works inside is
+described in [DESIGN.md](DESIGN.md).
+
+- [Requirements](#requirements)
+- [Command line](#command-line)
+- [The generated code](#the-generated-code)
+- [Types](#types)
+- [Numbers](#numbers)
+- [Making programs faster](#making-programs-faster)
+- [Supported modules](#supported-modules)
+- [Limitations](#limitations)
+- [Errors and what to do](#errors-and-what-to-do)
+- [Files, settings and exit codes](#files-settings-and-exit-codes)
+
+## Requirements
+
+- Python 3.13, to run the translator
+- g++ 14 or clang++ 19, to compile the result
+
+There is nothing to install. The finished program does not need Python.
+
+## Command line
+
+```
+./py2cpp SCRIPT [options]
+```
+
+`SCRIPT` is the main `.py` file, or a folder that contains `__main__.py` or `main.py`.
+Your own imported modules are found and translated automatically.
+
+**What to do** (without any of these, the C++ code is written and the compile command printed)
+
+| Option | Effect |
+|---|---|
+| `--build` | also compile, into the output folder |
+| `--run` | translate, compile and run. Arguments for the program go after `--`. Writes no output folder |
+| `--types` | print the type of every variable and function, then stop |
+
+**Translation**
+
+| Option | Effect |
+|---|---|
+| `--bigint` | integers of unlimited size; slower |
+| `--fast-float` | a variable that holds both ints and floats becomes a float; faster, but `1` may print as `1.0` |
+
+**Output and compiling**
+
+| Option | Effect |
+|---|---|
+| `-o DIR` | output folder (default: `<name>_cpp`) |
+| `--force` | write into that folder even if it holds other files or edited code |
+| `--copy-runtime` | copy the runtime headers too, so the folder can be compiled on another computer |
+| `--cxx COMPILER` | `g++`, `clang++` or a path |
+| `--debug` | compile with memory checks instead of optimisation |
+| `--traceback` | show details of an internal error |
+| `--version` | print the version |
+
+## The generated code
+
+Classes stay classes and methods stay methods, with the same names. For example:
+
+```python
+def add(self, points):
+    self.points.append(points)
+```
+
+```cpp
+void Player::add(py::Int points) {
+    this->points.append(points);
+}
+```
+
+| Python | C++ |
+|---|---|
+| `int`, `float`, `bool`, `str` | `py::Int`, `double`, `bool`, `py::Str` |
+| `list[int]`, `dict[str, int]` | `py::List<py::Int>`, `py::Dict<py::Str, py::Int>` |
+| an object of your class `Player` | `py::Ref<Player>`, freed automatically |
+| a value of several types | `py::Any` |
+
+Keep working in the Python file. PyToCPP replaces its own earlier output, but refuses to
+overwrite a C++ file you edited unless you pass `--force`.
+
+## Types
+
+You do not have to write type hints. Types are worked out from the whole program: how
+functions are called, and what is stored in lists and attributes. Look at the result with
+`--types`.
+
+When a value really has several types, it becomes `Any`:
+
+```python
+def label(value):
+    return f"<{value}>"
+
+
+print(label(3), label("three"))
+```
+
+`--types` shows `def label(value: Any) -> str`. An `Any` behaves like a normal Python object,
+including the errors it raises, but is slower than a fixed type.
+
+A type hint is a hint, as in Python: if the program passes something else, the variable
+becomes dynamic. Values are not converted.
+
+## Numbers
+
+Integers have 64 bits. A result that does not fit raises `OverflowError`; it is never
+silently wrong. With `--bigint` integers grow without limit, except in `range()`.
+
+## Making programs faster
+
+Loops over numbers and work with many objects gain most: about 20 to 40 times in the
+project's benchmarks. Text and dictionaries gain less, about 2.5 times. Dynamic code gains
+little and can be slightly slower than Python.
+
+1. Run `--types` and look for `Any` in the busy parts.
+2. Do not mix types in one variable or list. Start a sum of floats with `0.0`, not `0`.
+3. In decorators, write out the parameters: `def wrapper(self, x)` is much faster than
+   `def wrapper(*args, **kwargs)`.
+4. Use `--bigint` only when you need it.
+
+## Supported modules
+
+Each module offers its commonly used functions, not everything in it.
+
+| Area | Modules |
+|---|---|
+| Data | `collections` `copy` `dataclasses` `enum` `heapq` `bisect` `queue` |
+| Functions | `functools` `itertools` `operator` `contextlib` (only `contextmanager`) |
+| Maths | `math` `random` `statistics` `fractions` |
+| Text | `re` `string` `json` `csv` |
+| Files and system | `os` `os.path` `pathlib` `sys` |
+| Time | `time` `datetime` |
+| Threads | `threading` `concurrent.futures` (`ThreadPoolExecutor`) |
+| Hints and classes | `typing` `abc` |
+
+The exact list of functions is in `pytocpp/stubs/<module>.pyi`. Using something that is
+missing gives an error with the line number. A seeded `random` gives the same numbers as
+Python. `re` has no `\N{...}`; `csv` has no dialects, `escapechar` or `strict`.
+
+Files are text only, in UTF-8, ASCII or Latin-1.
+
+## Limitations
+
+The main ones are below; the [README](../README.md#limitations) has the complete list,
+including small differences in behaviour.
+
+**Refused, with file and line number**
+
+- `async`/`await`, `eval`, `exec`, metaclasses
+- `bytes`, binary files and complex numbers
+- `__new__`, `__getattr__`, `__del__`, `__dict__`, descriptors
+- classes based on `list`, `dict` or another built-in type (exceptions are fine)
+- NumPy, pandas, pygame and other installed packages
+
+**Works differently**
+
+- Threads take turns, as in standard Python: they shorten waiting, not calculations.
+- Objects that refer to each other in a circle are never freed.
+- Endless recursion ends the program; `RecursionError` cannot be caught.
+- Uncaught exceptions print the final error line, without the list of calls.
+
+## Errors and what to do
+
+| Message | Meaning | What to do |
+|---|---|---|
+| `file.py:12:5: error: …` | this line uses something unsupported | rewrite the line |
+| `OverflowError: integer result too large for 64 bits` | a number outgrew 64 bits | add `--bigint` |
+| `… was edited after it was generated` | you changed the C++ file | use `-o` for another folder, or `--force` |
+| `… is not empty and was not created by PyToCPP` | the output folder holds other files | use `-o` for another folder |
+| `the C++ compiler rejected the generated code` | a bug in PyToCPP | keep the log named in the message; try rewriting the line it points to |
+| `internal error` | a bug in PyToCPP | run again with `--traceback` |
+
+Compiling takes about 6 seconds for a tiny program and 30 for 100 lines that use many
+modules. `--run` compiles again only after a change.
+
+## Files, settings and exit codes
+
+`--run` keeps compiled programs in `~/.cache/pytocpp`. You can delete that folder; the next
+run is then slower.
+
+| Environment variable | Effect |
+|---|---|
+| `PYTOCPP_CACHE` | another folder for the cache |
+| `PYTOCPP_RUNTIME` | another folder for the runtime headers |
+
+| Exit code of `py2cpp` | Meaning |
+|---|---|
+| 0 | success |
+| 1 | wrong file name, protected output folder or no compiler |
+| 2 | the program cannot be translated |
+| 3 | internal error |
+| 4 | the generated C++ did not compile |
+
+With `--run`, a program that starts returns its own exit code instead.

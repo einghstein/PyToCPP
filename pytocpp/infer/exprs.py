@@ -1,0 +1,696 @@
+"""Types of expressions."""
+from __future__ import annotations
+
+import ast
+from typing import Any, Optional
+
+from ..errors import TranslateError
+from ..model import (
+    ClassInfo, FuncInfo, ModuleInfo, ParamInfo, PropertyInfo, Special, StubClass, StubFunc,
+    StubModule, StubValue, TypeAlias, VarInfo,
+)
+from ..stubs import find_stub_attr, find_stub_method
+from ..types import (
+    ANY, BOOL, BOTTOM, FLOAT, INT, NONE, STR, ClassT, Con, FuncT, InstT, ModuleT, TupleT, Type, Var,
+)
+from .classes import member
+from .engine import REFERENCES, FuncRef, SpecialRef, StubRef
+from .operators import OperatorMixin
+from .reach import is_rebound
+
+_CONSTANTS = {int: INT, float: FLOAT, bool: BOOL, str: STR, type(None): NONE}
+_CLASS_NAMES = ("__name__", "__qualname__")
+
+
+class ExprMixin(OperatorMixin):
+    # -- entry points --------------------------------------------------------
+    def ref(self, node: ast.expr) -> Type:
+        """The type of ``node``; may be a reference (class, module, function)."""
+        handler = getattr(self, "x_" + type(node).__name__, None)
+        if handler is None:
+            raise self.fail(f"{type(node).__name__} is not supported", node)
+        try:
+            t = handler(node)
+        except TranslateError as exc:
+            if exc.path is None:
+                exc.path = self.module.path
+            raise
+        node.ty = ANY if t is BOTTOM and self.settling else t    # type: ignore[attr-defined]
+        return node.ty if self.settling else t                # type: ignore[attr-defined]
+
+    def expr(self, node: ast.expr) -> Type:
+        """The type of ``node`` as a value that can be stored."""
+        t = self.ref(node)
+        if isinstance(t, REFERENCES):
+            t = self.as_value(node, t)
+            if t is BOTTOM and self.settling:
+                t = ANY
+            node.ty = t                                       # type: ignore[attr-defined]
+        return t
+
+    def as_value(self, node: ast.expr, t: Type) -> Type:
+        """A class or function used as a value becomes a callable."""
+        if isinstance(t, FuncRef):
+            return self.func_value(t)
+        if isinstance(t, ClassT) and not t.cls.is_stub:
+            as_func = t.cls.as_func_type()
+            if as_func is None:
+                for p in t.cls.ctor_params():
+                    self.open_param(p)
+                self.box(InstT(t.cls))
+                return ANY
+            return as_func
+        if isinstance(t, (StubRef, ClassT)) or isinstance(t, SpecialRef) and t.special.name == "print":
+            return self.stub_as_value(node, t)
+        if isinstance(t, ModuleT):
+            return self.error(f"module '{t.mod.name}' cannot be used as a value", node)
+        return self.error(f"'{t!r}' cannot be used as a value here", node)
+
+    def func_value(self, ref: FuncRef) -> Type:
+        func = ref.func
+        func.used_as_value = True
+        if any(p.kind != "pos" for p in func.params):
+            self.make_dynamic(func)
+            return ANY
+        params = tuple(p.info.var for p in func.params)
+        if ref.unbound is not None:
+            holder = self.memo(func.node, ("self", ref.unbound), lambda: Var(InstT(ref.unbound)))
+            params = (holder, *params)
+        return FuncT(params, func.ret)
+
+    def stub_as_value(self, node: ast.expr, t: Type) -> Type:
+        """A runtime function stored somewhere: its signature follows from its uses."""
+        count = self.stub_arity(t)
+        args = self.memo(node, "value args", lambda: tuple(Var() for _ in range(count)))
+        ret = self.slot(node, "value ret")
+        if all(a.type is not BOTTOM for a in args):
+            self.flow(self.apply(node, t, [a.type for a in args]), ret)
+        return FuncT(args, ret)
+
+    def stub_arity(self, t: Type) -> int:
+        if isinstance(t, SpecialRef):
+            return 1
+        funcs = t.funcs if isinstance(t, StubRef) else self.stub_init(t.cls)   # type: ignore
+        required = [sum(p.kind == "pos" and p.default is None for p in f.params)
+                    for f in funcs or []]
+        is_method = isinstance(t, StubRef) and (t.recv is not None or t.unbound is not None)
+        count = min([c for c in required if c] or [0 if is_method else 1])
+        return count + (isinstance(t, StubRef) and t.unbound is not None)
+
+    # -- boolean context -----------------------------------------------------
+    def cond(self, node: ast.expr) -> dict[VarInfo, Type]:
+        """Check a condition; returns what is known about variables when it holds."""
+        if isinstance(node, ast.BoolOp):
+            facts: dict[VarInfo, Type] = {}
+            is_and = isinstance(node.op, ast.And)
+            for value in node.values:
+                with self.assuming(facts):
+                    found = self.cond(value)
+                if is_and:
+                    facts.update(found)
+                else:
+                    facts.update(self.negated(value))
+            node.ty = BOOL                                    # type: ignore[attr-defined]
+            return facts if is_and else {}
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            self.cond(node.operand)
+            node.op_call = None                               # type: ignore[attr-defined]
+            node.ty = BOOL                                    # type: ignore[attr-defined]
+            return self.negated(node.operand)
+        self.expr(node)
+        return self.class_test(node)
+
+    def class_test(self, node: ast.expr) -> dict[VarInfo, Type]:
+        """`isinstance(x, C)` for a plain variable x and one user class or safe builtin."""
+        if not (isinstance(node, ast.Call) and len(node.args) == 2 and not node.keywords
+                and isinstance(node.args[0], ast.Name)
+                and isinstance(getattr(node.func, "sym", None), Special)
+                and node.func.sym.name == "isinstance"):      # type: ignore[attr-defined]
+            return {}
+        info = getattr(node.args[0], "sym", None)
+        target = getattr(node.args[1], "sym", None)
+        if not isinstance(info, VarInfo) or info.captured and info.assign_count > 1:
+            return {}
+        if isinstance(target, ClassInfo) and not target.is_protocol:
+            return {info: InstT(target)}
+        if isinstance(target, StubClass):
+            if target.name == "str":
+                return {info: STR}
+            if target.is_ref and not target.is_object and not target.type_params:
+                return {info: Con(target)}
+        return {}
+
+    def negated(self, node: ast.expr) -> dict[VarInfo, Type]:
+        """What holds when ``node`` is false (it has been checked already)."""
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            return self.class_test(node.operand) if not isinstance(node.operand, ast.BoolOp) else {}
+        if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
+            facts: dict[VarInfo, Type] = {}
+            for value in node.values:
+                facts.update(self.negated(value))
+            return facts
+        return {}
+
+    def narrowed(self, info: VarInfo, declared: Type) -> Type:
+        known = self.narrow.get(info)
+        if known is None or declared is BOTTOM or declared is known:
+            return declared
+        if declared is ANY:
+            return known
+        if isinstance(known, (InstT, Con)) and isinstance(declared, (InstT, Con)) \
+                and declared.cls in known.cls.mro:
+            return known
+        return declared
+
+    # -- simple expressions --------------------------------------------------
+    def x_Constant(self, node: ast.Constant) -> Type:
+        t = _CONSTANTS.get(type(node.value))
+        if t is None:
+            if node.value is ...:
+                return NONE
+            raise self.fail(f"{type(node.value).__name__} constants are not supported", node)
+        return t
+
+    def x_Name(self, node: ast.Name) -> Type:
+        if node.is_self:                                      # type: ignore[attr-defined]
+            method: FuncInfo = node.method                    # type: ignore[attr-defined]
+            assert method.cls is not None
+            if method.kind == "classmethod":
+                return ClassT(method.cls)
+            return InstT(method.cls)
+        return self.symbol(node.sym, node)                    # type: ignore[attr-defined]
+
+    def symbol(self, sym: Any, node: ast.expr) -> Type:
+        if isinstance(sym, VarInfo):
+            return self.narrowed(sym, sym.var.type)
+        if isinstance(sym, FuncInfo):
+            return FuncRef(sym)
+        if isinstance(sym, (ClassInfo, StubClass)):
+            return ClassT(sym)
+        if isinstance(sym, (ModuleInfo, StubModule)):
+            return ModuleT(sym)
+        if isinstance(sym, list):
+            return StubRef(sym)
+        if isinstance(sym, StubValue):
+            module = self.registry.module(sym.module)
+            pattern = self.patterns.stub(sym.ann, module)     # type: ignore[arg-type]
+            return self.memo(sym, "type", lambda: Var(self.instance_of(pattern, {}, sym))).type
+        if isinstance(sym, Special):
+            if sym.name in ("__name__", "__file__"):
+                return STR
+            if sym.name == "NotImplemented":
+                return ANY
+            if sym.name == "__debug__":
+                return BOOL
+            return SpecialRef(sym)
+        if isinstance(sym, TypeAlias):
+            if sym.expr is not None and isinstance(sym.expr, (ast.Subscript,)):
+                target = self.lookup.static(sym.expr.value, sym.scope)
+                if isinstance(target, (ClassInfo, StubClass)):
+                    return ClassT(target)
+            raise self.fail(f"the type alias '{sym.name}' cannot be used as a value", node)
+        raise self.fail(f"unknown name '{ast.unparse(node)}'", node)
+
+    def x_NamedExpr(self, node: ast.NamedExpr) -> Type:
+        t = self.expr(node.value)
+        info: VarInfo = node.target.sym                       # type: ignore[attr-defined]
+        self.flow(t, info.var)
+        self.narrow.pop(info, None)
+        node.target.ty = info.var.type                        # type: ignore[attr-defined]
+        return info.var.type
+
+    def x_JoinedStr(self, node: ast.JoinedStr) -> Type:
+        for value in node.values:
+            self.expr(value)
+        return STR
+
+    def x_FormattedValue(self, node: ast.FormattedValue) -> Type:
+        self.expr(node.value)
+        if node.format_spec is not None:
+            self.expr(node.format_spec)
+        return STR
+
+    # -- displays ------------------------------------------------------------
+    def x_List(self, node: ast.List) -> Type:
+        return self._display(node, self.list_cls)
+
+    def x_Set(self, node: ast.Set) -> Type:
+        return self._display(node, self.set_cls)
+
+    def _display(self, node: Any, cls: StubClass) -> Type:
+        result = self.con(node, "display", cls)
+        for item in node.elts:
+            self.flow(self.item_type(item), result.args[0])
+        return result
+
+    def item_type(self, item: ast.expr) -> Type:
+        """Type of the value(s) one display item contributes."""
+        if isinstance(item, ast.Starred):
+            t = self.expr(item.value)
+            item.ty = t                                       # type: ignore[attr-defined]
+            elem = self.elem_of(t, item)
+            slot = self.slot(item, "elem_ty")
+            self.flow(elem, slot)
+            item.elem_ty = slot                               # type: ignore[attr-defined]
+            return elem
+        return self.expr(item)
+
+    def x_Tuple(self, node: ast.Tuple) -> Type:
+        if any(isinstance(e, ast.Starred) for e in node.elts):
+            return self._display(node, self.tuple_cls)
+        slots = self.memo(node, "tuple", lambda: tuple(Var() for _ in node.elts))
+        for item, slot in zip(node.elts, slots):
+            self.flow(self.expr(item), slot)
+        return self.memo(node, "tuple type", lambda: TupleT(slots))
+
+    def x_Dict(self, node: ast.Dict) -> Type:
+        result = self.con(node, "display", self.dict_cls, 2)
+        for key, value in zip(node.keys, node.values):
+            t = self.expr(value)
+            if key is not None:
+                self.flow(self.expr(key), result.args[0])
+                self.flow(t, result.args[1])
+                continue
+            args = t.cls.base_args(t, self.dict_cls) if self.is_con(t, "dict") else None  # type: ignore
+            if args is not None:
+                self.flow(args[0], result.args[0])
+                self.flow(args[1], result.args[1])
+            elif t is ANY:
+                self.flow(ANY, result.args[0])
+                self.flow(ANY, result.args[1])
+            elif not self.pending(t):
+                self.error("** needs a dict here", value)
+        return result
+
+    # -- comprehensions ------------------------------------------------------
+    def _generators(self, node: Any) -> dict[VarInfo, Type]:
+        facts: dict[VarInfo, Type] = {}
+        for gen in node.generators:
+            with self.assuming(facts):
+                self.iterate(gen, gen.iter, gen.target)
+                for test in gen.ifs:
+                    with self.assuming(facts):
+                        facts.update(self.cond(test))
+        return facts
+
+    def iterate(self, holder: Any, iterable: ast.expr, target: ast.expr) -> None:
+        """`for target in iterable` of a loop or comprehension."""
+        t = self.ref(iterable)
+        if isinstance(t, REFERENCES) and not (isinstance(t, ClassT) and not t.cls.is_stub
+                                              and t.cls.is_enum):
+            t = self.expr(iterable)
+        slot = self.slot(holder, "elem_ty")
+        self.flow(self.elem_of(t, holder), slot)
+        holder.elem_ty = slot
+        self.assign(target, slot.type)
+
+    def _comprehension(self, node: Any, cls: StubClass) -> Type:
+        result = self.con(node, "display", cls)
+        with self.assuming(self._generators(node)):
+            self.flow(self.expr(node.elt), result.args[0])
+        return result
+
+    def x_ListComp(self, node: ast.ListComp) -> Type:
+        return self._comprehension(node, self.list_cls)
+
+    def x_SetComp(self, node: ast.SetComp) -> Type:
+        return self._comprehension(node, self.set_cls)
+
+    def x_GeneratorExp(self, node: ast.GeneratorExp) -> Type:
+        return self._comprehension(node, self.iterator_cls)
+
+    def x_DictComp(self, node: ast.DictComp) -> Type:
+        result = self.con(node, "display", self.dict_cls, 2)
+        with self.assuming(self._generators(node)):
+            self.flow(self.expr(node.key), result.args[0])
+            self.flow(self.expr(node.value), result.args[1])
+        return result
+
+    # -- operators -----------------------------------------------------------
+    def x_BinOp(self, node: ast.BinOp) -> Type:
+        left, right = self.expr(node.left), self.expr(node.right)
+        return self.binary(node, node.op, left, right, node.right)
+
+    def x_UnaryOp(self, node: ast.UnaryOp) -> Type:
+        if isinstance(node.op, ast.Not):
+            self.cond(node)
+            return BOOL
+        return self.unary(node, node.op, self.expr(node.operand))
+
+    def x_BoolOp(self, node: ast.BoolOp) -> Type:
+        slot = self.slot(node, "join")
+        facts: dict[VarInfo, Type] = {}
+        for value in node.values:
+            with self.assuming(facts):
+                self.flow(self.expr(value), slot)
+            if isinstance(node.op, ast.And):
+                facts.update(self.class_test(value))
+            else:
+                facts.update(self.negated(value))
+        return slot.type
+
+    def x_Compare(self, node: ast.Compare) -> Type:
+        calls, result = [], self.slot(node, "join")
+        node.dynamic = False                                  # type: ignore[attr-defined]
+        left = self.comparable(node.left)
+        for op, right_node in zip(node.ops, node.comparators):
+            right = self.comparable(right_node)
+            if isinstance(left, REFERENCES) or isinstance(right, REFERENCES):
+                call, t = None, BOOL
+            else:
+                call, t = self.compare(node, op, left, right)
+            calls.append(call)
+            self.flow(t, result)
+            left = right
+        node.op_calls = calls                                 # type: ignore[attr-defined]
+        return result.type
+
+    def comparable(self, node: ast.expr) -> Type:
+        """Classes may be compared (`type(x) is Dog`) without becoming callables."""
+        t = self.ref(node)
+        return t if isinstance(t, ClassT) else self.expr(node) if isinstance(t, REFERENCES) else t
+
+    def x_IfExp(self, node: ast.IfExp) -> Type:
+        facts = self.cond(node.test)
+        slot = self.slot(node, "join")
+        with self.assuming(facts):
+            self.flow(self.expr(node.body), slot)
+        with self.assuming(self.negated(node.test)):
+            self.flow(self.expr(node.orelse), slot)
+        return slot.type
+
+    def x_Starred(self, node: ast.Starred) -> Type:
+        raise self.fail("starred expression is not allowed here", node)
+
+    # -- subscripts ----------------------------------------------------------
+    def x_Subscript(self, node: ast.Subscript) -> Type:
+        base = self.ref(node.value)
+        if isinstance(base, REFERENCES) and not isinstance(base, ClassT):
+            base = self.expr(node.value)
+        if isinstance(base, ClassT) and not (not base.cls.is_stub and base.cls.is_enum):
+            node.slice.ty = NONE                              # type: ignore[attr-defined]
+            for n in ast.walk(node.slice):
+                if isinstance(n, ast.expr):
+                    n.ty = NONE                               # type: ignore[attr-defined]
+            return base
+        return self.index(node, base, node.slice, self.expr(node.slice))
+
+    def x_Slice(self, node: ast.Slice) -> Type:
+        for part in (node.lower, node.upper, node.step):
+            if part is not None:
+                self.expr(part)
+        return Con(self.registry.cls("slice"))
+
+    # -- functions -----------------------------------------------------------
+    def x_Lambda(self, node: ast.Lambda) -> Type:
+        func: FuncInfo = node.func                            # type: ignore[attr-defined]
+        self.prepare_function(func)
+        self.defaults(func)
+        saved = self.narrow
+        with self.context(self.module, func):
+            self.narrow = {v: t for v, t in saved.items() if not is_rebound(v)}
+            self.flow(self.expr(node.body), func.ret)
+        return self.func_value(FuncRef(func))
+
+    def defaults(self, func: FuncInfo) -> None:
+        """Default values are evaluated where the function is defined."""
+        for p in func.params:
+            if p.default is not None:
+                self.flow(self.expr(p.default), p.info.var)
+
+    def x_Yield(self, node: ast.Yield) -> Type:
+        func = self.func
+        assert func is not None and func.yield_var is not None
+        t = NONE if node.value is None else self.expr(node.value)
+        self.flow(t, func.yield_var)
+        if getattr(node, "unused", False):
+            return NONE
+        if func.send_var is None:
+            func.send_var = Var(ANY)
+        return ANY
+
+    def x_YieldFrom(self, node: ast.YieldFrom) -> Type:
+        func = self.func
+        assert func is not None and func.yield_var is not None
+        self.flow(self.elem_of(self.expr(node.value), node), func.yield_var)
+        return NONE if getattr(node, "unused", False) else ANY
+
+    # -- attributes ----------------------------------------------------------
+    def x_Attribute(self, node: ast.Attribute) -> Type:
+        if self.is_super(node.value):
+            return self.super_attribute(node)
+        base = self.ref(node.value)
+        if isinstance(base, SpecialRef):
+            raise self.fail(f"'{ast.unparse(node)}' is not supported", node)
+        node.sym = None                                       # type: ignore[attr-defined]
+        return self.attribute(node, base, node.attr)
+
+    def access(self, node: ast.expr, kind: str, sym: Any) -> None:
+        node.access = kind                                    # type: ignore[attr-defined]
+        node.sym = sym                                        # type: ignore[attr-defined]
+
+    def attribute(self, node: ast.expr, base: Type, name: str) -> Type:
+        if isinstance(base, ModuleT):
+            found = self.lookup.member(base.mod, name)
+            if found is None:
+                raise self.fail(f"module '{base.mod.name}' has no attribute '{name}'"
+                                + (" in the C++ runtime" if base.mod.is_stub else ""), node)
+            self.access(node, "module", found)
+            return self.symbol(found, node)
+        if isinstance(base, (ClassT, FuncRef, StubRef)) and name in _CLASS_NAMES:
+            self.access(node, "special", name)
+            return STR
+        if isinstance(base, ClassT):
+            return self._class_attribute(node, base, name)
+        if isinstance(base, FuncRef) and base.func.cache and name in ("cache_info", "cache_clear"):
+            self.access(node, "special", name)
+            return SpecialRef(Special("functools", name))
+        if isinstance(base, (FuncRef, StubRef)):
+            return self.error(f"function attribute '{name}' is not supported", node)
+        if self.pending(base):
+            node.access = "dynamic"                           # type: ignore[attr-defined]
+            return BOTTOM
+        if name == "__class__":
+            self.access(node, "special", name)
+            return self.class_of(base, node)
+        if isinstance(base, FuncT) and name in _CLASS_NAMES:
+            self.access(node, "special", name)
+            return STR
+        if base is ANY:
+            return self.dynamic_attribute(node, base, name)
+        if isinstance(base, InstT):
+            return self._instance_attribute(node, base, name)
+        return self._stub_attribute(node, base, name)
+
+    def dynamic_attribute(self, node: ast.expr, base: Type, name: str) -> Type:
+        """Decided at run time, by name."""
+        self.access(node, "dynamic", None)
+        self.box(base)
+        if name not in self.program.dynamic_attrs:
+            self.program.dynamic_attrs.add(name)
+            self.solver.changed = True
+        return ANY
+
+    def class_of(self, t: Type, node: ast.expr) -> Type:
+        """`type(x)`: known when the class has no subclasses, otherwise a dynamic value."""
+        if isinstance(t, InstT):
+            if not t.cls.all_subclasses():
+                return ClassT(t.cls)
+            self.box(t)
+        return ANY
+
+    def _class_attribute(self, node: ast.expr, base: ClassT, name: str) -> Type:
+        cls = base.cls
+        if cls.is_stub:
+            method = find_stub_method(cls, name)
+            if method is not None:
+                self.access(node, "stubmethod", method[1])
+                static = method[1][0].is_static
+                return StubRef(method[1], None if not static else base, None if static else cls)
+            attr = find_stub_attr(cls, name)
+            if attr is not None:
+                self.access(node, "stubattr", attr[1])
+                return self.stub_attr_type(node, cls, attr, None)
+            return self.error(f"type object '{cls.name}' has no attribute '{name}' "
+                              "in the C++ runtime", node)
+        if cls.is_enum and name == "__members__":
+            self.access(node, "special", name)
+            members = self.con(node, "members", self.dict_cls, 2)
+            self.flow(STR, members.args[0])
+            self.flow(InstT(cls), members.args[1])
+            return members
+        if cls.is_namedtuple and name in ("_make", "_fields"):
+            self.access(node, "special", name)
+            if name == "_fields":
+                items = self.con(node, "fields", self.tuple_cls)
+                self.flow(STR, items.args[0])
+                return items
+            return SpecialRef(Special("namedtuple", "_make"))
+        for c in cls.mro:
+            if c.is_stub:
+                continue
+            if name in c.nested:
+                self.access(node, "module", c.nested[name])
+                return ClassT(c.nested[name])
+            if name in c.methods:
+                func = c.methods[name]
+                if func.kind == "classmethod" and c is not cls:
+                    func = self.cloner.for_class(self, func, cls)
+                self.access(node, "method", func)
+                return FuncRef(func, cls if func.kind == "method" else None)
+            if name in c.class_attrs:
+                info = c.class_attrs[name]
+                if getattr(info, "is_enum_member", False):
+                    self.access(node, "enum_member", info)
+                    return InstT(cls)
+                self.access(node, "classattr", info)
+                return info.var.type
+            if name in c.properties:
+                return self.error(f"property '{name}' read through the class", node)
+        for stub in cls.stub_bases():
+            method = find_stub_method(stub, name)
+            if method is not None:
+                self.access(node, "stubmethod", method[1])
+                return StubRef(method[1], None, cls)
+        if name in ("__mro__", "mro", "__bases__", "__base__", "__subclasses__", "__dict__"):
+            return self.error(f"{cls.name}.{name} is not supported: classes are not run-time "
+                              "values in C++ (only [c.__name__ for c in C.__mro__] works)", node)
+        return self.error(f"type object '{cls.name}' has no attribute '{name}'", node)
+
+    def _instance_attribute(self, node: ast.expr, base: InstT, name: str) -> Type:
+        cls = base.cls
+        if cls.is_enum and name in ("value", "name", "_value_", "_name_") \
+                and cls.lookup(name) is None:
+            self.access(node, "stubattr", name)
+            return STR if "name" in name else cls.enum_value.type
+        found = member(cls, name)
+        if found is None:
+            return self._inherited_attribute(node, base, name)
+        kind, info = found
+        if kind == "dynamic":
+            return self.dynamic_attribute(node, base, name)
+        self.access(node, kind, info)
+        if kind == "property":
+            return info.getter.ret.type
+        if kind == "method":
+            return FuncRef(info)
+        if kind == "classattr" and getattr(info, "is_enum_member", False):
+            node.access = "enum_member"                       # type: ignore[attr-defined]
+            return InstT(cls)
+        return info.var.type
+
+    def _inherited_attribute(self, node: ast.expr, base: InstT, name: str) -> Type:
+        """Attributes of the runtime base class, of namedtuples, and mistakes."""
+        cls = base.cls
+        for stub in cls.stub_bases():
+            attr = find_stub_attr(stub, name)
+            if attr is not None:
+                self.access(node, "stubattr", attr[1])
+                return self.stub_attr_type(node, stub, attr, base)
+            method = find_stub_method(stub, name)
+            if method is not None:
+                return self._stub_member(node, base, stub, method[1])
+        if cls.is_namedtuple and name in ("_replace", "_asdict", "count", "index"):
+            self.access(node, "special", name)
+            return SpecialRef(Special("namedtuple", name))
+        for c in cls.mro:
+            if not c.is_stub and name in c.nested:
+                self.access(node, "module", c.nested[name])
+                return ClassT(c.nested[name])
+        method = find_stub_method(self.registry.cls("object"), name)
+        if method is not None:
+            self.access(node, "stubmethod", method[1])
+            return StubRef(method[1], base)
+        if self.in_try:
+            return self.dynamic_attribute(node, base, name)   # AttributeError at run time
+        return self.error(f"'{cls.name}' object has no attribute '{name}'", node)
+
+    def _stub_attribute(self, node: ast.expr, base: Type, name: str) -> Type:
+        cls = self.stub_class_of(base)
+        if cls is not None:
+            attr = find_stub_attr(cls, name)
+            if attr is not None:
+                self.access(node, "stubattr", attr[1])
+                return self.stub_attr_type(node, cls, attr, base)
+            method = find_stub_method(cls, name)
+            if method is not None:
+                return self._stub_member(node, base, cls, method[1])
+        if self.in_try and isinstance(node, ast.Attribute):
+            return self.dynamic_attribute(node, base, name)   # AttributeError at run time
+        return self.error(f"'{self.describe(base)}' object has no attribute '{name}' "
+                          "in the C++ runtime", node)
+
+    def _stub_member(self, node: ast.expr, base: Type, cls: StubClass,
+                     funcs: list[StubFunc]) -> Type:
+        if funcs[0].is_property:
+            self.access(node, "stubattr", funcs[0])
+            result = self.stub_with_types(node, funcs, base, [])
+            return BOTTOM if result is None else result
+        self.access(node, "stubmethod", funcs)
+        return StubRef(funcs, base)
+
+    # -- super() -------------------------------------------------------------
+    @staticmethod
+    def is_super(node: ast.expr) -> bool:
+        return isinstance(node, ast.Call) and isinstance(node.func, ast.Name) \
+            and isinstance(getattr(node.func, "sym", None), Special) \
+            and node.func.sym.name == "super"                 # type: ignore[attr-defined]
+
+    def super_attribute(self, node: ast.Attribute) -> Type:
+        """`super().name`: a FuncInfo, PropertyInfo, StubFunc or None in ``.sym``."""
+        from ..model import CallInfo
+        call = node.value
+        assert isinstance(call, ast.Call)
+        method = self.current_method()
+        if method is None or method.cls is None:
+            raise self.fail("super() outside a method", node)
+        cls = method.cls
+        if call.args:
+            named = getattr(call.args[0], "sym", None)
+            if len(call.args) != 2 or named is not cls:
+                raise self.fail("only super() or super(ThisClass, self) is supported", call)
+            for a in call.args:
+                self.ref(a)
+        call.func.ty = ANY                                    # type: ignore[attr-defined]
+        call.call = CallInfo("special", "super")              # type: ignore[attr-defined]
+        call.ty = InstT(cls)                                  # type: ignore[attr-defined]
+        node.super_targets = []                               # type: ignore[attr-defined]
+        found: Any = self.next_in_mro(cls, cls, node.attr)
+        if cls.virtual_bases:
+            for sub in cls.all_subclasses():
+                other = self.next_in_mro(sub, cls, node.attr)
+                if isinstance(other, FuncInfo) and other not in node.super_targets:   # type: ignore
+                    node.super_targets.append(other)          # type: ignore[attr-defined]
+            if isinstance(found, FuncInfo) and found not in node.super_targets:   # type: ignore
+                node.super_targets.insert(0, found)           # type: ignore[attr-defined]
+            if found is None and node.super_targets:          # type: ignore[attr-defined]
+                found = node.super_targets[0]                 # type: ignore[attr-defined]
+        self.access(node, "super", found)
+        if isinstance(found, FuncInfo):
+            if method.kind == "classmethod" and found.kind == "classmethod" and found.cls is not cls:
+                found = self.cloner.for_class(self, found, cls, name=f"{found.cls.name}")
+                node.sym = found                              # type: ignore[attr-defined]
+            return FuncRef(found)
+        if isinstance(found, PropertyInfo):
+            return found.getter.ret.type
+        if isinstance(found, list):
+            return StubRef(found, InstT(cls))
+        if node.attr in ("__init__", "__post_init__"):
+            return StubRef([], InstT(cls))
+        return self.error(f"'super' object has no attribute '{node.attr}'", node)
+
+    @staticmethod
+    def next_in_mro(start: ClassInfo, after: ClassInfo, name: str) -> Any:
+        rest = start.mro[start.mro.index(after) + 1:]
+        for c in rest:
+            if c.is_stub:
+                if name in c.methods and not (c.is_object and name == "__init__"):
+                    return c.methods[name]
+            elif name in c.methods:
+                return c.methods[name]
+            elif name in c.properties:
+                return c.properties[name]
+        return None
+
+
+__all__ = ["ExprMixin", "ParamInfo", "INT"]

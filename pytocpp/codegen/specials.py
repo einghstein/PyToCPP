@@ -1,0 +1,411 @@
+"""Builtins that codegen handles by name: print, isinstance, type, getattr..."""
+from __future__ import annotations
+
+import ast
+from typing import Optional
+
+from ..model import CallInfo, ClassInfo, FuncInfo, Special, StubClass
+from ..types import (ANY, BOOL, FLOAT, INT, NONE, STR, ClassT, Con, FuncT, InstT, TupleT, Type, Var)
+from .base import EmitterBase
+from .cpptypes import slot
+from .literals import string_literal
+from .writer import P_ASSIGN, P_OR, P_PRIMARY, Ex, join_code
+
+
+class SpecialMixin(EmitterBase):
+
+    def special_value(self, sym: Special, node: ast.expr) -> Ex:
+        """A special name that is not called."""
+        if sym.name == "__name__":
+            name = "__main__" if self.module.is_main else self.module.name
+            return Ex(string_literal(name), STR, raw=True)
+        if sym.name == "__file__":
+            return Ex(string_literal(self.module.path), STR, raw=True)
+        if sym.name == "__debug__":
+            return Ex("true", BOOL)
+        if sym.name == "print":
+            return Ex("[](const auto&... x) { py::print(x...); }", self.ty(node), raw=True,
+                      meta='{.name = "print"}')
+        raise self.error(f"'{sym.name}' cannot be used here", node)
+
+    def _call_special(self, node: ast.Call, call: CallInfo) -> Ex:
+        name = str(getattr(call.target, "name", call.target)).rsplit(".", 1)[-1]
+        handler = getattr(self, "_special_" + name, None)
+        if handler is None:
+            raise self.error(f"'{name}' is not supported here", node)
+        return handler(node, call)
+
+    # -- print -------------------------------------------------------------
+    def _special_print(self, node: ast.Call, call: CallInfo) -> Ex:
+        parts = []
+        for arg in node.args:
+            if isinstance(arg, ast.Starred):
+                parts.append((arg.value, lambda a=arg: Ex(
+                    f"py::star({self.iterable(a.value).code})", ANY)))
+            elif isinstance(arg, ast.GeneratorExp):
+                raise self.error("printing a generator object is not supported", arg)
+            else:
+                parts.append((arg, lambda a=arg: self.own(a)))
+        order = {"sep": 0, "end": 1, "file": 2, "flush": 3}
+        options: list[tuple[int, str, ast.expr]] = []
+        for keyword in node.keywords:
+            if keyword.arg not in order:
+                raise self.error("** arguments are not supported for print()", node)
+            value = keyword.value
+            if isinstance(value, ast.Constant) and value.value in (None, False):
+                continue
+            options.append((order[keyword.arg], keyword.arg, value))
+        options.sort(key=lambda o: o[0])
+        fields = []
+        values = []
+        for _, key, value in options:
+            stream = ast.unparse(value) if key == "file" else ""
+            if stream in ("sys.stderr", "stderr"):
+                fields.append((".err = ", None))
+            elif stream in ("sys.stdout", "stdout"):
+                continue
+            else:
+                fields.append((f".{key} = ", len(values)))
+                target = {"sep": STR, "end": STR, "file": ANY, "flush": BOOL}[key]
+                values.append((value, (lambda v=value: self.truth(v)) if target is BOOL else
+                               (lambda v=value, t=target: self.value(v, t))))
+        done = self.operands(parts + values)
+        args = [d.code for d in done[:len(parts)]]
+        if not fields:
+            return Ex(f"py::print({', '.join(args)})", NONE, void=True)
+        texts = [name + ("true" if i is None else done[len(parts) + i].code) for name, i in fields]
+        # Designated initialisers follow the order of the fields in py::PrintOpts.
+        texts.sort(key=lambda t: [".sep", ".end", ".err", ".flush", ".file"].index(t.split(" ")[0]))
+        return Ex(f"py::print_to({', '.join([f'{{{', '.join(texts)}}}', *args])})", NONE, void=True)
+
+    def iterable(self, node: ast.expr) -> Ex:
+        """``node`` for a C++ template that iterates over it: no string literals."""
+        ex = self.own(node)
+        return self.types.convert(ex, ex.ty, explicit=ex.raw)
+
+    # -- type tests --------------------------------------------------------
+    def _special_isinstance(self, node: ast.Call, call: CallInfo) -> Ex:
+        subject_node, spec = node.args
+        classes = self._class_list(spec)
+        subject = self.expr(subject_node)
+        subject = self.types.convert(subject, subject.ty, explicit=subject.raw)
+        if len(classes) > 1 and not isinstance(subject_node, ast.Name):
+            subject = self.temp(subject)
+        tests = [self.instance_test(subject, c, node) for c in classes]
+        if any(t.code == "true" for t in tests):
+            return Ex("true", BOOL)
+        tests = [t for t in tests if t.code != "false"]
+        if not tests:
+            return Ex("false", BOOL)
+        if len(tests) == 1:
+            return tests[0]
+        return Ex(" || ".join(dict.fromkeys(t.paren(P_OR + 1) for t in tests)), BOOL, P_OR)
+
+    def _class_list(self, spec: ast.expr) -> list:
+        if isinstance(spec, ast.Tuple):
+            return [c for e in spec.elts for c in self._class_list(e)]
+        if isinstance(spec, ast.BinOp):
+            return self._class_list(spec.left) + self._class_list(spec.right)
+        if isinstance(spec, ast.Constant) and spec.value is None:
+            return [None]
+        sym = getattr(spec, "sym", None)
+        if isinstance(sym, (ClassInfo, StubClass)):
+            return [sym]
+        if isinstance(sym, Special) and sym.name in ("Callable", "Iterable", "Sequence", "Mapping",
+                                                     "Hashable", "Sized", "Number"):
+            return [sym]
+        raise self.error("isinstance() needs classes that are known when translating", spec)
+
+    def instance_test(self, subject: Ex, cls, node: ast.AST) -> Ex:
+        """isinstance(subject, cls) as C++."""
+        ty = subject.ty
+        not_none = Ex(f"!py::is_none({subject.code})", BOOL, 15)
+        if cls is None:
+            return Ex(f"py::is_none({subject.code})", BOOL)
+        if isinstance(cls, Special):
+            return self._protocol_test(subject, cls, node)
+        if cls.is_stub and cls.is_object:
+            return Ex("true", BOOL)
+        if ty is ANY:
+            return Ex(f"{subject.paren(P_PRIMARY)}.is<{self._boxed_name(cls, node)}>()", BOOL)
+        if ty is NONE:
+            return Ex("false", BOOL)
+        if isinstance(ty, InstT):
+            if cls in ty.cls.mro:
+                return not_none
+            return Ex(f"py::Any({subject.code}).is<{self._boxed_name(cls, node)}>()", BOOL)
+        names = {INT: ("int",), BOOL: ("bool", "int"), FLOAT: ("float",)}
+        if ty in names:
+            return Ex("true" if cls.name in names[ty] else "false", BOOL)
+        if ty is STR:
+            return not_none if cls.name == "str" else Ex("false", BOOL)
+        if isinstance(ty, TupleT):
+            return Ex("true" if cls.name == "tuple" else "false", BOOL)
+        if isinstance(ty, Con):
+            if cls in ty.cls.mro:
+                return not_none
+            if ty.cls in getattr(cls, "mro", ()):
+                return Ex(f"py::Any({subject.code}).is<{self._boxed_name(cls, node)}>()", BOOL)
+        return Ex("false", BOOL)
+
+    def _protocol_test(self, subject: Ex, sym: Special, node: ast.AST) -> Ex:
+        ty = subject.ty
+        if sym.name == "Callable" and isinstance(ty, FuncT):
+            return Ex(f"!py::is_none({subject.code})", BOOL, 15)
+        if sym.name == "Callable" and ty is ANY:
+            return Ex(f"py::callable({subject.code})", BOOL)
+        raise self.error(f"isinstance() with {sym.name} is not supported", node)
+
+    def boxed_type(self, cls: StubClass, node: ast.AST) -> Type:
+        """The type an instance of a runtime class has inside a py::Any."""
+        prims = {"int": INT, "float": FLOAT, "bool": BOOL, "str": STR}
+        if cls.name in prims and cls.module == "builtins":
+            return prims[cls.name]
+        return Con(cls, tuple(Var(ANY) for _ in cls.type_params))
+
+    def _boxed_name(self, cls, node: ast.AST) -> str:
+        if not cls.is_stub:
+            return f"py::Ref<{self.class_ref(cls)}>"
+        return self.types.cpp(self.boxed_type(cls, node))
+
+    def _special_issubclass(self, node: ast.Call, call: CallInfo) -> Ex:
+        sub = getattr(node.args[0], "sym", None)
+        classes = self._class_list(node.args[1])
+        if not isinstance(sub, (ClassInfo, StubClass)):
+            raise self.error("issubclass() needs a class that is known when translating", node)
+        return Ex("true" if any(c in sub.mro for c in classes) else "false", BOOL)
+
+    def _type_subject(self, node: ast.expr) -> Optional[ast.expr]:
+        """x of `type(x)` or `x.__class__`."""
+        if isinstance(node, ast.Call) and len(node.args) == 1 \
+                and getattr(getattr(node.func, "sym", None), "name", "") == "type":
+            return node.args[0]
+        if isinstance(node, ast.Attribute) and node.attr == "__class__":
+            return node.value
+        return None
+
+    def _type_comparison(self, op: ast.cmpop, left: ast.expr, right: ast.expr) -> Optional[Ex]:
+        """type(a) is type(b), type(a) == C: classes are compared by name."""
+        subjects = [self._type_subject(n) for n in (left, right)]
+        if not any(subjects):
+            classes = [getattr(n, "sym", None) for n in (left, right)]
+            if all(isinstance(c, (ClassInfo, StubClass)) for c in classes):
+                same = classes[0] is classes[1]
+                return Ex("true" if same != isinstance(op, (ast.IsNot, ast.NotEq)) else "false",
+                          BOOL)
+            return None
+        sides = []
+        for node, subject in zip((left, right), subjects):
+            sym = getattr(node, "sym", None)
+            if subject is not None:
+                sides.append(f"py::type_name({self.own(subject).code})")
+            elif isinstance(sym, (ClassInfo, StubClass)):
+                same = [c for c in self.gen.program.classes if c.name == sym.name]
+                if len(same) + sym.is_stub > 1:
+                    raise self.error(f"there are several classes called '{sym.name}'", node)
+                sides.append(string_literal(sym.name))
+            else:
+                raise self.error("types can only be compared with classes or type(x)", node)
+        sign = "!=" if isinstance(op, (ast.IsNot, ast.NotEq)) else "=="
+        return Ex(f"{sides[0]} {sign} {sides[1]}", BOOL, 8)
+
+    def _special_type(self, node: ast.Call, call: CallInfo) -> Ex:
+        raise self.error("type(x) is only supported in comparisons, as type(x).__name__ and to "
+                         "create instances", node)
+
+    # -- attributes by name ------------------------------------------------
+    def _attribute_name(self, node: ast.Call) -> Ex:
+        """The name as the string_view the runtime takes."""
+        name = self.value(node.args[1], STR)
+        return name if name.raw else Ex(f"{name.paren(P_PRIMARY)}.view()", STR)
+
+    def _special_hasattr(self, node: ast.Call, call: CallInfo) -> Ex:
+        target, name = self.operands([(node.args[0], lambda: self.boxed(node.args[0])),
+                                      (node.args[1], lambda: self._attribute_name(node))])
+        return Ex(f"{target.paren(P_PRIMARY)}.hasattr({name.code})", BOOL)
+
+    def _special_getattr(self, node: ast.Call, call: CallInfo) -> Ex:
+        parts = [(node.args[0], lambda: self.boxed(node.args[0])),
+                 (node.args[1], lambda: self._attribute_name(node))]
+        if len(node.args) == 2:
+            target, name = self.operands(parts)
+            return Ex(f"{target.paren(P_PRIMARY)}.getattr({name.code})", ANY)
+        parts.append((node.args[2], lambda: self.value(node.args[2], ANY, explicit=True)))
+        target, name, default = self.operands(parts)
+        if not isinstance(node.args[0], ast.Name):
+            target = self.temp(target)
+        if not isinstance(node.args[1], (ast.Constant, ast.Name)):
+            name = Ex(f"{self.temp(self.own(node.args[1])).code}.view()", STR)
+        return Ex(f"{target.code}.hasattr({name.code}) ? {target.code}.getattr({name.code}) : "
+                  f"{default.code}", ANY, P_ASSIGN)
+
+    def _special_setattr(self, node: ast.Call, call: CallInfo) -> Ex:
+        target, name, value = self.operands([
+            (node.args[0], lambda: self.boxed(node.args[0])),
+            (node.args[1], lambda: self._attribute_name(node)),
+            (node.args[2], lambda: self.value(node.args[2], ANY))])
+        return Ex(f"{target.paren(P_PRIMARY)}.setattr({name.code}, {value.code})", NONE, void=True)
+
+    def _special_callable(self, node: ast.Call, call: CallInfo) -> Ex:
+        ex = self.expr(node.args[0])
+        if isinstance(ex.ty, FuncT):
+            return Ex("true" if ex.raw else f"!py::is_none({ex.code})", BOOL, 15)
+        if isinstance(self.ty(node.args[0]), ClassT):
+            return Ex("true", BOOL)
+        return Ex(f"py::callable({ex.code})", BOOL)
+
+    def _special_super(self, node: ast.Call, call: CallInfo) -> Ex:
+        raise self.error("super() can only be used to call a method", node)
+
+    # -- constructors and iterators stubs cannot express -------------------
+    def _special_dict(self, node: ast.Call, call: CallInfo) -> Ex:
+        """dict(a=1, b=2), dict(other, a=1)"""
+        ty = self.ty(node)
+        if not isinstance(ty, Con):
+            raise self.error("this call of dict() is not supported", node)
+        key_ty, value_ty = ty.args[:2]
+        name = self.types.cpp(ty)
+        if not node.args and all(k.arg is not None for k in node.keywords):
+            done = self.operands([(k.value, lambda k=k: self.item(k.value, value_ty))
+                                  for k in node.keywords], ordered=True)
+            pairs = [f'{{"{k.arg}", {v.code}}}' for k, v in zip(node.keywords, done)]
+            return Ex(f"{name}{{{', '.join(pairs)}}}" if pairs else f"{name}::make()", ty)
+        out = self.names.fresh("items")
+        with self.capture() as buffer:
+            start = self.own(node.args[0]).code if node.args else ""
+            self.out.line(f"auto {out} = {name}::make({start});")
+            for keyword in node.keywords:
+                if keyword.arg is None:
+                    self.out.line(f"{out}.update({self.own(keyword.value).code});")
+                else:
+                    key = self.types.convert(Ex(string_literal(keyword.arg), STR, raw=True), key_ty)
+                    self.out.line(f"{out}.set({key.code}, "
+                                  f"{self.value(keyword.value, value_ty).code});")
+        self._no_yield(buffer.lines, node)
+        return Ex(join_code("[&] {", [*buffer.lines, f"return {out};"], "}()"), ty)
+
+    def _plain_runtime_call(self, name: str, node: ast.Call) -> Ex:
+        if len(node.args) == 1 and isinstance(node.args[0], ast.Starred) and not node.keywords:
+            star = node.args[0].value
+            return Ex(f"py::{name}_star({self.own(star).code})", self.ty(node))
+        if node.keywords or any(isinstance(a, ast.Starred) for a in node.args):
+            raise self.error(f"this call of {name}() is not supported", node)
+        args = self.operands([(a, lambda a=a: self.own(a)) for a in node.args])
+        return Ex(f"py::{name}({', '.join(a.code for a in args)})", self.ty(node))
+
+    def _special_zip_star(self, node: ast.Call, call: CallInfo) -> Ex:
+        return Ex(f"py::zip_star({self.own(call.args[0].expr).code})", self.ty(node))
+
+    def _special_zip(self, node: ast.Call, call: CallInfo) -> Ex:
+        return self._plain_runtime_call("zip", node)
+
+    def _special_map(self, node: ast.Call, call: CallInfo) -> Ex:
+        return self._plain_runtime_call("map", node)
+
+    def _special_exit(self, node: ast.Call, call: CallInfo) -> Ex:
+        code = self.value(node.args[0], ANY).code if node.args else ""
+        return Ex(f"py::raise(py::make<py::SystemExit>({code}))", NONE, void=True)
+
+    _special_quit = _special_exit
+
+    # -- typing and caches --------------------------------------------------
+    def _special_cast(self, node: ast.Call, call: CallInfo) -> Ex:
+        return self.value(node.args[1], self.ty(node))
+
+    def _special_cache_clear(self, node: ast.Call, call: CallInfo) -> Ex:
+        return Ex(f"{self._cache_of(node)}.cache_clear()", NONE, void=True)
+
+    def _special_cache_info(self, node: ast.Call, call: CallInfo) -> Ex:
+        return Ex(f"{self._cache_of(node)}.cache_info()", self.ty(node))
+
+    def _cache_of(self, node: ast.Call) -> str:
+        func = getattr(node.func.value, "sym", None)
+        if isinstance(func, FuncInfo) and func.parent is not None:
+            return f"(*{self.cache_name(func)})"
+        if not isinstance(func, FuncInfo) or func.kind != "function":
+            raise self.error("only the cache of a plain function can be used", node)
+        return self.global_name(func.module, self.cache_name(func))
+
+    # -- dataclasses and namedtuples ---------------------------------------
+    def _record(self, node: ast.Call, call: CallInfo) -> tuple[ClassInfo, Ex]:
+        """The dataclass or namedtuple instance a helper works on."""
+        source = call.recv
+        cls = self.user_class(self.ty(source))
+        if cls is None:
+            raise self.error("this needs a dataclass that is known when translating", node)
+        if self.is_self(source):
+            return cls, Ex("this", InstT(cls))
+        simple = isinstance(source, ast.Name)
+        return cls, self.expr(source) if simple else self.temp(self.own(source))
+
+    def _fields_of(self, cls: ClassInfo, record: Ex) -> list[Ex]:
+        return [Ex(f"{record.code}->{p.info.cpp_name}", slot(p.info.var))
+                for p in cls.dataclass_fields]
+
+    def _special_dataclass_replace(self, node: ast.Call, call: CallInfo) -> Ex:
+        """dataclasses.replace(obj, x=1) and point._replace(x=1)"""
+        cls, record = self._record(node, call)
+        given = {a.param.name: a.expr for a in call.args}
+        parts = []
+        for param, old in zip(cls.dataclass_fields, self._fields_of(cls, record)):
+            if not param.init:
+                continue
+            value = given.get(param.name)
+            parts.append((value, lambda v=value, p=param, o=old: o if v is None
+                          else self.value(v, p.info.var)))
+        args = self.operands(parts)
+        return Ex(f"py::make<{self.class_ref(cls)}>({', '.join(a.code for a in args)})", InstT(cls))
+
+    _special_namedtuple_replace = _special_dataclass_replace
+
+    def _special_namedtuple_asdict(self, node: ast.Call, call: CallInfo) -> Ex:
+        cls, record = self._record(node, call)
+        ty = self.ty(node)
+        name = self.types.cpp(ty)
+        if "dataclass" in str(call.target):
+            return Ex(self.record_dict(cls, record, name, slot(ty.args[1])), ty)
+        pairs = [f'{{"{p.name}", {self.types.convert(f, ty.args[1]).code}}}'
+                 for p, f in zip(cls.dataclass_fields, self._fields_of(cls, record))]
+        return Ex(f"{name}{{{', '.join(pairs)}}}", ty)
+
+    def record_dict(self, cls: ClassInfo, record: Ex, name: str, value_ty: Type) -> str:
+        """asdict(record): nested dataclasses become dicts, containers are copied."""
+        pairs = []
+        for param, field in zip(cls.dataclass_fields, self._fields_of(cls, record)):
+            if field.ty not in (INT, FLOAT, BOOL, STR):
+                field = Ex(f"{self.support('as_plain')}({field.code})", ANY)
+            pairs.append(f'{{"{param.name}", {self.types.convert(field, value_ty).code}}}')
+        return f"{name}{{{', '.join(pairs)}}}" if pairs else f"{name}::make()"
+
+    _special_dataclass_asdict = _special_namedtuple_asdict
+
+    def _holds_records(self, ty: Type) -> bool:
+        """asdict() and astuple() would convert values inside this one."""
+        cls = self.user_class(ty)
+        if cls is not None:
+            return cls.is_dataclass or cls.is_namedtuple
+        parts = ty.args if isinstance(ty, Con) else ty.elems if isinstance(ty, TupleT) else ()
+        return ty is ANY or any(self._holds_records(slot(p)) for p in parts)
+
+    def _special_dataclass_astuple(self, node: ast.Call, call: CallInfo) -> Ex:
+        cls, record = self._record(node, call)
+        fields = self._fields_of(cls, record)
+        if any(self._holds_records(f.ty) for f in fields):
+            raise self.error("astuple() with nested dataclasses is not supported", node)
+        return Ex(f"{self.types.cpp(self.ty(node))}{{{', '.join(f.code for f in fields)}}}",
+                  self.ty(node))
+
+    def _special_namedtuple_make(self, node: ast.Call, call: CallInfo) -> Ex:
+        """Point._make(iterable)"""
+        cls = self.ty(node).cls
+        items = self.expr(node.args[0])
+        items = self.types.convert(items, items.ty, explicit=items.raw)
+        count = len(cls.dataclass_fields)
+        source = self.temp(Ex(f"{self.support('unpack')}<{count}>({items.code})", ANY))
+        elem = self.element_of(items.ty, node)
+        args = [self.types.convert(Ex(f"py::get<{i}>({source.code})", slot(elem)), p.info.var).code
+                for i, p in enumerate(cls.dataclass_fields)]
+        return Ex(f"py::make<{self.class_ref(cls)}>({', '.join(args)})", InstT(cls))
+
+
+__all__ = ["SpecialMixin"]
