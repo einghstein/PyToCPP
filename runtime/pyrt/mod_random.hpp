@@ -216,6 +216,17 @@ class Random final : public Object {
     }
     return result;
   }
+  Bytes randbytes(const Int& n) {
+    if (n < Int(0)) throw_value_error("number of bits must be non-negative");
+    const std::int64_t size = clamp_i64(n);
+    std::string out;
+    for (std::int64_t left = size * 8; left > 0; left -= 32) {
+      std::uint32_t word = twister_.next32();
+      if (left < 32) word >>= 32 - left;
+      for (int i = 0; i < 4 && i * 8 < left; ++i) out += static_cast<char>(word >> 8 * i);
+    }
+    return Bytes(std::move(out));
+  }
   Int randrange(const Int& stop) {
     if (stop <= Int(0)) throw_value_error("empty range for randrange()");
     return below(stop);
@@ -374,6 +385,7 @@ class Random final : public Object {
     if (name == "seed") return seed(BoundArgs(name, args, {"a"}, 0)[0]), None;
     if (name == "choice") return choice(BoundArgs(name, args, {"seq"}, 1)[0]);
     if (name == "shuffle") return shuffle(BoundArgs(name, args, {"x"}, 1)[0]), None;
+    if (name == "randbytes") return randbytes(to_index(BoundArgs(name, args, {"n"}, 1)[0]));
     if (name == "getrandbits") return getrandbits(to_index(BoundArgs(name, args, {"k"}, 1)[0]));
     if (name == "randint" || name == "uniform") {
       const BoundArgs a(name, args, {"a", "b"}, 2);
@@ -491,6 +503,7 @@ PYRT_RANDOM_FUNCTION(getstate)
 PYRT_RANDOM_FUNCTION(setstate)
 PYRT_RANDOM_FUNCTION(random)
 PYRT_RANDOM_FUNCTION(getrandbits)
+PYRT_RANDOM_FUNCTION(randbytes)
 PYRT_RANDOM_FUNCTION(randrange)
 PYRT_RANDOM_FUNCTION(randint)
 PYRT_RANDOM_FUNCTION(choice)

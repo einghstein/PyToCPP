@@ -70,8 +70,119 @@ inline const bool argv_is_set_at_startup = (startup_hook = [] {
 }, true);
 
 // ---- Standard streams ------------------------------------------------------------------
+// sys.stdin.buffer
+class _StdInBuffer : public Object {
+ public:
+  Bytes read(const OptInt& size = None) const {
+    const std::int64_t limit = size.is_none() ? -1 : (*size).to_i64();
+    if (limit < -1) throw_value_error("read length must be non-negative or -1");
+    return Bytes(take(limit < 0 ? std::string::npos : static_cast<std::size_t>(limit)));
+  }
+  Bytes read1(const Int& size = -1) const {
+    if (size == 0 || (stdin_buffer.at == stdin_buffer.end && !stdin_buffer.fill())) return Bytes(std::string());
+    const std::size_t ready = std::min<std::size_t>(stdin_buffer.end - stdin_buffer.at, 8192);
+    return Bytes(take(size < 0 ? ready : std::min(ready, static_cast<std::size_t>(clamp_i64(size)))));
+  }
+  Bytes readline(const OptInt& size = None) const {
+    const std::int64_t limit = size.is_none() ? -1 : (*size).to_i64();
+    std::string line;
+    if (limit < 0) read_line(line);
+    else line = take(static_cast<std::size_t>(limit), true);
+    return Bytes(std::move(line));
+  }
+  List<Bytes> readlines() const { return List<Bytes>::make(lines()); }
+  template <class B>
+  Int readinto(const B& buffer) const {
+    auto* target = dynamic_cast<ByteArrayObj*>(detail::byte_store(buffer));
+    if (!target) detail::wrong_bytes("readinto() argument must be read-write bytes-like object, not {}", buffer);
+    const std::string data = take(target->data.size());
+    std::memcpy(target->data.data(), data.data(), data.size());
+    return data.size();
+  }
+  bool isatty() const { return ::isatty(0) != 0; }
+  Int fileno() const { return 0; }
+  Iter<Bytes> __iter__() const { return lines(); }
+
+  Str py_type_name() override { return "BufferedReader"; }
+  std::string_view py_module() override { return "_io"; }
+  Str py_repr() override { return "<_io.BufferedReader name='<stdin>'>"; }
+  Iter<Any> py_iter() override { return Iter<Any>(lines()); }
+  Any py_call_method(std::string_view name, const Args& args) override {
+    if (name == "read" || name == "readline") {
+      const OptInt size(BoundArgs(name, args, {"size"}, 0)[0]);
+      return name == "read" ? read(size) : readline(size);
+    }
+    if (name == "read1") return read1(BoundArgs(name, args, {"size"}, 0).get<Int>(0, -1));
+    if (name == "readinto") return readinto(BoundArgs(name, args, {"buffer"}, 1)[0]);
+    if (name == "readlines") return cast<List<Any>>(readlines());
+    if (name == "isatty") return isatty();
+    if (name == "fileno") return fileno();
+    return Object::py_call_method(name, args);
+  }
+
+ private:
+  // Up to n bytes, or up to the end of the line.
+  static std::string take(std::size_t n, bool one_line = false) {
+    std::string all;
+    while (all.size() < n && (stdin_buffer.at != stdin_buffer.end || stdin_buffer.fill())) {
+      std::string_view ready(stdin_buffer.data + stdin_buffer.at, stdin_buffer.end - stdin_buffer.at);
+      ready = ready.substr(0, n - all.size());
+      const std::size_t stop = one_line ? ready.find('\n') : ready.npos;
+      if (stop != ready.npos) ready = ready.substr(0, stop + 1);
+      all += ready;
+      stdin_buffer.at += ready.size();
+      if (stop != ready.npos) break;
+    }
+    return all;
+  }
+  static Iter<Bytes> lines() {
+    for (std::string line; read_line(line);) co_yield Bytes(line);
+  }
+};
+
+// sys.stdout.buffer and sys.stderr.buffer.  Bytes and text go through the same
+// buffer here, so they come out in the order in which they were written.
+class _StdOutBuffer : public Object {
+ public:
+  explicit _StdOutBuffer(int fd) : fd_(fd) {}
+
+  template <class B>
+  Int write(const B& data) const {
+    const detail::ByteView bytes(data);
+    if (fd_ == 1) out.write(*bytes);
+    else write_err(*bytes);
+    return (*bytes).size();
+  }
+  template <class Lines>
+  void writelines(const Lines& lines) const {
+    for (const auto& line : lines) write(line);
+  }
+  void flush() const { out.flush(); }
+  bool isatty() const { return ::isatty(fd_) != 0; }
+  Int fileno() const { return fd_; }
+
+  Str py_type_name() override { return "BufferedWriter"; }
+  std::string_view py_module() override { return "_io"; }
+  Str py_repr() override { return fd_ == 1 ? "<_io.BufferedWriter name='<stdout>'>" : "<_io.BufferedWriter name='<stderr>'>"; }
+  Any py_call_method(std::string_view name, const Args& args) override {
+    if (name == "write") return write(BoundArgs(name, args, {"buffer"}, 1)[0]);
+    if (name == "writelines") return writelines(BoundArgs(name, args, {"lines"}, 1)[0]), Any();
+    if (name == "flush") return flush(), Any();
+    if (name == "isatty") return isatty();
+    if (name == "fileno") return fileno();
+    return Object::py_call_method(name, args);
+  }
+
+ private:
+  int fd_;
+};
+
 class _StdIn : public Object {
  public:
+  Ref<_StdInBuffer> buffer() const {
+    static const auto bytes = make<_StdInBuffer>();
+    return bytes;
+  }
   Str readline() const {
     std::string line;
     read_line(line);
@@ -101,6 +212,7 @@ class _StdIn : public Object {
     if (name == "isatty") return isatty();
     return Object::py_call_method(name, args);
   }
+  Any py_getattr(std::string_view name) override { return name == "buffer" ? Any(buffer()) : Object::py_getattr(name); }
 
  private:
   static Iter<Str> lines() {
@@ -110,7 +222,8 @@ class _StdIn : public Object {
 
 class _StdOut : public Object {
  public:
-  explicit _StdOut(int fd) : fd_(fd) {}
+  explicit _StdOut(int fd) : fd_(fd), buffer_(make<_StdOutBuffer>(fd)) {}
+  Ref<_StdOutBuffer> buffer() const { return buffer_; }
 
   Int write(const Str& text) const {
     if (text.is_none()) throw_type_error("write() argument must be str, not None");
@@ -134,9 +247,11 @@ class _StdOut : public Object {
     if (name == "isatty") return isatty();
     return Object::py_call_method(name, args);
   }
+  Any py_getattr(std::string_view name) override { return name == "buffer" ? Any(buffer()) : Object::py_getattr(name); }
 
  private:
   int fd_;
+  Ref<_StdOutBuffer> buffer_;
 };
 
 inline const Ref<_StdIn> stdin_ = make<_StdIn>();

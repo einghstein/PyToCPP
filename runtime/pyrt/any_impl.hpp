@@ -165,7 +165,11 @@ namespace detail {
 
 [[noreturn]] PYRT_COLD inline void unsupported(BinOp op, const Any& a, const Any& b, bool in_place) {
   const std::string x = type_name_std(a), y = type_name_std(b);
-  const auto sequence = [](const Any& v, const std::string& name) { return v.is_str() || name == "list" || name == "tuple"; };
+  const auto byte_string = [](const std::string& name) { return name == "bytes" || name == "bytearray"; };
+  const auto sequence = [&](const Any& v, const std::string& name) {
+    return v.is_str() || name == "list" || name == "tuple" || byte_string(name);
+  };
+  if (op == BinOp::Add && byte_string(x)) throw_type_error("can't concat " + y + " to " + x);
   if (op == BinOp::Add && sequence(a, x))
     throw_type_error("can only concatenate " + x + " (not \"" + y + "\") to " + x);
   if (op == BinOp::Mul && sequence(a, x)) throw_type_error("can't multiply sequence by non-int of type '" + y + "'");
@@ -400,16 +404,20 @@ inline Any number_method(const Any& x, std::string_view name, const Args& args) 
     if (name == "conjugate") return none(), v;
     if (name == "is_integer") return none(), true;
     if (name == "as_integer_ratio") return none(), int_as_integer_ratio(v);
+    if (name == "to_bytes") {
+      const BoundArgs a(name, args, {"length", "byteorder", "signed"}, 0);
+      return int_to_bytes(v, a.has(0) ? to_index(a[0]) : Int(1), a.get<Str>(1, "big"), truthy(a[2]));
+    }
   }
   throw_attribute_error(type_name_std(x), name);
 }
 inline bool has_number_method(const Any& x, std::string_view name) {
   for (const std::string_view n : {"conjugate", "is_integer", "as_integer_ratio"})
     if (n == name) return true;
-  return x.is_float() ? name == "hex" : name == "bit_length" || name == "bit_count";
+  return x.is_float() ? name == "hex" : name == "bit_length" || name == "bit_count" || name == "to_bytes";
 }
 inline constexpr std::string_view kStrMethods[] = {
-    "capitalize", "casefold", "center", "count", "endswith", "expandtabs", "find", "format", "index",
+    "capitalize", "casefold", "center", "count", "encode", "endswith", "expandtabs", "find", "format", "index",
     "isalnum", "isalpha", "isascii", "isdecimal", "isdigit", "isidentifier", "islower", "isnumeric",
     "isprintable", "isspace", "istitle", "isupper", "join", "ljust", "lower", "lstrip", "partition",
     "removeprefix", "removesuffix", "replace", "rfind", "rindex", "rjust", "rpartition", "rsplit",
@@ -628,6 +636,10 @@ inline Any Str::call_method(std::string_view name, const Args& args) const {
   if (name == "zfill") return zfill(to_index(bind({"width"}, 1)[0]));
   if (name == "expandtabs") return expandtabs(bind({"tabsize"}, 0).get<Int>(0, 8));
   if (name == "translate") return translate(bind({"table"}, 1)[0]);
+  if (name == "encode") {
+    const auto a = bind({"encoding", "errors"}, 0);
+    return encode(a.get<Str>(0, "utf-8"), a.get<Str>(1, "strict"));
+  }
   if (name == "__str__") return none(), *this;
   if (name == "__repr__") return none(), quoted();
   if (name == "__len__") return none(), Int(size());

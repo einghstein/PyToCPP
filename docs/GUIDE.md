@@ -141,7 +141,8 @@ The exact list of functions is in `pytocpp/stubs/<module>.pyi`. Using something 
 missing gives an error with the line number. A seeded `random` gives the same numbers as
 Python. `re` has no `\N{...}`; `csv` has no dialects, `escapechar` or `strict`.
 
-Files are text only, in UTF-8, ASCII or Latin-1.
+Files can be text or binary. Text files are in UTF-8, ASCII or Latin-1. To take binary data
+apart, use slices and `int.from_bytes`; there is no `struct`, `io`, `base64` or `hashlib`.
 
 ## Limitations
 
@@ -151,7 +152,7 @@ including small differences in behaviour.
 **Refused, with file and line number**
 
 - `async`/`await`, `eval`, `exec`, metaclasses
-- `bytes`, binary files and complex numbers
+- complex numbers, `memoryview`, and `re` on bytes
 - `__new__`, `__getattr__`, `__del__`, `__dict__`, descriptors
 - classes based on `list`, `dict` or another built-in type (exceptions are fine)
 - NumPy, pandas, pygame and other installed packages

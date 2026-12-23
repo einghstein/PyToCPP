@@ -9,6 +9,7 @@ from typing import Callable, Iterator, Optional
 from ..errors import TranslateError
 from ..model import ClassInfo, FuncInfo, ModuleInfo, VarInfo
 from ..types import ANY, BOTTOM, NONE, Con, InstT, Type, TypeLike, type_of
+from .analysis import yields
 from .context import Generator, Names
 from .cpptypes import slot
 from .effects import Effects, NONE_
@@ -77,7 +78,7 @@ class EmitterBase:
             ex = emit()
         if not buffer.lines:
             return ex
-        if any("co_yield" in l or "co_await" in l for l in [*buffer.lines, ex.code]):
+        if yields(node):
             raise self.error("yield inside a conditional part of an expression", node,
                              "assign the yielded value to a variable first")
         last = f"{ex.code};" if ex.void else f"return {ex.code};"

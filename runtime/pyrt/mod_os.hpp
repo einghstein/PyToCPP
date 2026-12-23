@@ -167,6 +167,13 @@ inline void rename(const FsPath& from, const FsPath& to) {
 inline void replace(const FsPath& from, const FsPath& to) { rename(from, to); }
 inline Int cpu_count() { return Int(std::max(1U, std::thread::hardware_concurrency())); }
 inline Int getpid() { return static_cast<std::int64_t>(::getpid()); }
+inline Bytes urandom(const Int& size) {
+  if (size < 0) throw_value_error("negative argument not allowed");
+  std::string bytes(static_cast<std::size_t>(size.to_i64()), '\0');
+  for (std::size_t i = 0; i < bytes.size(); i += 256)
+    if (::getentropy(bytes.data() + i, std::min<std::size_t>(256, bytes.size() - i)) != 0) throw_os_error(None);
+  return Bytes(std::move(bytes));
+}
 [[noreturn]] inline void _exit(const Int& status) { ::_exit(static_cast<int>(status.to_i64())); }
 
 inline Str fspath(const FsPath& path) { return detail::c_path(path), Str(path); }

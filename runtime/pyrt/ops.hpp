@@ -82,7 +82,9 @@ To cast(From&& x);
 inline Int int_() { return 0; }
 template <class T> Int int_(const T& x);
 Int int_(const Str& text, const Int& base);
-template <std::same_as<Any> A> Int int_(const A& text, const Any& base);
+template <class A>
+  requires(!StrLike<A> && !Handle<A>)
+Int int_(const A& text, const Any& base);
 inline double float_() { return 0.0; }
 template <class T> double float_(const T& x);
 inline bool bool_() { return false; }

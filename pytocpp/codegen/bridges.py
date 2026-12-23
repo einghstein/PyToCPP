@@ -65,6 +65,10 @@ class BridgeMixin(EmitterBase):
             if name in own:
                 value = self.types.convert(self._result(own[name], ""), ty)
                 out.append(Bridge(ret, bridge, body=[f"return {value.code};"]))
+        if "__bytes__" in own:
+            value = self.types.convert(self._result(own["__bytes__"], ""), ANY)
+            out.append(Bridge("bool", "py_bytes", "py::Any& result",
+                              [f"result = {value.code};", "return true;"]))
         if "__len__" in own and cls.find_method("__bool__") is None:
             out.append(Bridge("bool", "py_bool", body=["return py_len() != 0;"]))
         self._comparisons(cls, own, out)
@@ -186,9 +190,9 @@ class BridgeMixin(EmitterBase):
                               [f"return {value.code};"]))
         if "__exit__" in own:
             func = own["__exit__"]
-            result = self._result(func, params(func, "type", "value", "tb"))
             names = ["type", "value", "tb"]
-            signature = ", ".join(f"[[maybe_unused]] const py::Any& {n}" if i >= len(func.params)
+            result = self._result(func, ", ".join(self.exit_args(func, [Ex(n, ANY) for n in names])))
+            signature = ", ".join(f"[[maybe_unused]] const py::Any& {n}" if i >= len(func.params) and all(p.kind != "vararg" for p in func.params)
                                   else f"const py::Any& {n}" for i, n in enumerate(names))
             body = [f"{result.code};", "return false;"] if result.void else \
                 [f"return {self.truthy(result).code};"]

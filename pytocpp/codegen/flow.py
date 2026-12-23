@@ -267,15 +267,28 @@ class FlowMixin(EmitterBase):
         params = leave_with.params
         used = any(p.info in self.gen.read for p in params) or leave_with.is_overridden
         type_of_exc = f"{self.support('type_of')}({{exc}})" if used and params else ""
-        values = [type_of_exc, "{exc}", "py::None"]
-        args = []
-        for param, value in zip(params, values):
-            ex = Ex(value, ANY) if value != "py::None" else Ex(value, NONE)
-            args.append(self.types.convert(ex, param.info.var).code if used else self._no_value(
-                param.info.var))
+        if used:
+            args = self.exit_args(leave_with, [Ex(type_of_exc, ANY), Ex("{exc}", ANY),
+                                               Ex("py::None", NONE)])
+        else:
+            args = [self._no_value(p.info.var) for p in params if p.kind in ("pos", "vararg")][:3]
         self._leave_with(leave, f"{context.code}->{leave_with.cpp_name}({', '.join(args)})",
                          used, type_of(leave_with.ret) is not NONE, body,
                          slot(leave_with.ret))
+
+    def exit_args(self, func: FuncInfo, values: list[Ex]) -> list[str]:
+        """The three arguments of __exit__(self, kind, *rest)."""
+        args = []
+        for param in func.params:
+            if param.kind == "vararg":
+                ty = type_of(param.info.var)
+                items = [self.types.convert(v, type_of(ty.args[0])).code for v in values]
+                args.append(f"{self.types.cpp(ty)}{{{', '.join(items)}}}" if items
+                            else f"{self.types.cpp(ty)}::make()")
+                break
+            if param.kind == "pos" and values:
+                args.append(self.types.convert(values.pop(0), param.info.var).code)
+        return args
 
     def _no_value(self, var: Var) -> str:
         return self.types.convert(Ex("py::None", NONE), var).code

@@ -40,6 +40,7 @@ compatible change and say so in your report.
 | `float` | `double` | -> Any |
 | `bool` | `bool` | -> Any |
 | `str` | `py::Str` | null handle |
+| `bytes` `bytearray` | `py::Bytes` `py::ByteArray` | null handle |
 | `None` only | `py::NoneType` / `py::None`; a *slot* that is only ever None is `py::Any` | |
 | `list[T]` `set[T]` `frozenset[T]` `dict[K,V]` | `py::List<T>` `py::Set<T>` `py::FrozenSet<T>` `py::Dict<K,V>` | null handle |
 | `tuple[A, B]` | `py::Tuple<A, B>` (value type) | -> Any |
@@ -131,6 +132,17 @@ iterating raises `RuntimeError` with CPython's text.
 
 **Strings** are code-point indexed like Python: UTF-8 storage, O(1) indexing for
 ASCII, cached index otherwise. Single ASCII characters are not reallocated.
+
+**Bytes** (`bytes.hpp`, `bytes_impl.hpp`). `Bytes` and `ByteArray` are handles to a `ByteStore`
+(a `std::string`) and get their methods from the CRTP base `ByteHandleBase`. A literal is
+`py::b<"...">()`, stored once. Bytes-like arguments are type variables in the stubs: they are passed
+unconverted, and `detail::ByteView` checks them at run time. An item assignment is `ba.set(i, v)`,
+because `ba[i]` is an `Int`, not a reference. Codecs are the enum `Codec`; `encode_text` and
+`decode_bytes` hold every codec and error handler, and text files use the same ones.
+
+**Files** (`file.hpp`). `open()` has three variants. Inference picks `open` (`TextFile`) or
+`open_binary` (`BinaryFile`) by a constant mode. For other modes it picks `open_any`, which gives an
+`Any`, but only if the program contains a string like `"rb"`; otherwise the file is text.
 
 **Any**: 16 bytes, inline None/bool/Int/double, otherwise an `Object*`. Implicit
 from everything (C++ ints, `const char*`, handles). All operators work and fail

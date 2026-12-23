@@ -441,7 +441,7 @@ class OperatorMixin(EngineBase):
         if isinstance(base, Con):
             if self.is_con(base, "list", "tuple") and is_slice:
                 return base
-            if base.cls.name == "range" and is_slice:
+            if base.cls.name in ("range", "bytes", "bytearray") and is_slice:
                 return base
             if self.is_con(base, "list", "tuple"):
                 return base.args[0].type
@@ -508,6 +508,8 @@ class OperatorMixin(EngineBase):
                 if is_slice:
                     value = self.elem_of(value, node, "slice value")
                 self.flow(value, base.args[0])
+                return
+            if base.cls.name == "bytearray" and is_slice:
                 return
             args = base.cls.base_args(base, self.dict_cls) if self.is_con(base, "dict") else None
             if args is not None:

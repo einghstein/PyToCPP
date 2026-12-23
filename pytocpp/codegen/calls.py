@@ -400,7 +400,7 @@ class CallMixin(EmitterBase):
                 else:
                     self.out.line(f'{out}.kw.emplace_back("{keyword.arg}", '
                                   f"{self.value(keyword.value, ANY).code});")
-        self._no_yield(buffer.lines, node)
+        self._no_yield(node)
         return Ex(join_code("[&] {", [*buffer.lines, f"return {out};"], "}()"), ANY)
 
     def _call_dynamic_method(self, node: ast.Call, call: CallInfo) -> Ex:
@@ -759,7 +759,7 @@ class CallMixin(EmitterBase):
 
     def _stub_class_value(self, cls: StubClass, node: ast.expr, want: Optional[Type]) -> Ex:
         converters = {"int": "py::int_", "float": "py::float_", "bool": "py::bool_",
-                      "str": "py::str"}
+                      "str": "py::str", "bytes": "py::bytes_", "bytearray": "py::bytearray_"}
         ty = want if isinstance(want, FuncT) else self.ty(node)
         result = type_of(ty.ret) if isinstance(ty, FuncT) else None
         count = len(ty.params) if isinstance(ty, FuncT) else 1

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import re
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -17,6 +18,24 @@ from .exprs import ExprMixin
 from .patterns import (
     PAny, PCallable, PClass, PIterable, PMapping, PPrim, PSelf, PTuple, PUnion, PVar, Pattern,
 )
+
+
+def _identity(t: Type) -> Any:
+    """The same for every pass: types without arguments, like bytes, are made anew each time."""
+    return t.cls if isinstance(t, Con) and not t.args else t
+
+
+_BINARY_MODE = re.compile(r"b\+?[rwax]\+?|[rwax]\+?b\+?")
+
+
+def _constant_strings(node: ast.expr) -> Optional[list[str]]:
+    """All values of `"rb"` or `"wb" if new else "ab"`; None if there may be others."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return [node.value]
+    if isinstance(node, ast.IfExp):
+        yes, no = _constant_strings(node.body), _constant_strings(node.orelse)
+        return None if yes is None or no is None else yes + no
+    return None
 
 
 @dataclass(eq=False)
@@ -162,7 +181,7 @@ class StubCallMixin(ExprMixin):
             if isinstance(p.elem, (PVar, PAny)):
                 return True
             elems = [e.type for e in t.elems] if isinstance(t, TupleT) else \
-                [self.elem_of(t, node or self._scratch, ("accepts", t))]
+                [self.elem_of(t, node or self._scratch, ("accepts", _identity(t)))]
             found = [self.accepts(p.elem, e, level, node) for e in elems]
             return False if False in found else None if None in found else True
         return False
@@ -235,12 +254,34 @@ class StubCallMixin(ExprMixin):
         return self.patterns.stub(ann, func.module) if ann is not None else PAny()   # type: ignore
 
     # -- the call itself ---------------------------------------------------------
-    def _check_open_mode(self, node: ast.Call) -> None:
-        """Files are text only.  A mode only known at run time raises ValueError there."""
-        modes = [k.value for k in node.keywords if k.arg == "mode"] + node.args[1:2]
-        if modes and isinstance(modes[0], ast.Constant) and "b" in str(modes[0].value):
-            raise self.fail("binary files are not supported: the C++ runtime has no bytes type", node,
-                            "open the file in text mode")
+    def open_variant(self, node: ast.Call, funcs: list[StubFunc], unbound: bool) -> list[StubFunc]:
+        """open() and Path.open() give a text file, a binary file or, when only the
+        running program knows the mode, an Any."""
+        cls = funcs[0].cls
+        place = (cls is None) + unbound
+        modes = [k.value for k in node.keywords if k.arg == "mode"] + node.args[place:place + 1]
+        if not modes and not any(isinstance(a, ast.Starred) for a in node.args):
+            return funcs
+        known = _constant_strings(modes[0]) if modes else None
+        if known is None:
+            kinds = {False, True} if self._names_binary_mode() else {False}
+        else:
+            kinds = {"b" in mode for mode in known}
+        if kinds == {False}:
+            return funcs
+        name = "open_binary" if kinds == {True} else "open_any"
+        found = find_stub_method(cls, name) if cls is not None else None
+        return found[1] if found is not None else self.registry.module("builtins").functions[name]   # type: ignore
+
+    def _names_binary_mode(self) -> bool:
+        """Does "rb" or the like appear anywhere in the program?"""
+        found: Optional[bool] = getattr(self.program, "names_binary_mode", None)
+        if found is None:
+            found = any(isinstance(n, ast.Constant) and isinstance(n.value, str)
+                        and _BINARY_MODE.fullmatch(n.value)
+                        for module in self.program.modules for n in ast.walk(module.tree))
+            self.program.names_binary_mode = found            # type: ignore[attr-defined]
+        return found
 
     def stub_call(self, node: Any, funcs: list[StubFunc], recv: Optional[Type], args: list[Arg],
                   key: Any = "call", quiet: bool = False, fresh: Optional[Con] = None
@@ -250,8 +291,6 @@ class StubCallMixin(ExprMixin):
         None while pending (or, with ``quiet``, when nothing fits).  ``fresh`` is the
         instance a constructor makes.
         """
-        if funcs[0].cpp == "py::open" and isinstance(node, ast.Call):
-            self._check_open_mode(node)
         binding, pending = self.choose(funcs, args, node)
         if binding is None:
             if not pending and not quiet:

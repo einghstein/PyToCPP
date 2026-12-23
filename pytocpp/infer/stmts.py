@@ -550,6 +550,8 @@ class StatementMixin(CallMixin):
             if isinstance(enter, FuncInfo) and isinstance(leave, FuncInfo):
                 base_exc = Con(self.registry.cls("BaseException"))
                 fixed = [p for p in leave.params if p.kind == "pos"]
+                if len(fixed) < 3 and all(p.kind != "vararg" for p in leave.params):
+                    self.error(f"__exit__() takes {len(fixed) + 1} positional arguments but 4 are given", node)
                 for i, p in enumerate(fixed):
                     self.flow(base_exc if i == 1 else ANY, p.info.var)
                 for p in leave.params:

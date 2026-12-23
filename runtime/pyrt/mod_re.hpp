@@ -1561,6 +1561,8 @@ struct Text {
   template <std::size_t N>
   Text(const char (&s)[N]) : value(s) {}
   Text(const Any& s) {
+    if (s.is<Bytes>() || s.is<ByteArray>())
+      throw_type_error("cannot use re on a bytes-like object (PyToCPP supports only str here)");
     if (s.is_none() || !s.is<Str>())
       throw_type_error(fmt("expected string or bytes-like object, got '{}'", type_name(s)).view());
     value = cast<Str>(s);

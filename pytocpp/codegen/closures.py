@@ -127,7 +127,7 @@ class ClosureMixin(EmitterBase):
         out = self.names.fresh("result")
         with self.capture() as buffer:
             self.fill(node, out, ty)
-        self._no_yield(buffer.lines, node)
+        self._no_yield(node)
         return Ex(join_code("[&] {", [*buffer.lines, f"return {out};"], "}()"), ty)
 
     def _x_ListComp(self, node: ast.ListComp, want: Optional[Type]) -> Ex:
@@ -150,7 +150,7 @@ class ClosureMixin(EmitterBase):
             self._scoped(node, lambda: self._comp_loops(
                 node.generators, body, set(node.scope.values())))
             self.out.line(tail)
-        self._no_yield(buffer.lines, node)
+        self._no_yield(node)
         return Ex(join_code("[&] {", buffer.lines, "}()"), BOOL)
 
     def quantifier(self, node: ast.GeneratorExp, is_any: bool) -> Ex:

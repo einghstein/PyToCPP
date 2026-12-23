@@ -167,6 +167,8 @@ class AssignMixin(EmitterBase):
         if base is ANY:
             self.out.line(f"{target.code}.setitem({self.own(node.slice).code}, "
                           f"{self.types.convert(ex, ANY).code});")
+        elif base.cls.name == "bytearray":              # checks the value itself
+            self.out.line(f"{target.code}.set({self._index(node.slice, base).code}, {ex.code});")
         elif self._is_dict(base):
             key = self.value(node.slice, base.args[0])
             self.out.line(f"{target.code}.set({key.code}, {self.types.convert(ex, elem).code});")
@@ -190,7 +192,7 @@ class AssignMixin(EmitterBase):
             first = slot(ty.elems[0]) if ty.elems else ANY
             return first if all(self.types.same(slot(e), first) for e in ty.elems) else ANY
         if isinstance(ty, Con):
-            if ty.cls.name == "range":
+            if ty.cls.name in ("range", "bytes", "bytearray"):
                 return INT
             if ty.args:
                 return slot(ty.args[0])
@@ -415,7 +417,8 @@ class AssignMixin(EmitterBase):
     def _augment_item(self, node: ast.AugAssign, target: ast.Subscript, call) -> None:
         base = self.ty(target.value)
         user = getattr(target, "op_call", None) or getattr(target, "load_call", None)
-        plain = isinstance(base, Con) and user is None and not isinstance(target.slice, ast.Slice)
+        plain = isinstance(base, Con) and user is None and not isinstance(target.slice, ast.Slice) \
+            and base.cls.name != "bytearray"            # its items are no places in memory
         elem = self._element_type(base, ANY) if plain else ANY
         value_ty = self.ty(node.value)
         of = self.gen.effects.of
@@ -459,8 +462,10 @@ class AssignMixin(EmitterBase):
             return sign
         if isinstance(place, Con):
             name = place.cls.name
-            if name in ("list", "deque"):
+            if name in ("list", "deque", "bytearray"):
                 return sign if kind in (ast.Add, ast.Mult) else ""
+            if name == "bytes":
+                return sign if kind is ast.Add else ""
             if name in ("set", "dict", "defaultdict", "Counter", "OrderedDict"):
                 return sign
         return ""

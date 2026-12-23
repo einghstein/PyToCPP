@@ -24,6 +24,8 @@ inline constexpr NoneType None{};
 
 class Int;                                  // checked int64, or big integer
 class Str;                                  // immutable unicode string handle
+class Bytes;                                // bytes
+class ByteArray;                            // bytearray
 class Any;                                  // dynamically typed value
 class Range;                                // range(...)
 class CopyMemo;                             // copy.deepcopy, see mod_copy.hpp
@@ -92,6 +94,7 @@ class Object {
   // In-place operators (__iadd__...).  False: use py_binop and rebind instead.
   virtual bool py_ibinop(BinOp op, const Any& other, Any& result);
   virtual Int py_int();                                 // int(x)
+  virtual bool py_bytes(Any&) { return false; }         // __bytes__(); false: it has none
   virtual double py_float();                            // float(x)
   virtual Any py_enter();                               // with x as y
   virtual bool py_exit(const Any& type, const Any& value, const Any& tb);

@@ -25,6 +25,13 @@ inline StdOut out;
 
 void write_err(std::string_view s);        // flushes stdout first, then writes to stderr
 bool read_line(std::string& line);         // from stdin, with its newline; false at the end
+// What was read from stdin and not used yet; for sys.stdin.buffer.
+struct StdInBuffer {
+  char data[1 << 16];
+  std::size_t at = 0, end = 0;
+  bool fill();  // when it is empty; false at the end
+};
+inline StdInBuffer stdin_buffer;
 
 struct PrintOpts {
   Str sep = " ";

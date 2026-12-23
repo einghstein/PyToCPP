@@ -422,7 +422,30 @@ class Path final : public Object {
   Ref<TextFile> open(const Str& mode = "r", const Int& buffering = -1, const Str& encoding = None,
                      const Str& errors = None, const Str& newline = None) const {
     need_io("open");
-    return py::open(str_, mode, Any(buffering), encoding, errors, newline);
+    return py::open(str_, mode, buffering, encoding, errors, newline);
+  }
+  Ref<BinaryFile> open_binary(const Str& mode, const Int& buffering = -1, const Str& encoding = None,
+                              const Str& errors = None, const Str& newline = None) const {
+    need_io("open");
+    return py::open_binary(str_, mode, buffering, encoding, errors, newline);
+  }
+  Any open_any(const Str& mode, const Int& buffering = -1, const Str& encoding = None, const Str& errors = None,
+               const Str& newline = None) const {
+    need_io("open");
+    return py::open_any(str_, mode, buffering, encoding, errors, newline);
+  }
+  Bytes read_bytes() const {
+    need_io("read_bytes");
+    return py::open_binary(str_, "rb")->read();
+  }
+  template <class T>
+  Int write_bytes(const T& data) const {
+    need_io("write_bytes");
+    const py::detail::ByteView bytes(data, "memoryview: a bytes-like object is required, not '{}'");
+    const Ref<BinaryFile> file = py::open_binary(str_, "wb");
+    const Int written = file->write(data);
+    file->close();
+    return written;
   }
   Str read_text(const Str& encoding = None, const Str& errors = None, const Str& newline = None) const {
     need_io("read_text");
@@ -523,7 +546,11 @@ class Path final : public Object {
       return Any();
     }
     if (method == "unlink") return unlink(BoundArgs(method, args, {"missing_ok"}, 0).get<bool>(0, false)), Any();
-    if (method == "open") return Any(open(BoundArgs(method, args, {"mode"}, 0).get<Str>(0, "r")));
+    if (method == "open") {
+      need_io("open");
+      return py::open_any(str_, BoundArgs(method, args, {"mode"}, 0).get<Str>(0, "r"));
+    }
+    if (method == "write_bytes") return write_bytes(one("data"));
     BoundArgs(method, args, {}, 0);  // no arguments from here on
     if (method == "exists") return exists();
     if (method == "is_file") return is_file();
@@ -537,6 +564,7 @@ class Path final : public Object {
     if (method == "touch") return touch(), Any();
     if (method == "iterdir") return Any(iterdir());
     if (method == "read_text") return read_text();
+    if (method == "read_bytes") return read_bytes();
     if (method == "resolve") return Any(resolve());
     if (method == "absolute") return Any(absolute());
     if (method == "expanduser") return Any(expanduser());

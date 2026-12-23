@@ -20,6 +20,10 @@ from .stubcalls import Arg, StubCallMixin
 _DIRECT_DUNDERS = {f"__{n}__": n for n in ("round", "len", "str", "repr", "abs", "hash", "iter",
                                            "next", "int", "float", "bool")}
 
+_OPERATOR_DUNDERS = {f"__{n}__" for n in (
+    "getitem", "setitem", "delitem", "contains", "add", "iadd", "mul", "rmul", "imul", "mod", "or",
+    "ior", "and", "iand", "xor", "ixor", "sub", "isub", "eq", "ne", "lt", "le", "gt", "ge")}
+
 
 def _as_method(node: ast.expr) -> ast.expr:
     """An object with __call__ handed to the runtime goes as its bound method."""
@@ -37,6 +41,10 @@ class CallMixin(StubCallMixin):
         self.expand_stars(node)
         if isinstance(node.func, ast.Attribute) and node.func.attr in _DIRECT_DUNDERS:
             self.direct_dunder(node, node.func)
+        if isinstance(node.func, ast.Attribute) and node.func.attr in _OPERATOR_DUNDERS \
+                and isinstance(self.expr(node.func.value), (Con, TupleT)):
+            raise self.fail(f"calling {node.func.attr}() of a builtin object is not supported", node,
+                            "use the operator")
         node.func.called = True                               # type: ignore[attr-defined]
         callee = self.ref(node.func)
         if isinstance(callee, FuncRef):
@@ -475,7 +483,14 @@ class CallMixin(StubCallMixin):
             args[0] = Arg(args[0].node.value, args[0].type)   # type: ignore[union-attr]
         if name == "zip" and any(a.starred for a in args):
             return self._zip_star(node)
-        found = self.stub_call(node, ref.funcs, recv, args)
+        funcs = ref.funcs
+        if funcs[0].module.name == "re" and any(self.is_con(a.type, "bytes", "bytearray") for a in args):
+            raise self.fail("re works on str only, not on bytes", node,
+                            "decode first: data.decode('latin-1') keeps every byte as one character, "
+                            "and the flag re.ASCII makes \\w and \\b treat them as in bytes")
+        if name == "open" and funcs[0].module.name in ("builtins", "pathlib"):
+            funcs = self.open_variant(node, funcs, ref.unbound is not None)
+        found = self.stub_call(node, funcs, recv, args)
         if found is None:
             return BOTTOM
         binding, result, env = found

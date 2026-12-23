@@ -441,8 +441,17 @@ Str Str::format_star(const It& args) const {
 // ---- printf-style ------------------------------------------------------------------
 namespace detail {
 
-// `format % args`.  mapping: the right side is a dict, so %(name)s works.
-inline Str percent_format(std::string_view s, const std::vector<FmtArg>& args, const Any* mapping) {
+// The text for %s and %b in a bytes format: raw bytes only.
+inline std::string percent_bytes(const Any& v) {
+  if (auto* store = dynamic_cast<ByteStore*>(v.object())) return store->data;
+  Any made;
+  if (!v.object() || !v.object()->py_bytes(made))
+    throw_type_error("%b requires a bytes-like object, or an object that implements __bytes__, not '" + type_name_std(v) + "'");
+  if (!made.is<Bytes>()) throw_type_error("__bytes__ returned non-bytes (type " + type_name_std(made) + ")");
+  return cast<Bytes>(made).get()->data;
+}
+// `format % args`.  mapping: the right side is a dict, so %(name)s works.  raw: a bytes format.
+inline std::string percent_format(std::string_view s, const std::vector<FmtArg>& args, const Any* mapping, bool raw) {
   const std::string_view whole = s;
   std::string out;
   std::size_t next = 0;
@@ -470,7 +479,8 @@ inline Str percent_format(std::string_view s, const std::vector<FmtArg>& args, c
       }
       if (end == s.size()) throw_value_error("incomplete format key");
       if (!mapping) throw_type_error("format requires a mapping");
-      item = mapping->getitem(Str(s.substr(1, end - 1)));
+      const std::string_view key = s.substr(1, end - 1);
+      item = mapping->getitem(raw ? Any(Bytes(key)) : Any(Str(key)));
       from_mapping = FmtArg::of(item);
       used_mapping = true;
       s.remove_prefix(end + 1);
@@ -516,12 +526,35 @@ inline Str percent_format(std::string_view s, const std::vector<FmtArg>& args, c
       out += '%';
       continue;
     }
-    if (!std::strchr("diuoxXeEfFgGcrsa", type))
+    if (raw && static_cast<signed char>(type) < 0) throw_overflow_error("character argument not in range(0x110000)");
+    if (!std::strchr(raw ? "diuoxXeEfFgGcrsab" : "diuoxXeEfFgGcrsa", type))
       throw_value_error(std::string("unsupported format character '") + type + "' (0x" + int_to_base(static_cast<unsigned char>(type), 16) +
-                        ") at index " + std::to_string(utf8_length(whole) - utf8_length(s) - 1));
+                        ") at index " + std::to_string(raw ? whole.size() - s.size() - 1 : utf8_length(whole) - utf8_length(s) - 1));
     const FmtArg& arg = from_mapping.value ? from_mapping : take();
     f.align = left ? '<' : f.zero ? '=' : '>';
     if (f.align == '=') f.fill = "0";
+    if (raw && std::strchr("rsabc", type)) {
+      const Any v = arg.box(arg.value);
+      std::string text;
+      if (type == 'c') {
+        if (is_integer(v)) {
+          if (v.as_int() < 0 || v.as_int() > 255) throw_overflow_error("%c arg not in range(256)");
+          text = static_cast<char>(v.as_int().to_i64());
+        } else {
+          auto* store = dynamic_cast<ByteStore*>(v.object());
+          if (!store || store->data.size() != 1) throw_type_error("%c requires an integer in range(256) or a single byte");
+          text = store->data;
+        }
+      } else {
+        text = type == 's' || type == 'b' ? percent_bytes(v) : ascii(v).to_std();
+        if (f.precision >= 0) text = text.substr(0, static_cast<std::size_t>(f.precision));
+      }
+      const std::size_t room = static_cast<std::size_t>(std::max<std::int64_t>(f.width - static_cast<std::int64_t>(text.size()), 0));
+      if (!left) out.append(room, ' ');
+      out += text;
+      if (left) out.append(room, ' ');
+      continue;
+    }
     if (std::strchr("rsa", type)) {
       std::string text;
       arg.write(text, arg.value, type, "");
@@ -556,7 +589,7 @@ inline Str percent_format(std::string_view s, const std::vector<FmtArg>& args, c
       append_padded(out, f, prefix, digits, '>');
     }
   }
-  if (next < args.size() && !mapping && !used_mapping) throw_type_error("not all arguments converted during string formatting");
+  if (next < args.size() && !mapping && !used_mapping) throw_type_error(raw ? "not all arguments converted during bytes formatting" : "not all arguments converted during string formatting");
   return out;
 }
 
@@ -579,29 +612,36 @@ inline constexpr bool is_dict<Dict<K, V>> = true;
 
 }  // namespace detail
 
+namespace detail {
+// `s % x` for any x.
 template <class T>
-Str Str::percent(const T& x) const {
-  if (!p_) throw_type_error("unsupported operand type(s) for %: 'NoneType' and '" + type_name_std(Any(x)) + "'");
-  const std::string_view s = p_->view();
-  if constexpr (detail::is_tuple<T>) {
-    return detail::percent_format(s, detail::tuple_args(x, std::make_index_sequence<std::tuple_size_v<T>>()), nullptr);
-  } else if constexpr (detail::is_vtuple<T>) {
+std::string percent_apply(std::string_view s, const T& x, bool raw) {
+  if constexpr (is_tuple<T>) {
+    return percent_format(s, tuple_args(x, std::make_index_sequence<std::tuple_size_v<T>>()), nullptr, raw);
+  } else if constexpr (is_vtuple<T>) {
     std::vector<Any> items;
     for (const auto& item : x) items.push_back(Any(item));
     std::vector<FmtArg> args;
     for (const Any& item : items) args.push_back(FmtArg::of(item));
-    return detail::percent_format(s, args, nullptr);
+    return percent_format(s, args, nullptr, raw);
   } else {
     if constexpr (std::same_as<T, Any>)
-      if (x.template is<VTuple<Any>>()) return percent(cast<VTuple<Any>>(x));
-    if constexpr (detail::is_dict<T> || std::same_as<T, Any>) {
+      if (x.template is<VTuple<Any>>()) return percent_apply(s, cast<VTuple<Any>>(x), raw);
+    if constexpr (is_dict<T> || std::same_as<T, Any>) {
       const Any boxed(x);
-      const bool mapping = detail::is_dict<T> || (boxed.is_object() && type_name_std(boxed) == "dict");
-      return detail::percent_format(s, {FmtArg::of(x)}, mapping ? &boxed : nullptr);
+      const bool mapping = is_dict<T> || (boxed.is_object() && type_name_std(boxed) == "dict");
+      return percent_format(s, {FmtArg::of(x)}, mapping ? &boxed : nullptr, raw);
     } else {
-      return detail::percent_format(s, {FmtArg::of(x)}, nullptr);
+      return percent_format(s, {FmtArg::of(x)}, nullptr, raw);
     }
   }
+}
+}  // namespace detail
+
+template <class T>
+Str Str::percent(const T& x) const {
+  if (!p_) throw_type_error("unsupported operand type(s) for %: 'NoneType' and '" + type_name_std(Any(x)) + "'");
+  return detail::percent_apply(p_->view(), x, false);
 }
 
 }  // namespace py

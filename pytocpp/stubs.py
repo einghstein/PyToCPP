@@ -22,8 +22,9 @@ SPECIAL_MEMBERS: dict[str, str] = {
         NoReturn Optional OrderedDict ParamSpec Protocol Reversible Self Sequence Set Sized
         SupportsFloat SupportsInt Text Tuple Type TypeAlias TypeGuard TypeVar Union TYPE_CHECKING
         cast final overload override runtime_checkable AbstractSet KeysView ValuesView ItemsView
-        ChainMap Concatenate Required TypeVarTuple Unpack SupportsAbs SupportsIndex""",
-    "collections.abc": """Callable Collection Container Generator Hashable ItemsView Iterable
+        ChainMap Concatenate Required TypeVarTuple Unpack SupportsAbs SupportsIndex SupportsBytes
+        BinaryIO ByteString IO TextIO""",
+    "collections.abc": """Buffer ByteString Callable Collection Container Generator Hashable ItemsView Iterable
         Iterator KeysView Mapping MappingView MutableMapping MutableSequence MutableSet Reversible
         Sequence Set Sized ValuesView""",
     "abc": "ABC ABCMeta abstractmethod",

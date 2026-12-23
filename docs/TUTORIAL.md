@@ -75,9 +75,9 @@ The output includes `points: list[int]`, although the program has no type hints.
 **The translator refuses the program.** It shows the place; rewrite that line:
 
 ```
-bad.py:1:8: error: bytes constants are not supported
-    data = b"abc"
-           ^
+bad.py:1:9: error: complex constants are not supported
+    z = 1 + 2j
+            ^
 ```
 
 **`OverflowError: integer result too large for 64 bits`.** Add `--bigint`, for example

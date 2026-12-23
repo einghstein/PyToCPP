@@ -220,7 +220,10 @@ class PatternParser:
         if name == "Literal":
             kinds = {type(a.value) for a in args if isinstance(a, ast.Constant)}
             table = {int: INT, str: STR, bool: BOOL, type(None): NONE}
-            return self._union([PPrim(table[k]) for k in kinds if k in table] or [ANYTHING])
+            found: list[Pattern] = [PPrim(table[k]) for k in kinds if k in table]
+            if bytes in kinds:
+                found.append(PClass(self.registry.cls("bytes")))
+            return self._union(found or [ANYTHING])
         if name == "Self":
             return PSelf() if self.stub else PClass(self.self_cls) if self.self_cls else ANYTHING
         if name in ("Text", "LiteralString"):

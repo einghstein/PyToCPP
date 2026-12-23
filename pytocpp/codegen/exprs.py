@@ -9,6 +9,7 @@ from ..model import (ClassInfo, FuncInfo, ModuleInfo, PropertyInfo, Special, Stu
 from ..names import cpp_ident
 from ..types import (ANY, BOOL, FLOAT, INT, NONE, STR, ClassT, Con, FuncT, InstT, TupleT, Type,
                      TypeLike, Var, type_of)
+from .analysis import yields
 from .base import EmitterBase
 from .context import class_has_member, runtime_functions
 from .cpptypes import slot
@@ -80,7 +81,7 @@ class ExpressionMixin(EmitterBase):
 
     # -- constants and names -----------------------------------------------
     def _x_Constant(self, node: ast.Constant, want: Optional[Type]) -> Ex:
-        ex = constant(node.value)
+        ex = constant(node.value, self.ty(node))
         if ex is None:
             raise self.error(f"{type(node.value).__name__} constants are not supported", node)
         return ex
@@ -497,11 +498,13 @@ class ExpressionMixin(EmitterBase):
                     self.out.line(f"{out}.{grow}({items.code});")
                 else:
                     self.out.line(f"{out}.{add}({self.value(elt, ty.args[0]).code});")
-        self._no_yield(buffer.lines, elts[0])
+        self._no_yield(*elts)
         return Ex(join_code("[&] {", [*buffer.lines, f"return {out};"], "}()"), ty)
 
-    def _no_yield(self, lines: list[str], node: ast.AST) -> None:
-        if any("co_yield" in line or "co_await" in line for line in lines):
+    def _no_yield(self, *nodes: ast.AST) -> None:
+        """C++ cannot suspend inside a lambda.  (A nested generator is a function of its own.)"""
+        node = next((n for n in nodes if yields(n)), None)
+        if node is not None:
             raise self.error("yield is not supported inside this expression", node,
                              "assign the yielded value to a variable first")
 
@@ -551,7 +554,7 @@ class ExpressionMixin(EmitterBase):
                     k, v = self.operands([(key, lambda: self.value(key, key_ty)),
                                           (value, lambda: self.value(value, value_ty))])
                     self.out.line(f"{out}.set({k.code}, {v.code});")
-            self._no_yield(buffer.lines, node)
+            self._no_yield(node)
             return Ex(join_code("[&] {", [*buffer.lines, f"return {out};"], "}()"), ty)
         parts = []
         for key, value in zip(node.keys, node.values):
@@ -617,7 +620,8 @@ class ExpressionMixin(EmitterBase):
         """A subscript converted to what the container takes as index or key."""
         if self._is_slice_object(node):
             return self.value(node, ANY)
-        if isinstance(base, Con) and base.cls.name in ("list", "tuple", "range", "deque"):
+        if isinstance(base, Con) and base.cls.name in ("list", "tuple", "range", "deque", "bytes",
+                                                       "bytearray"):
             return self.value(node, INT)
         if base is STR:
             return self.value(node, INT)
@@ -636,6 +640,8 @@ class ExpressionMixin(EmitterBase):
                 return slot(base.args[1])
         if base is ANY:
             return ANY
+        if isinstance(base, Con) and base.cls.name in ("bytes", "bytearray"):
+            return INT
         return slot(fallback)
 
     def slice_args(self, node: ast.Slice) -> list[str]:

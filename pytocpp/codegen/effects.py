@@ -8,6 +8,7 @@ from __future__ import annotations
 import ast
 from dataclasses import dataclass
 
+from ..infer.purity import grows_in_place
 from ..model import FuncInfo, PropertyInfo, StubFunc, VarInfo
 from ..types import BOOL, FLOAT, FuncT, INT, NONE, STR, InstT
 
@@ -98,7 +99,8 @@ class EffectAnalysis:
             return node.value is None or not self.of(node.value).writes
         if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            return (node.value is None or not self.of(node.value).writes) and all(
+            return not grows_in_place(node) and (
+                node.value is None or not self.of(node.value).writes) and all(
                 self._own_target(t, func) for t in targets)
         if isinstance(node, ast.If):
             return not self.of(node.test).writes and all(

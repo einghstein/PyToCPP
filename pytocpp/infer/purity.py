@@ -12,6 +12,17 @@ _PURE_SPECIALS = {"isinstance", "issubclass", "type", "callable", "typing_cast",
                   "zip_star", "dict"}
 
 
+_GROWING = {"list", "set", "dict", "deque", "bytearray", "defaultdict", "Counter", "OrderedDict"}
+
+
+def grows_in_place(node: ast.AST) -> bool:
+    """`xs += ys` on a container: every other name of it sees the change."""
+    if not isinstance(node, ast.AugAssign):
+        return False
+    ty = getattr(node.target, "ty", ANY)
+    return ty is ANY or isinstance(ty, Con) and ty.cls.name in _GROWING
+
+
 def mark_pure(program: Program, boxed: bool) -> None:
     """Start from "everything is pure" and remove functions until nothing changes."""
     reasons = {f: _Effects(f, boxed) for f in program.functions}
@@ -95,6 +106,7 @@ class _Effects:
         elif isinstance(node, (ast.BinOp, ast.AugAssign, ast.UnaryOp)):
             sides = [getattr(node, n, None) for n in ("left", "right", "operand", "target", "value")]
             self._operator(getattr(node, "op_call", None), [s for s in sides if s is not None])
+            self.impure |= grows_in_place(node)
         elif isinstance(node, ast.Compare):
             for call in getattr(node, "op_calls", None) or []:
                 self._operator(call, [])

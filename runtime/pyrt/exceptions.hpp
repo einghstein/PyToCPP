@@ -18,6 +18,8 @@ class KeyError;
 class StopIteration;
 class SystemExit;
 class OSError;
+class UnicodeDecodeError;
+class UnicodeEncodeError;
 // name, base class.  Classes with state of their own are spelled out instead.
 #define PYRT_SIMPLE_EXCEPTIONS(X)              \
   X(KeyboardInterrupt, BaseException)          \
@@ -47,8 +49,6 @@ class OSError;
   X(TypeError, Exception)                      \
   X(ValueError, Exception)                     \
   X(UnicodeError, ValueError)                  \
-  X(UnicodeDecodeError, UnicodeError)          \
-  X(UnicodeEncodeError, UnicodeError)          \
   X(Warning, Exception)                        \
   X(DeprecationWarning, Warning)               \
   X(FutureWarning, Warning)                    \

@@ -19,7 +19,7 @@ from .writer import Ex, Writer
 def literal_default(node: Optional[ast.expr]) -> Optional[Ex]:
     """The C++ literal for a constant initial value."""
     if isinstance(node, ast.Constant):
-        return constant(node.value)
+        return constant(node.value, getattr(node, "ty", None))
     value = const_int(node)
     return constant(value) if value is not None else None
 

@@ -324,7 +324,7 @@ auto mod(const A& a, const B& b) {
     return mod(Str(a), b);
   } else if constexpr (IntLike<A> && IntLike<B>) return mod(Int(a), Int(b));
   else if constexpr (Number<A> && Number<B>) return mod(detail::num_double(a), detail::num_double(b));
-  else if constexpr (std::same_as<A, Str>) return a % b;
+  else if constexpr (std::same_as<A, Str> || ByteHandle<A>) return a % b;
   else return binop(BinOp::Mod, Any(a), Any(b));
 }
 template <class A, class B>
@@ -456,8 +456,12 @@ inline Int int_(const Str& text, const Int& base) {
   if (text.is_none()) throw_type_error("int() can't convert non-string with explicit base");
   return parse_int(text.view(), clamp_i64(base));
 }
-template <std::same_as<Any> A>
-Int int_(const A& text, const Any& base) {
+template <class A>
+  requires(!StrLike<A> && !Handle<A>)
+Int int_(const A& x, const Any& base) {
+  const Any text(x);
+  if (text.template is<Bytes>()) return int_(cast<Bytes>(text), to_index(base));
+  if (text.template is<ByteArray>()) return int_(cast<ByteArray>(text), to_index(base));
   if (!text.is_str()) throw_type_error("int() can't convert non-string with explicit base");
   return int_(text.as_str(), to_index(base));
 }

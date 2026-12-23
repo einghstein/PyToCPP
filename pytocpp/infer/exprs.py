@@ -145,7 +145,8 @@ class ExprMixin(OperatorMixin):
         if isinstance(target, StubClass):
             if target.name == "str":
                 return {info: STR}
-            if target.is_ref and not target.is_object and not target.type_params:
+            if (target.is_ref or target.name in ("bytes", "bytearray")) \
+                    and not target.is_object and not target.type_params:
                 return {info: Con(target)}
         return {}
 
@@ -174,6 +175,8 @@ class ExprMixin(OperatorMixin):
     # -- simple expressions --------------------------------------------------
     def x_Constant(self, node: ast.Constant) -> Type:
         t = _CONSTANTS.get(type(node.value))
+        if isinstance(node.value, bytes):
+            return Con(self.registry.cls("bytes"))
         if t is None:
             if node.value is ...:
                 return NONE

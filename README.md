@@ -97,8 +97,11 @@ than Python. `--types` shows where that happens. Common causes:
 - **Classes:** inheritance (also multiple), properties, operator overloading,
   dataclasses, enums, named tuples, abstract classes, iterators, context managers
 - **Projects** of several modules and packages
-- **Text files:** `open()` in every text mode, `with`, reading line by line, `seek`,
-  `print(..., file=f)`, in UTF-8, ASCII or Latin-1
+- **Bytes:** `bytes` and `bytearray` with all their methods, `encode` and `decode`,
+  `int.from_bytes` and `to_bytes`, `b"%d"` formatting, `__bytes__` in your own classes
+- **Files:** `open()` in every text and binary mode, `with`, reading line by line, `seek`,
+  `print(..., file=f)`, `read_bytes()`, `sys.stdin.buffer` and `sys.stdout.buffer`.
+  Text files are in UTF-8 (with or without a byte order mark), ASCII or Latin-1
 - **Library:** `bisect collections copy csv datetime enum fractions functools heapq
   itertools json math operator os pathlib queue random re statistics string sys threading
   time` and `concurrent.futures`, each with its commonly used functions. Seeded `random`
@@ -109,10 +112,10 @@ than Python. `--types` shows where that happens. Common causes:
 **Rejected, with file and line number**
 
 - `async`/`await`, `eval`, `exec`, metaclasses, changing classes at run time
-- `bytes` and therefore binary files (`"rb"`, `read_bytes()`), complex numbers
+- complex numbers, `memoryview`, and `re` on bytes (decode them to a string first)
 - `__new__`, `__getattr__`, `__del__`, `__init_subclass__`, descriptors, deleting attributes,
   `vars()` and `__dict__`
-- classes based on `list`, `dict` or another built-in type (exceptions are fine)
+- classes based on `list`, `dict`, `bytes` or another built-in type (exceptions are fine)
 - your own decorators on methods in four cases: together with `@classmethod`; above `@property`
   or `@staticmethod` (below them they work); in a class that is inside a function or another
   class; and when the decorator is itself a class
@@ -128,11 +131,16 @@ than Python. `--types` shows where that happens. Common causes:
   (at the end of the statement), and nested generators can clean up in another order.
 - `is` between two tuples is refused; `is None` works.
 - Endless recursion ends the program with `RecursionError`; it cannot be caught.
+- There are no traceback objects: the third argument of `__exit__` is always `None`.
 - `sum()` of an empty list of floats is `0.0`, not `0`.
 - Sorting a list that contains `NaN` can give a different order.
 - Sets of strings may print in another order (Python's own order changes on every run).
 - `IntFlag | int` gives a plain int.
 - With `--bigint`, `range()` is still limited to 64 bits.
+- Encodings other than UTF-8, UTF-16, UTF-32, ASCII and Latin-1 raise `LookupError`, and so does
+  a text file in UTF-16 or UTF-32.
+- Bytes written to `sys.stdout.buffer` always appear in the order of the program. Python can show
+  them before earlier `print` output that was not flushed.
 - `print(re.I)` shows the number `2`; other flags are plain numbers too.
 - Calling a method on a variable that is unexpectedly `None` raises `AttributeError` as in
   Python, but the message does not always name the method.

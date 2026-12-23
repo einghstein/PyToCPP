@@ -3,10 +3,11 @@ from __future__ import annotations
 
 import math
 
-from ..types import BOOL, FLOAT, INT, NONE, STR
+from ..types import BOOL, FLOAT, INT, NONE, STR, Type
 from .writer import P_UNARY, Ex
 
 _ESCAPES = {"\n": "\\n", "\t": "\\t", "\r": "\\r", '"': '\\"', "\\": "\\\\"}
+_BYTE_ESCAPES = {ord(ch): escape for ch, escape in _ESCAPES.items()}
 
 
 def string_literal(text: str) -> str:
@@ -20,6 +21,14 @@ def string_literal(text: str) -> str:
         else:
             out.extend(f"\\{byte:03o}" for byte in ch.encode("utf-8", "surrogatepass"))
     return '"' + "".join(out).replace("??", '?""?') + '"'
+
+
+def bytes_literal(value: bytes) -> str:
+    """The C++ for ``b"..."``: one shared object for each short literal."""
+    # Three octal digits end an escape, whatever follows.
+    text = "".join(_BYTE_ESCAPES.get(c) or (chr(c) if 32 <= c < 127 else f"\\{c:03o}")
+                   for c in value).replace("??", '?""?')
+    return f'py::b<"{text}">()' if len(value) <= 80 else f'py::Bytes("{text}")'
 
 
 def int_literal(value: int) -> Ex:
@@ -37,8 +46,8 @@ def float_literal(value: float) -> Ex:
     return Ex(repr(value), FLOAT, P_UNARY if value < 0 else 16)
 
 
-def constant(value: object) -> Ex | None:
-    """The literal for a constant, or None when C++ has nothing like it."""
+def constant(value: object, ty: Type | None = None) -> Ex | None:
+    """The literal for a constant, or None when C++ has nothing like it.  ``ty``: for bytes."""
     if value is None:
         return Ex("py::None", NONE)
     if isinstance(value, bool):
@@ -49,4 +58,6 @@ def constant(value: object) -> Ex | None:
         return float_literal(value)
     if isinstance(value, str):
         return Ex(string_literal(value), STR, raw=True)
+    if isinstance(value, bytes) and ty is not None:
+        return Ex(bytes_literal(value), ty)
     return None

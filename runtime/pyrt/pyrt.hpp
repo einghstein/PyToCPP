@@ -1,7 +1,7 @@
 // PyToCPP runtime: the one header generated programs include.
 //
 //   declarations   object int str any exceptions ops func format io
-//   containers     iter range list tuple dict set
+//   containers     iter range list tuple dict set bytes
 //   bodies         *_impl.hpp, which need all of the above
 //   builtins       sorted, min, enumerate...
 //
@@ -40,6 +40,7 @@
 #if __has_include("set.hpp")
 #include "set.hpp"
 #endif
+#include "bytes.hpp"
 
 #if __has_include("exceptions_impl.hpp")
 #include "exceptions_impl.hpp"
@@ -95,6 +96,7 @@
 #if __has_include("builtins_impl.hpp")
 #include "builtins_impl.hpp"
 #endif
+#include "bytes_impl.hpp"
 #include "enum.hpp"
 #include "file.hpp"
 #if __has_include("main_impl.hpp")

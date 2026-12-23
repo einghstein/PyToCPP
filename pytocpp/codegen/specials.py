@@ -292,7 +292,7 @@ class SpecialMixin(EmitterBase):
                     key = self.types.convert(Ex(string_literal(keyword.arg), STR, raw=True), key_ty)
                     self.out.line(f"{out}.set({key.code}, "
                                   f"{self.value(keyword.value, value_ty).code});")
-        self._no_yield(buffer.lines, node)
+        self._no_yield(node)
         return Ex(join_code("[&] {", [*buffer.lines, f"return {out};"], "}()"), ty)
 
     def _plain_runtime_call(self, name: str, node: ast.Call) -> Ex:

@@ -185,6 +185,8 @@ class Str {
   static Dict<Any, Any> maketrans(const Dict<K, V>& table);
   static Dict<Any, Any> maketrans(const Str& from, const Str& to, const Str& remove = None);
 
+  Bytes encode(const Str& encoding = "utf-8", const Str& errors = "strict") const;  // bytes_impl.hpp
+
   Str repeat(const Int& n) const;
   Str quoted() const;            // repr(s)
   Any call_method(std::string_view name, const Args& args) const;  // s.name(...) by name

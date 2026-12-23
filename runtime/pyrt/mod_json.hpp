@@ -412,6 +412,24 @@ inline Any loads(const Str& s) {
   if (s.is_none()) throw_type_error("the JSON object must be str, bytes or bytearray, not NoneType");
   return detail::Reader(s.view()).document();
 }
+// bytes or bytearray in UTF-8, UTF-16 or UTF-32, or an Any holding one of those or a str.
+template <class T>
+  requires(!StrLike<T>)
+Any loads(const T& s) {
+  if constexpr (std::same_as<T, Any>)
+    if (s.is_str()) return loads(s.as_str());
+  const py::detail::ByteView text(s, "the JSON object must be str, bytes or bytearray, not {}");
+  const std::string_view v = *text;
+  const auto zero = [&](std::size_t i) { return v[i] == 0; };
+  Codec codec = Codec::Utf8Sig;
+  if (v.starts_with(std::string_view("\0\0\xFE\xFF", 4)) || v.starts_with(std::string_view("\xFF\xFE\0\0", 4))) codec = Codec::Utf32;
+  else if (v.starts_with("\xFE\xFF") || v.starts_with("\xFF\xFE")) codec = Codec::Utf16;
+  else if (v.size() >= 4 && zero(0)) codec = zero(1) ? Codec::Utf32BE : Codec::Utf16BE;
+  else if (v.size() >= 4 && zero(1)) codec = zero(2) && zero(3) ? Codec::Utf32LE : Codec::Utf16LE;
+  else if (v.size() == 2 && zero(0)) codec = Codec::Utf16BE;
+  else if (v.size() == 2 && zero(1)) codec = Codec::Utf16LE;
+  return loads(decode_bytes(v, codec, "strict"));
+}
 
 }  // namespace py::json
 
@@ -421,7 +439,7 @@ namespace py::json {
 // read() or write(), such as an open file or sys.stdout.
 template <class F>
 Any load(const F& file) {
-  if constexpr (std::same_as<F, Any>) return loads(cast<Str>(file.call_method("read")));
+  if constexpr (std::same_as<F, Any>) return loads(file.call_method("read"));
   else return loads(file->read());
 }
 template <class T, class F, class... Options>

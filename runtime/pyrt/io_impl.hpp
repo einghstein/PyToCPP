@@ -110,20 +110,20 @@ void print_to(const PrintOpts& opts, const A&... args) {
   }
 }
 
+inline bool StdInBuffer::fill() {
+  GilRelease free;
+  ::ssize_t n;
+  do n = ::read(0, data, sizeof data);
+  while (n < 0 && errno == EINTR);
+  at = 0;
+  end = n > 0 ? static_cast<std::size_t>(n) : 0;
+  return end != 0;
+}
 inline bool read_line(std::string& line) {
-  static char buffer[1 << 16];
-  static std::size_t at = 0, end = 0;
+  auto& [buffer, at, end] = stdin_buffer;
   line.clear();
   while (true) {
-    if (at == end) {
-      GilRelease free;
-      ::ssize_t n;
-      do n = ::read(0, buffer, sizeof buffer);
-      while (n < 0 && errno == EINTR);
-      at = 0;
-      end = n > 0 ? static_cast<std::size_t>(n) : 0;
-      if (end == 0) return !line.empty();
-    }
+    if (at == end && !stdin_buffer.fill()) return !line.empty();
     const auto* newline = static_cast<const char*>(std::memchr(buffer + at, '\n', end - at));
     const std::size_t stop = newline ? static_cast<std::size_t>(newline - buffer) + 1 : end;
     line.append(buffer + at, stop - at);

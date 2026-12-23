@@ -2,6 +2,7 @@
 #pragma once
 
 #include "exceptions.hpp"
+#include "bytes.hpp"
 #include "func.hpp"
 
 namespace py {
@@ -52,6 +53,36 @@ class Exception : public BaseException {
     Str py_type_name() override { return #name; }  \
   };
 PYRT_SIMPLE_EXCEPTIONS(X)
+
+// bytes that are no text, and text that an encoding cannot express.
+template <class Text>
+class CodecError : public UnicodeError {
+ public:
+  Str encoding;
+  Text object;
+  Int start, end;
+  Str reason;
+  template <class... A>
+  void __init__(const A&... a) {
+    BaseException::__init__(a...);
+    if constexpr (sizeof...(A) == 5) set_fields();
+    else throw_type_error("function takes exactly 5 arguments (" + std::to_string(sizeof...(A)) + " given)");
+  }
+  Any py_getattr(std::string_view name) override;
+
+ private:
+  void set_fields();
+};
+class UnicodeDecodeError : public CodecError<Bytes> {
+ public:
+  Str py_type_name() override { return "UnicodeDecodeError"; }
+  Str py_str() override;
+};
+class UnicodeEncodeError : public CodecError<Str> {
+ public:
+  Str py_type_name() override { return "UnicodeEncodeError"; }
+  Str py_str() override;
+};
 
 class KeyError : public LookupError {
  public:
@@ -159,6 +190,45 @@ inline Str OSError::py_str() {
     append_repr(out, filename);
   }
   return out;
+}
+template <class Text>
+void CodecError<Text>::set_fields() {
+  encoding = cast<Str>(args[0]);
+  if constexpr (std::same_as<Text, Bytes>) {
+    object = bytes_(args[1]);
+    if (!object.is_none() && args[1].template is<ByteArray>())
+      args = VTuple<Any>::from(std::vector<Any>{args[0], object, args[2], args[3], args[4]});
+  } else {
+    object = cast<Str>(args[1]);
+  }
+  start = cast<Int>(args[2]);
+  end = cast<Int>(args[3]);
+  reason = cast<Str>(args[4]);
+}
+template <class Text>
+Any CodecError<Text>::py_getattr(std::string_view name) {
+  if (name == "encoding") return encoding;
+  if (name == "object") return object;
+  if (name == "start") return start;
+  if (name == "end") return end;
+  if (name == "reason") return reason;
+  return BaseException::py_getattr(name);
+}
+inline Str UnicodeDecodeError::py_str() {
+  if (encoding.is_none()) return "";
+  if (start >= 0 && start < object.size() && end == start + 1)
+    return fmt("'{}' codec can't decode byte 0x{:02x} in position {}: {}", encoding, object[start], start, reason);
+  return fmt("'{}' codec can't decode bytes in position {}-{}: {}", encoding, start, end - 1, reason);
+}
+inline Str UnicodeEncodeError::py_str() {
+  if (encoding.is_none()) return "";
+  if (start >= 0 && start < object.size() && end == start + 1) {
+    const auto c = static_cast<std::uint32_t>(object.code_point(start.to_i64()));
+    char shown[12];
+    std::snprintf(shown, sizeof shown, c < 0x100 ? "\\x%02x" : c < 0x10000 ? "\\u%04x" : "\\U%08x", c);
+    return fmt("'{}' codec can't encode character '{}' in position {}: {}", encoding, static_cast<const char*>(shown), start, reason);
+  }
+  return fmt("'{}' codec can't encode characters in position {}-{}: {}", encoding, start, end - 1, reason);
 }
 inline Any OSError::py_getattr(std::string_view name) {
   if (name == "errno") return errno_;
