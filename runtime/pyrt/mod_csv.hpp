@@ -13,7 +13,7 @@ namespace csv {
 
 inline const Int QUOTE_MINIMAL = 0, QUOTE_ALL = 1, QUOTE_NONNUMERIC = 2, QUOTE_NONE = 3;
 
-class Error : public Exception {
+class Error : public PYRT_BASE Exception {
  public:
   Str py_type_name() override { return "Error"; }
   std::string_view py_module() override { return "_csv"; }

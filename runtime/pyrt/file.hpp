@@ -21,15 +21,7 @@ namespace py {
 [[noreturn]] inline void throw_os_error(const Str& path) {
   const Int code = errno;
   const Str text = static_cast<const char*>(std::strerror(errno));
-  switch (errno) {
-    case ENOENT: throw_new<FileNotFoundError>(code, text, path);
-    case EEXIST: throw_new<FileExistsError>(code, text, path);
-    case EACCES:
-    case EPERM: throw_new<PermissionError>(code, text, path);
-    case EISDIR: throw_new<IsADirectoryError>(code, text, path);
-    case ENOTDIR: throw_new<NotADirectoryError>(code, text, path);
-    default: throw_new<OSError>(code, text, path);
-  }
+  raise(make_os_error(code, text, path));
 }
 
 // A file name argument: a str, or anything with __fspath__() (pathlib.Path),
@@ -42,6 +34,7 @@ struct FsPath : Str {
   FsPath(const Any& x) : Str(None) {
     if (py::is_none(x)) return;
     if (x.is_str()) Str::operator=(x.as_str());
+    else if (const Any plain = detail::enum_plain(x); plain.is_str()) Str::operator=(plain.as_str());  // a StrEnum member
     else if (x.object() && x.object()->py_hasattr("__fspath__"))
       Str::operator=(cast<Str>(x.call_method("__fspath__")));
     else throw_type_error(("expected str, bytes or os.PathLike object, not " + type_name(x).to_std()).c_str());
@@ -51,7 +44,11 @@ struct FsPath : Str {
   FsPath(const Ref<T>& path) : Str(path.get() ? path->__fspath__() : Str(None)) {}
 };
 
+#ifdef PYRT_SHARED_BASES
+class UnsupportedOperation : public virtual OSError, public virtual ValueError {
+#else  // the generated code does not catch it as a ValueError
 class UnsupportedOperation : public OSError {
+#endif
  public:
   Str py_type_name() override { return "UnsupportedOperation"; }
   std::string_view py_module() override { return "io"; }

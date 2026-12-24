@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import ast
-from typing import Any, Optional
+import sys
+from typing import Any, Optional, Union
 
 from ..model import (
-    DYNAMIC_CLASS, BoundArg, CallInfo, ClassInfo, FuncInfo, ParamInfo, PropertyInfo, StubClass,
-    VarInfo,
+    DYNAMIC_CLASS, BoundArg, CallInfo, ClassInfo, FuncInfo, ParamInfo, PropertyInfo, StarItem,
+    StubClass, VarInfo,
 )
 from ..types import (
     ANY, BOOL, BOTTOM, INT, NONE, STR, ClassT, Con, FuncT, InstT, TupleT, Type, Var,
@@ -14,6 +15,7 @@ from ..types import (
 )
 from .engine import REFERENCES, FuncRef, SpecialRef, StubRef
 from .patterns import PAny
+from .formats import Shape
 from .stubcalls import Arg, StubCallMixin
 
 
@@ -39,9 +41,10 @@ class CallMixin(StubCallMixin):
         if self.is_super(node):
             raise self.fail("super() is only supported as super().name", node)
         self.expand_stars(node)
-        if isinstance(node.func, ast.Attribute) and node.func.attr in _DIRECT_DUNDERS:
+        direct = isinstance(node.func, ast.Attribute) and not self.is_super(node.func.value)
+        if direct and node.func.attr in _DIRECT_DUNDERS:
             self.direct_dunder(node, node.func)
-        if isinstance(node.func, ast.Attribute) and node.func.attr in _OPERATOR_DUNDERS \
+        elif direct and node.func.attr in _OPERATOR_DUNDERS \
                 and isinstance(self.expr(node.func.value), (Con, TupleT)):
             raise self.fail(f"calling {node.func.attr}() of a builtin object is not supported", node,
                             "use the operator")
@@ -224,10 +227,15 @@ class CallMixin(StubCallMixin):
         self.box_arguments(node)
         self.box(recv.ty)                                     # type: ignore[attr-defined]
         node.call = CallInfo("dynamic_method", name, recv=recv)    # type: ignore[attr-defined]
-        if name not in self.program.dynamic_methods:
-            self.program.dynamic_methods.add(name)
-            self.solver.changed = True
+        self.by_name(name)
         return ANY
+
+    def by_name(self, *names: str) -> None:
+        """Methods the running program looks up by name."""
+        for name in names:
+            if name not in self.program.dynamic_methods:
+                self.program.dynamic_methods.add(name)
+                self.solver.changed = True
 
     # -- user functions and methods ------------------------------------------
     def call_function(self, node: ast.Call, ref: FuncRef) -> Type:
@@ -310,7 +318,7 @@ class CallMixin(StubCallMixin):
             elif func is None:
                 return self.error(f"'{t.cls.name}' object is not callable", node)
             self.box(t)
-        elif t is not ANY:
+        elif t is not ANY and t is not NONE:                  # calling None raises when it runs
             return self.error(f"'{self.describe(t)}' object is not callable", node)
         self.box_arguments(node)
         if isinstance(node.func, ast.Attribute) \
@@ -386,6 +394,8 @@ class CallMixin(StubCallMixin):
         if init and init[0].spreads:
             return self._spread_call(node, cls)
         t, binding, env = self.stub_construct(node, cls, self.stub_args(node))
+        if cls.name == "Struct" and cls.module == "struct" and isinstance(t, Con):
+            self.flow(self.unpacked(node), t.args[0])
         node.call = self.make_call("stub_ctor", cls, binding, env)   # type: ignore[attr-defined]
         return t
 
@@ -465,6 +475,14 @@ class CallMixin(StubCallMixin):
         name = ref.funcs[0].name
         if name == "update" and node.keywords and self.is_con(ref.recv, "dict"):   # type: ignore
             self.keywords_as_dict(node)
+        if ref.funcs[0].cls is not None and ref.unbound is not None and len(node.args) == 1 \
+                and isinstance(node.args[0], ast.Starred):    # set.intersection(*sets)
+            source = node.args[0].value
+            first = StarItem(source, 0, None, 1, sys.maxsize, None, name)
+            rest = ast.Starred(StarItem(source, StarItem.REST, first, 1, sys.maxsize, None, name), ast.Load())
+            node.args = [first, ast.copy_location(rest, source)]
+            node.stars_kept = True                            # type: ignore[attr-defined]
+            self.solver.changed = True
         args = self.stub_args(node)
         recv_node: Optional[ast.expr] = None
         recv = ref.recv
@@ -490,11 +508,16 @@ class CallMixin(StubCallMixin):
                             "and the flag re.ASCII makes \\w and \\b treat them as in bytes")
         if name == "open" and funcs[0].module.name in ("builtins", "pathlib"):
             funcs = self.open_variant(node, funcs, ref.unbound is not None)
+        if name == "id" and kind == "stub_func" and args and isinstance(args[0].type, (FuncT, *REFERENCES)):
+            raise self.fail("id() of a function or class is not supported", node,
+                            "use a name or a number of your own as the key")
         found = self.stub_call(node, funcs, recv, args)
         if found is None:
             return BOTTOM
         binding, result, env = found
         node.call = self.make_call(kind, binding.func, binding, env, recv_node)   # type: ignore
+        if funcs[0].module.name == "struct" and "unpack" in name and kind == "stub_func":
+            self.flow(self.unpacked(node), env["R"])
         if name == "sum" and kind == "stub_func":
             result = self._sum(node, args, result)
         return result
@@ -558,10 +581,8 @@ class CallMixin(StubCallMixin):
             if k.arg == "file":
                 target = ast.unparse(k.value)
                 if target.rpartition(".")[2] not in ("stderr", "stdout"):
-                    stream = self.expr(k.value)
-                    if isinstance(stream, InstT):
-                        raise self.fail("print(file=...) supports only files and the standard streams", node)
-                    self.box(stream)
+                    self.box(self.expr(k.value))
+                    self.by_name("write", *(["flush"] if any(o.arg == "flush" for o in node.keywords) else []))
                     continue
                 k.value.ty = ANY                              # type: ignore[attr-defined]
                 for n in ast.walk(k.value):
@@ -604,7 +625,7 @@ class CallMixin(StubCallMixin):
             return t
         if isinstance(t, FuncT):
             return type_of(t.ret)
-        items = t.items if isinstance(t, TupleT) else t.args \
+        items = t.elems if isinstance(t, TupleT) else t.args \
             if isinstance(t, Con) and t.cls.name == "tuple" else ()
         made = [self.made_by(type_of(item)) for item in items]
         if not made or None in made:
@@ -630,25 +651,59 @@ class CallMixin(StubCallMixin):
         t = self.expr(node.args[0])
         return BOTTOM if self.pending(t) else self.class_of(t, node)
 
+    def s_vars(self, node: ast.Call) -> Type:
+        """vars(x) and x.__dict__; see instance_dict.py"""
+        shown = "__dict__" if getattr(node, "attribute", False) else "vars()"
+        self._plain(node, (0, 1))
+        if not node.args:
+            raise self.fail("vars() without an argument is not supported: the C++ program has no "
+                            "dictionary of its variables", node)
+        t = self.expr(node.args[0])
+        if self.pending(t):
+            return BOTTOM
+        if isinstance(t, ClassT) or isinstance(getattr(node.args[0], "sym", None), (ClassInfo, StubClass)):
+            raise self.fail(f"{shown} of a class is not supported: classes are not run-time values in C++", node)
+        if isinstance(t, FuncT):
+            raise self.fail(f"{shown} of a function is not supported", node)
+        reader = getattr(getattr(node.reader, "func", None), "sym", None)     # type: ignore[attr-defined]
+        if not node.used_up or isinstance(reader, (FuncInfo, ClassInfo, VarInfo)):   # type: ignore[attr-defined]
+            raise self.fail(f"{shown} is supported only where the dictionary is read at once, as in "
+                            "print(vars(x)) or `for k, v in vars(x).items()`", node,
+                            "write dict(vars(x)) for a copy, and setattr(x, name, value) to change x")
+        self.box(t)
+        for cls in self.program.classes:
+            if isinstance(t, InstT) and t.cls not in cls.mro and cls not in t.cls.mro:
+                continue
+            if t is ANY or isinstance(t, InstT):
+                self.program.listed_classes.add(cls)
+                known = self.program.open_attrs.setdefault(cls, set())
+                if not set(cls.fields) <= known:
+                    known |= set(cls.fields)
+                    self.solver.changed = True
+        return self.memo(node, "vars", lambda: Con(self.dict_cls, (Var(STR), Var(ANY))))
+
     def s_callable(self, node: ast.Call) -> Type:
         self._plain(node, (1,))
         self.expr(node.args[0])
         return BOOL
 
-    def _attribute_names(self, node: ast.Call) -> Optional[frozenset[str]]:
-        """The names getattr / setattr can be called with; None if they are unknown."""
+    def _attribute_names(self, node: ast.Call) -> Union[frozenset[str], list[Shape]]:
+        """The names getattr / setattr can be called with, or what they look like."""
         name = node.args[1]
         self.expr(name)
         if isinstance(name, ast.Constant) and isinstance(name.value, str):
             return frozenset({name.value})
         info = getattr(name, "sym", None)
-        if not isinstance(info, VarInfo):
-            return None
-        return self.one_of.get(info) or self.constant_loops.get(info)
+        found = self.one_of.get(info) or self.constant_loops.get(info) \
+            if isinstance(info, VarInfo) else None
+        if found is not None:
+            return found
+        shapes = self.shapes(name)
+        return frozenset(s.start for s in shapes) if all(s.whole for s in shapes) else shapes
 
-    def _open_attributes(self, t: Type, only: Optional[frozenset[str]],
+    def _open_attributes(self, t: Type, only: Union[frozenset[str], list[Shape]],
                          value: Optional[Type] = None) -> None:
-        """getattr / setattr: these attributes, or all of them, are reached dynamically."""
+        """getattr / setattr: the attributes with such names are reached dynamically."""
         if self.pending(t):
             return
         self.box(t)
@@ -658,15 +713,18 @@ class CallMixin(StubCallMixin):
                     continue
             elif t is not ANY:
                 continue
-            names = set(only) if only is not None else {
-                *cls.fields, *cls.properties, *cls.class_attrs,
-                *(n for n in cls.methods if not n.startswith("__"))}
+            names = set(only) if isinstance(only, frozenset) else {
+                n for n in (*cls.fields, *cls.properties, *cls.class_attrs,
+                            *(n for n in cls.methods if not n.startswith("__")))
+                if any(shape.fits(n) for shape in only)}
             known = self.program.open_attrs.setdefault(cls, set())
             if not names <= known:
                 known |= names
                 self.solver.changed = True
             if value is not None and not self.pending(value):
                 for name in names:
+                    if name in cls.class_attrs:
+                        self.own_field(cls, name)
                     for table in (cls.fields, cls.class_attrs):
                         if name in table:
                             self.flow(value, table[name].var)
@@ -781,7 +839,7 @@ class CallMixin(StubCallMixin):
                     self.box(p.info.var)
             return self.memo(node, "asdict", lambda: Con(self.dict_cls, (Var(STR), Var(ANY))))
         return self.memo(node, "astuple", lambda: TupleT(tuple(
-            p.info.var for p in t.cls.dataclass_fields)))
+            p.info.var for p in t.cls.stored_fields)))
 
     def s_asdict(self, node: ast.Call) -> Type:
         return self._as_container(node, "asdict")

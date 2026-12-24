@@ -743,6 +743,7 @@ class CounterObj final : public DictObj<T, Int> {
   Ref<DictObj<T, Int>> new_empty() const override { return Ref<DictObj<T, Int>>(new CounterObj); }
 
   Str py_type_name() override { return "Counter"; }
+  bool py_is_dict() override { return true; }
   Str py_repr() override;
   bool py_eq(const Any& other) override;
   [[gnu::cold]] void py_delitem(const Any& key) override;

@@ -7,7 +7,7 @@ from typing import Any, Optional, Union
 
 from ..errors import TranslateError
 from ..model import (
-    ClassInfo, FuncInfo, ModuleInfo, Special, StubModule, StubValue, TypeAlias, VarInfo,
+    ClassInfo, FuncInfo, ModuleInfo, Special, StubModule, StubValue, TypeAlias,
 )
 from ..names import cpp_ident
 from ..stubs import StubRegistry
@@ -50,7 +50,6 @@ UNSUPPORTED_BUILTINS = {
     "compile": "code created at run time cannot be translated",
     "globals": "the C++ program has no dictionary of its variables",
     "locals": "the C++ program has no dictionary of its variables",
-    "vars": "the C++ program has no dictionary of its variables",
     "dir": "C++ objects do not list their attributes",
     "__import__": "modules are resolved before the program runs",
     "memoryview": "the C++ runtime has no views of a buffer; slice the bytes instead",
@@ -60,7 +59,7 @@ UNSUPPORTED_BUILTINS = {
 }
 # Builtins without a stub that inference and codegen handle by name.
 SPECIAL_BUILTINS = {"print", "isinstance", "issubclass", "type", "super", "hasattr", "getattr",
-                    "setattr", "delattr", "callable", "property", "staticmethod", "classmethod",
+                    "setattr", "delattr", "vars", "callable", "property", "staticmethod", "classmethod",
                     "NotImplemented", "Ellipsis", "__name__", "__file__", "__doc__", "exit", "quit",
                     "__debug__"}
 
@@ -123,7 +122,7 @@ class Lookup:
 
     def stub_member(self, module: StubModule, name: str) -> Any:
         if module.name == "dataclasses" and name == "FrozenInstanceError":
-            return self.registry.cls("AttributeError")        # its base class; close enough
+            return self.registry.cls("_FrozenInstanceError")
         if name in module.specials:
             return module.specials[name]
         if name in module.functions:

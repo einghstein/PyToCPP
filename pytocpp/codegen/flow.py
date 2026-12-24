@@ -12,7 +12,7 @@ from .analysis import Flow, target_names
 from .base import EmitterBase, Frame
 from .cpptypes import slot
 from .statements import _own_level
-from .writer import P_AND, P_OR, P_PRIMARY, Ex, join_code
+from .writer import P_AND, P_ASSIGN, P_OR, P_PRIMARY, Ex, join_code
 
 _EXITS = (ast.Return, ast.Break, ast.Continue)
 
@@ -406,18 +406,22 @@ class FlowMixin(EmitterBase):
             tests.append(f"py::is_none({subject.code})" if node.value is None else
                          f"py::is_({subject.code}, {'true' if node.value else 'false'})")
         elif isinstance(node, ast.MatchOr):
-            choices = []
+            choices: list[str] = []
+            values: dict[VarInfo, list[Ex]] = {}              # one per choice
             for choice in node.patterns:
                 inner: list[str] = []
                 names: list = []
                 self._pattern(choice, subject, inner, names)
-                if names:
-                    raise self.error("names bound inside an `|` pattern are not supported", choice)
-                choices.append(" && ".join(inner) if len(inner) != 1 else inner[0])
-                if not inner:
-                    return
+                for info, value in names:
+                    values.setdefault(info, []).append(value)
+                choices.append(" && ".join(inner))
             wrapped = [f"({c})" if " && " in c else c for c in choices]
-            tests.append(f"({' || '.join(wrapped)})")
+            if all(choices):
+                tests.append(f"({' || '.join(wrapped)})")
+            for info, found in values.items():                # the first choice that fits decides
+                *first, last = [self.types.convert(v, info.var, explicit=True).code for v in found]
+                code = "".join(f"{c} ? {v} : " for c, v in zip(wrapped, first)) + last
+                binds.append((info, Ex(code, slot(info.var), P_ASSIGN if first else P_PRIMARY)))
         elif isinstance(node, ast.MatchSequence):
             self._sequence_pattern(node, subject, tests, binds)
         elif isinstance(node, ast.MatchMapping):
@@ -441,6 +445,8 @@ class FlowMixin(EmitterBase):
         ty: Type = InstT(cls) if not cls.is_stub else self.boxed_type(cls, node)
         if cls.is_stub and isinstance(subject.ty, Con) and subject.ty.cls is cls:
             ty = subject.ty
+        if cls.is_stub and self.gen.program.has_value_enums(cls.name):
+            ty = subject.ty                                   # `case str(x)`: x may be a StrEnum member
         narrowed = self.types.convert(subject, ty)
         fields = list(zip(node.kwd_attrs, node.kwd_patterns))
         if node.patterns:

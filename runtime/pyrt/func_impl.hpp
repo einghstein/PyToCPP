@@ -230,8 +230,12 @@ bool any_class(const Any& classes, const Test& test, const Fail& fail) {
   return false;
 }
 }  // namespace detail
+template <class T>
+bool is_value(const Any& x) {
+  return x.is<T>() || (x.is_object() && detail::enum_plain(x).template is<T>());
+}
 inline bool is_instance(const Any& x, const Any& classes) {
-  return detail::any_class(classes, [&](const ClassTag& c) { return c.is(x); },
+  return detail::any_class(classes, [&](const ClassTag& c) { return c.is(x) || (x.is_object() && c.is(detail::enum_plain(x))); },
                            [] { throw_type_error("isinstance() arg 2 must be a type, a tuple of types, or a union"); });
 }
 inline bool type_is(const Any& x, const Any& c) {

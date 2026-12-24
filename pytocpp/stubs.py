@@ -31,7 +31,7 @@ SPECIAL_MEMBERS: dict[str, str] = {
     "dataclasses": "dataclass field replace asdict astuple KW_ONLY",
     "__future__": "annotations division print_function",
     "contextlib": "contextmanager",
-    "functools": "cache lru_cache wraps total_ordering cached_property",
+    "functools": "cache lru_cache wraps total_ordering cached_property singledispatch",
     "collections": "namedtuple",
 }
 SPECIAL_MEMBERS["typing_extensions"] = SPECIAL_MEMBERS["typing"]
@@ -224,6 +224,7 @@ class _StubParser:
             name=node.name, cpp=cpp, params=params, ret=node.returns, type_vars=own,
             pure="pure" in deco, is_property="prop" in deco or "property" in deco,
             is_static=static, cls=cls, module=self.module,
+            shown=_first(deco.get("shown")) or node.name,
             expands=_first(deco.get("expands")), expands_items=_first(deco.get("expands_items")),
             spreads=tuple(spreads) if isinstance(spreads, list) else None,
         )

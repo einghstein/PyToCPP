@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from ..model import (
-    BoundArg, CallInfo, ClassInfo, FuncInfo, StubClass, StubFunc, StubParam,
+    BoundArg, CallInfo, ClassInfo, FuncInfo, StubClass, StubFunc, StarItem, StubParam,
 )
 from ..stubs import find_stub_method
 from ..types import (
@@ -15,6 +15,7 @@ from ..types import (
 )
 from .engine import REFERENCES, FuncRef, SpecialRef, StubRef
 from .exprs import ExprMixin
+from .formats import FormatMixin
 from .patterns import (
     PAny, PCallable, PClass, PIterable, PMapping, PPrim, PSelf, PTuple, PUnion, PVar, Pattern,
 )
@@ -56,7 +57,7 @@ class StubBinding:
     star: bool = False
 
 
-class StubCallMixin(ExprMixin):
+class StubCallMixin(FormatMixin, ExprMixin):
     # -- which stub class describes a type ------------------------------------
     def stub_class_of(self, t: Type) -> Optional[StubClass]:
         if isinstance(t, Con):
@@ -149,16 +150,18 @@ class StubCallMixin(ExprMixin):
             found = [self.accepts(m, t, level, node) for m in p.members]
             return True if any(found) else None if None in found else False
         if t is ANY:  # sum(Iterable[Any]) comes before sum(Iterable[int])
-            return level >= 2 or isinstance(p, PIterable) and isinstance(p.elem, (PAny, PVar))
+            return level >= 2 or isinstance(p, PMapping) \
+                or isinstance(p, PIterable) and isinstance(p.elem, (PAny, PVar))
         if isinstance(p, PPrim):
             if p.type is t:
                 return True
             if t is NONE:
                 return None if not self.settling and p.type is not NONE else level >= 2
+            if p.type is INT and self.is_int_enum(t) or p.type is STR and self.is_str_enum(t):
+                return True                                   # before an overload for Any
             promoted = {FLOAT: (INT, BOOL), INT: (BOOL,)}.get(p.type, ())
             return level >= 1 and (any(t is x for x in promoted)
-                                   or p.type in (INT, FLOAT) and self.is_int_enum(t)
-                                   or p.type is STR and self.is_str_enum(t))
+                                   or p.type is FLOAT and self.is_int_enum(t))
         if t is NONE:
             return None if not self.settling else level >= 2
         if isinstance(p, PClass):
@@ -291,6 +294,8 @@ class StubCallMixin(ExprMixin):
         None while pending (or, with ``quiet``, when nothing fits).  ``fresh`` is the
         instance a constructor makes.
         """
+        if any(a.starred for a in args) and isinstance(node, ast.Call) and self._star_items(node, funcs, args):
+            return None
         binding, pending = self.choose(funcs, args, node)
         if binding is None:
             if not pending and not quiet:
@@ -315,6 +320,59 @@ class StubCallMixin(ExprMixin):
         result = self.instance_of(self.pattern(func, func.ret), env, node, (key, id(func)), self_type) \
             if func.ret is not None else NONE
         return binding, result, env
+
+    def _star_items(self, node: ast.Call, funcs: list[StubFunc], args: list[Arg]) -> bool:
+        """`date(*parts)`: gives every parameter an item of its own; True when it changed the call
+        or has to wait."""
+        place = next(i for i, a in enumerate(args) if a.starred)
+        if any(p.kind == "vararg" for f in funcs for p in f.params) or node.keywords \
+                or place + 1 != len(args) or place + 1 != len(node.args):
+            return False
+        star = args[place]
+        if star.type is BOTTOM and not self.settling:
+            return True
+        name = funcs[0].name if funcs[0].name != "__init__" or funcs[0].cls is None else funcs[0].cls.name
+        value = node.args[place].value                        # type: ignore[attr-defined]
+        if isinstance(star.type, TupleT):
+            least = most = len(star.type.elems)
+        else:
+            limits = {(sum(p.kind == "pos" and p.default is None for p in f.params),
+                       sum(p.kind == "pos" for p in f.params)) for f in funcs}
+            if len(limits) > 1:
+                raise self.fail(f"{name}() with * is supported only when the number of values is known", node,
+                                "unpack them first: a, b = values")
+            required, total = limits.pop()
+            if place >= total:
+                return False
+            least, most = max(required - place, 0), total - place
+        elem = self.elem_of(star.type, node, "star items") if least != most else BOTTOM
+        items: list[ast.expr] = []
+        params = [p for p in funcs[0].params if p.kind == "pos"][place:]
+        for i in range(most):
+            default = params[i].default if i >= least else None
+            if i >= least and not (isinstance(default, ast.Constant) and self.accepts(
+                    self.pattern(funcs[0], params[i].ann), elem, 2)):
+                break
+            first = items[0] if items else None
+            items.append(StarItem(value, i, first, least, most, default, name))   # type: ignore[arg-type]
+        for item in items:
+            item.most = len(items)                            # type: ignore[attr-defined]
+        if not items:
+            return False
+        node.args = [*node.args[:place], *items]
+        self.solver.changed = True
+        return True
+
+    def x_StarItem(self, node: StarItem) -> Type:
+        t = self.expr(node.source)
+        if node.index == StarItem.REST:
+            rest = self.con(node, "rest", self.registry.cls("list"))
+            self.flow(self.elem_of(t, node), rest.args[0])
+            return rest
+        if isinstance(t, TupleT):
+            return t.elems[node.index].type
+        elem = self.elem_of(t, node)
+        return elem if node.default is None else self.join(node, "item", elem, self.expr(node.default))
 
     def environment(self, node: Any, func: StubFunc, recv: Optional[Type],
                     key: Any) -> dict[str, Var]:

@@ -4,15 +4,16 @@ from __future__ import annotations
 _CLASS_VALUE = """// A class used as a value: the first argument of __exit__.
 class ClassValue : public py::Object {
 public:
-    py::Str name;
-    explicit ClassValue(py::Str n) : name(n) {}
+    py::Str name, qualname;
+    explicit ClassValue(const py::Any& x) : name(py::type_name(x)), qualname(py::type_qualname(x)) {}
     py::Str py_type_name() override { return "type"; }
-    py::Str py_repr() override { return py::fmt("<class '{}'>", name); }
+    py::Str py_repr() override { return py::fmt("<class '{}'>", qualname); }
     bool py_hasattr(std::string_view attr) override {
         return attr == "__name__" || attr == "__qualname__";
     }
     py::Any py_getattr(std::string_view attr) override {
-        return hasattr_name(attr) ? py::Any(name) : py::Object::py_getattr(attr);
+        if (!hasattr_name(attr)) return py::Object::py_getattr(attr);
+        return attr == "__name__" ? name : qualname;
     }
 
 private:
@@ -23,7 +24,7 @@ private:
 
 inline py::Any type_of(const py::Any& x) {
     if (py::is_none(x)) return py::None;
-    return py::Any(py::Ref<ClassValue>(new ClassValue(py::type_name(x))));
+    return py::Any(py::Ref<ClassValue>(new ClassValue(x)));
 }"""
 
 _UNPACK_STAR = """// first, *rest, last = iterable
@@ -82,6 +83,7 @@ template <class K, class V> py::Any as_plain(const py::Dict<K, V>& x) {
     return items;
 }
 inline py::Any as_plain(const py::Any& x) {
+    if (x.object() && x.object()->py_is_tuple()) return x;
     if (x.is<py::List<py::Any>>() || x.is<py::VTuple<py::Any>>()) {
         auto items = py::List<py::Any>::make();
         for (py::Any item : x) items.append(as_plain(item));
@@ -89,9 +91,19 @@ inline py::Any as_plain(const py::Any& x) {
         return py::VTuple<py::Any>::make(items);
     }
     if (x.is<py::Dict<py::Any, py::Any>>()) {
-        auto items = py::Dict<py::Any, py::Any>::make();
-        for (py::Any key : x) items.set(as_plain(key), as_plain(x.getitem(key)));
-        return items;
+        if (py::type_name(x) == "dict") {
+            auto items = py::Dict<py::Any, py::Any>::make();
+            for (py::Any key : x) items.set(as_plain(key), as_plain(x.getitem(key)));
+            return items;
+        }
+        const py::Any same = x.call_method("copy");           // an OrderedDict stays one
+        if (x.object()->py_is_dict()) {                       // Python gives Counter() pairs to count
+            same.call_method("clear");
+            for (py::Any key : x) same.setitem(py::Tuple<py::Any, py::Any>{key, x.getitem(key)}, 1);
+            return same;
+        }
+        for (py::Any key : x) same.setitem(key, as_plain(x.getitem(key)));
+        return same;
     }
     return x.hasattr("__asdict__") ? x.getattr("__asdict__") : x;
 }"""

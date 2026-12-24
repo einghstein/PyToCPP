@@ -286,7 +286,8 @@ class _Rewriter:
 
         original = copy.copy(func)
         original.name = inner
-        original.shown_name = func.name                       # type: ignore[attr-defined]
+        shown = getattr(func, "shown_name", func.name)        # __x is _C__x by now
+        original.shown_name = shown                           # type: ignore[attr-defined]
         original.decorator_list = below + ([ast.copy_location(ast.Name("staticmethod", ast.Load()),
                                                               func)] if static else [])
         value: ast.expr = ast.Attribute(ast.Name(cls.name, ast.Load()), inner, ast.Load())
@@ -307,6 +308,7 @@ class _Rewriter:
         last: ast.stmt = ast.Expr(call) if func.name == "__init__" or setter else ast.Return(call)
         forward = ast.FunctionDef(func.name, args, [last], above + abstract, None, None)
         forward.type_params = []
+        forward.shown_name = shown                            # type: ignore[attr-defined]
         self.at(forward, func)
         return [original, forward]
 

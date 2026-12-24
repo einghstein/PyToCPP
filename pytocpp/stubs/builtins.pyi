@@ -179,6 +179,7 @@ class str:
     @pure
     def find(self, sub: str, start: int | None = None, end: int | None = None) -> int: ...
     def format(self, *args: Any, **kwargs: Any) -> str: ...
+    def format_map(self, mapping: T) -> str: ...
     @pure
     def index(self, sub: str, start: int | None = None, end: int | None = None) -> int: ...
     @pure
@@ -768,6 +769,9 @@ class range:
     @pure
     @cpp("py::range")
     def __init__(self, start: int, stop: int, step: int = 1) -> None: ...
+    @overload
+    @cpp("py::range")
+    def __init__(self, *args: int) -> None: ...
     @prop
     def start(self) -> int: ...
     @prop
@@ -1083,6 +1087,7 @@ class BaseException:
     args: tuple[Any, ...]
     __cause__: BaseException
     __context__: BaseException
+    __suppress_context__: bool
     def __init__(self, *args: Any) -> None: ...
     @cpp("py_str")
     def __str__(self) -> str: ...
@@ -1130,6 +1135,11 @@ class AssertionError(Exception): ...
 @ref
 @subclassable
 class AttributeError(Exception): ...
+# dataclasses.FrozenInstanceError
+@ref
+@subclassable
+@cpp("py::FrozenInstanceError")
+class _FrozenInstanceError(AttributeError): ...
 @ref
 @subclassable
 class BufferError(Exception): ...
@@ -1166,6 +1176,8 @@ class OSError(Exception):
     errno: Any
     strerror: Any
     filename: Any
+IOError = OSError
+EnvironmentError = OSError
 @ref
 @subclassable
 class BlockingIOError(OSError): ...

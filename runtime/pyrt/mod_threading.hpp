@@ -22,7 +22,7 @@ using sync::WaitQueue;
 inline constexpr double TIMEOUT_MAX = 9223372036.0;
 using ThreadError = RuntimeError;
 
-class BrokenBarrierError : public RuntimeError {
+class BrokenBarrierError : public PYRT_BASE RuntimeError {
  public:
   Str py_type_name() override { return "BrokenBarrierError"; }
   std::string_view py_module() override { return "threading"; }
@@ -68,7 +68,7 @@ std::function<void()> bind_call(F target, A args, const K& kwargs) {
 }  // namespace detail
 
 // ---- Thread ---------------------------------------------------------------------------
-class Thread : public Object {
+class Thread : public PYRT_BASE Object {
  public:
   Str name;
   bool daemon = false;
@@ -610,7 +610,7 @@ class Barrier : public Object {
 };
 
 // ---- Timer ---------------------------------------------------------------------------------------------
-class Timer : public Thread {
+class Timer : public PYRT_BASE Thread {
  public:
   template <class F, class A = Tuple<>, class K = NoneType>
   void __init__(double interval, F function, A args = {}, K kwargs = {}) {

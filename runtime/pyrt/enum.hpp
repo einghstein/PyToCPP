@@ -102,6 +102,10 @@ class ValueEnum : public Base {
   bool py_bool() override { return truthy(this->value); }
   Int py_len() override { return len(this->value); }
   Int py_int() override { return int_(this->value); }
+  bool py_index(Int& index) override {
+    if (!this->value.is_int() && !this->value.is_bool()) return false;
+    return index = this->value.as_int(), true;
+  }
   double py_float() override { return float_(this->value); }
   bool py_eq(const Any& other) override { return eq(this->value, detail::enum_plain(other)); }
   bool py_lt(const Any& other) override { return lt(this->value, detail::enum_plain(other)); }
@@ -116,6 +120,7 @@ class ValueEnum : public Base {
   }
   [[gnu::cold]] bool py_binop(BinOp op, const Any& other, bool reflected, Any& result) override {
     const Any x = detail::enum_plain(other);
+    if (this->value.is_int() && !detail::is_number(x) && op != BinOp::Mul) return false;  // the message names the enum
     result = reflected ? binop(op, x, this->value) : binop(op, this->value, x);
     return true;
   }

@@ -9,7 +9,7 @@
 
 namespace py::statistics {
 
-class StatisticsError : public ValueError {
+class StatisticsError : public PYRT_BASE ValueError {
  public:
   Str py_type_name() override { return "StatisticsError"; }
   std::string_view py_module() override { return "statistics"; }

@@ -10,6 +10,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string_view>
 #include <type_traits>
 #include <utility>
@@ -63,6 +64,7 @@ class Object {
   // support; defaults behave like a plain Python object or raise TypeError /
   // AttributeError with CPython's wording.
   virtual Str py_type_name() = 0;                       // "list", "Dog"
+  virtual Str py_type_qualname();                       // "Dog", "Kennel.Dog"
   virtual const ClassTag* py_class() { return nullptr; }  // the class, if this is a class used as a value
   virtual std::string_view py_module() { return "__main__"; }  // type(x).__module__
   virtual Str py_repr();                                // <__main__.Dog object at 0x..>
@@ -87,6 +89,8 @@ class Object {
   virtual Any py_getattr(std::string_view name);
   virtual void py_setattr(std::string_view name, const Any& value);
   virtual bool py_hasattr(std::string_view name);
+  // vars(x), one attribute at a time; false after the last one.
+  virtual bool py_var(std::size_t index, Str& name, Any& value);
   // Returns false when the operation is not supported (Python's NotImplemented).
   // `reflected` means: other OP self.
   virtual bool py_binop(BinOp op, const Any& other, bool reflected, Any& result);
@@ -94,6 +98,9 @@ class Object {
   // In-place operators (__iadd__...).  False: use py_binop and rebind instead.
   virtual bool py_ibinop(BinOp op, const Any& other, Any& result);
   virtual Int py_int();                                 // int(x)
+  virtual bool py_is_tuple() { return false; }          // a named tuple: isinstance(x, tuple)
+  virtual bool py_is_dict() { return false; }           // a Counter: isinstance(x, dict)
+  virtual bool py_index(Int&) { return false; }         // __index__(); false: it has none
   virtual bool py_bytes(Any&) { return false; }         // __bytes__(); false: it has none
   virtual double py_float();                            // float(x)
   virtual Any py_enter();                               // with x as y
@@ -164,9 +171,12 @@ Ref<T> make(A&&... args) {
     // Exceptions remember all constructor arguments, whatever __init__ does.
     if constexpr (requires { r->py_new_args(args...); }) r->py_new_args(args...);
     r->__init__(std::forward<A>(args)...);
+    if constexpr (requires { r->py_finished; }) r->py_finished = true;
     return r;
   } else {
-    return Ref<T>(new T(std::forward<A>(args)...));
+    Ref<T> r(new T(std::forward<A>(args)...));
+    if constexpr (requires { r->py_finished; }) r->py_finished = true;
+    return r;
   }
 }
 
@@ -190,6 +200,37 @@ class Cell {
 
  private:
   Box* b_;
+};
+
+// An attribute that shows another one until it is given a value of its own: an instance
+// attribute hides the class attribute, and a subclass's attribute the one of its base class.
+template <class T>
+class Inherited {
+ public:
+  constexpr explicit Inherited(const T* from) : plain_(from) {}
+  constexpr explicit Inherited(const Inherited* from) : inherited_(from) {}
+  void follow(const T* from) { plain_ = from, inherited_ = nullptr; }
+  void follow(const Inherited* from) { inherited_ = from; }
+
+  const T& get() const {
+    const Inherited* x = this;
+    while (!x->own_ && x->inherited_) x = x->inherited_;
+    return x->own_ ? *x->own_ : *x->plain_;
+  }
+  T& own() {  // a value to change in place
+    if (!own_) own_.emplace(get());
+    return *own_;
+  }
+  bool has_own() const { return own_.has_value(); }
+  Inherited& operator=(T value) {
+    own_ = std::move(value);
+    return *this;
+  }
+
+ private:
+  const T* plain_ = nullptr;
+  const Inherited* inherited_ = nullptr;
+  std::optional<T> own_;
 };
 
 }  // namespace py

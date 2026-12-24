@@ -26,6 +26,7 @@ threading; output is `.cpp` files plus the runtime header.
 | stdlib algorithms | `runtime/pyrt/mod_{math,cmath,random,itertools,functools,heapq,bisect,collections,statistics,fractions}.hpp` + stubs |
 | stdlib system | `runtime/pyrt/{gil,enum}.hpp`, `mod_{threading,queue,concurrent_futures,time,sys,copy,operator,string,os,datetime,json}.hpp` + stubs |
 | inference | `pytocpp/{loader,stubs}.py`, `pytocpp/infer/*.py` |
+| modules written in Python | `pytocpp/library/*.py` |
 | codegen | `pytocpp/codegen/*.py` |
 | driver and tests | `pytocpp/{__init__,__main__,cli,build}.py`, `tests/**`, `pyproject.toml` |
 
@@ -240,6 +241,8 @@ number. `getattr`/`setattr` with a variable name open only the attributes of cla
 can belong to (`Program.open_attrs`), and only the listed names when the variable comes from a
 loop over string constants (`EngineBase.constant_loops`) or was tested with
 `if name in ("x", "y")` (`one_of`). `setattr` lets the type of its value flow into those fields.
+For any other name, `FormatMixin.shapes` works out how it starts and ends (`f"visit_{kind}"`), and
+only the attributes that fit are opened.
 Classes with optional arguments join with shorter signatures (`FuncT.least`); a call with more
 arguments than the joined signature goes through `FuncMeta::whole`, the full constructor.
 `x.items()` on an Any registers `items` in `Program.dynamic_methods` only, so fields of that
@@ -255,6 +258,48 @@ Functions never called keep annotation seeds, everything else ANY.
 `CallInfo.kind == 'special'` names: `print isinstance issubclass type super hasattr getattr
 setattr callable id zip map filter min max sum dict` and others that stubs
 cannot express. Prefer stubs with overloads wherever possible.
+
+### Rewriting before inference
+
+`infer_program` changes the syntax trees before names are declared, in this order:
+
+| Pass | What it does |
+|---|---|
+| `private_names.py` | `self.__x` in class `A` becomes `_A__x`, as in CPython; messages keep the written name (`shown_name`, `class_name`) |
+| `decorators.py` | your own decorators on methods, see section 6 |
+| `dispatch.py` | `functools.singledispatch` becomes one function with an `isinstance` chain, most special class first |
+| `instance_dict.py` | `x.__dict__` becomes `vars(x)`; refused unless the dictionary is read and forgotten at once |
+| `rewrite_statements` | `object.__setattr__(self, "x", v)` is an assignment; `return x if ok else NotImplemented` is an `if` |
+
+### Classes: the harder parts
+
+* A class attribute that objects can also set themselves is a class attribute `x_default` plus a
+  field `x`. If the class attribute can change while the object exists (`VarInfo.inherits`), the
+  field is a `py::Inherited<T>`, which shows the class attribute until it is assigned itself.
+  A subclass that gives a class attribute a new value hides the one of its parent the same way.
+* `type(x).name` where `x` may belong to a subclass is read through the object
+  (`Attribute.of_class`).
+* A class with an exception or `Thread` parent and another parent defines `PYRT_SHARED_BASES`:
+  every runtime class then inherits virtually (`PYRT_BASE`), so there is one `Object` in it.
+* `ClassInfo.constructor()` is the `__init__` that making an object calls. A dataclass's generated
+  one is a `FuncInfo` with `generated = True`, so `super().__init__(...)` reaches it like any other.
+  `dataclass_fields` has the order of its parameters, `stored_fields` that of the class body.
+* Members of `IntEnum`, `StrEnum`, `(int, Enum)` and `(str, Enum)` are ints or strs as well
+  (`ClassInfo.value_kind`). `Any::is<Int>()` asks how a value is stored and says no to them;
+  `isinstance` uses `py::is_value<Int>(x)`. In programs with such a str enum,
+  `isinstance(x, str)` does not turn `x` into a `py::Str`, which would lose the member.
+  Methods of str called on a member go to its `value`.
+* A named tuple is a user class. `py_is_tuple()` makes it a tuple for `isinstance`, json and `%`.
+  `py_is_dict()` does the same for a `Counter` in an Any, which cannot be cast to `Dict<Any, Any>`
+  because its values are ints.
+* A class method that uses `cls` is copied into every subclass, so `cls` is one known class in
+  each copy, also as a value (`registry[name] = cls`).
+* An abstract class used as a value is a function that raises Python's TypeError.
+* `vars(x)` calls the generated `py_var(i, name, value)` for i = 0, 1, ... The order comes from
+  `codegen/attribute_order.py`, which refuses a class where it is not certain. `py_finished` is
+  set after `__init__`, because before that some attributes do not exist in Python.
+* An object with `__index__` (and an `IntEnum` member) is accepted where a number is needed
+  through the virtual `py_index`.
 
 ## 5. Generated code
 
@@ -293,6 +338,7 @@ where Python would import it. Module variables are namespace variables.
 * Chained comparisons evaluate the middle once. Statement and assignment order is Python's:
   right side first, then targets left to right. `a, b = b, a` swaps correctly.
 * A user function whose name also exists in `py::` is called qualified, to avoid ADL.
+  `gen.runtime_names`, read from the headers in use, says which names those are.
 * Functions that do not escape are `auto f = [&](...)` (`py::recursive` when
   self-recursive; mutually recursive ones are `py::Func` declared first). Escaping closures
   capture by value; rebound captured variables live in `py::Cell<T>`.
@@ -364,6 +410,16 @@ decorator that prints its arguments prints what Python prints.
   replaced by it before inference. `@expands_items("lambda x: x[$]")`: likewise for calls with
   constant arguments, `$` being each argument.
 * `@cache`: `py::functools::Memo<R(A...)>`, documented at the top of `mod_functools.hpp`.
+* `@shown("name")`: what `__name__` of the function gives when it differs from the stub's name.
+  `@staticmethod` with `@prop` is a constant of the class, such as `date.max`. `{R}` in `@cpp` is the
+  type of the result.
+* `f(*xs)` for a function with a fixed number of parameters: the items become `StarItem` nodes,
+  filled from one `py::star_args<Least, Most>(xs, "f")`, which checks how many there are.
+* `partial(int, base=2)`, for a function of the library, is replaced by `lambda x: int(x, base=2)`
+  while names are resolved, if the given values cannot change later.
+* The result type of `struct.unpack` is read off the format (`infer/formats.py`).
+* A file in `pytocpp/library/` is a standard module in plain Python. `loader.py` loads it like a
+  module of the program, so it needs no header or stub.
 * `py::shutdown_threads()` (gil.hpp) is called by `run_main` before the final flush and exit.
 
 ## 7. Tests

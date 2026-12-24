@@ -14,6 +14,7 @@ namespace py {
 
 class BaseException;
 class Exception;
+class FrozenInstanceError;
 class KeyError;
 class StopIteration;
 class SystemExit;

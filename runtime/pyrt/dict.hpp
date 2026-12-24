@@ -173,7 +173,10 @@ class DictObj : public Object {
   Str py_repr() override;
   bool py_bool() override { return used_ != 0; }
   Int py_len() override { return used_; }
-  Int py_hash() override { throw_unhashable("dict"); }
+  Int py_hash() override {
+    const std::string name = this->py_type_name().to_std();
+    throw_unhashable((name == "dict" || name == "Counter" ? name : "collections." + name).c_str());
+  }
   bool py_eq(const Any& other) override;
   bool py_contains(const Any& item) override { return find(item) != nullptr; }
   Any py_getitem(const Any& key) override;
@@ -466,6 +469,9 @@ class Dict {
     DictObj<K, V>& d = obj("update");
     if constexpr (std::same_as<X, Any>) {
       if (auto* other = dynamic_cast<DictObj<Any, Any>*>(source.object())) return merge(d, *other);
+      if (auto* counts = dynamic_cast<DictObj<Any, Int>*>(source.object())) {  // a Counter
+        return counts->each_entry([&](const auto& e) { d.set(to_value<K>(e.key), to_value<V>(Any(e.value))); });
+      }
       update_pairs(d, source);
     } else if constexpr (DictLike<X>) {
       if (!source.get()) throw_none_item("is not iterable");
@@ -729,6 +735,10 @@ class DictViewObj final : public Object {
 // ---- Conversions -----------------------------------------------------------
 template <class K, class V>
 struct AnyTraits<Dict<K, V>> : ContainerTraits<Dict<K, V>, Dict<Any, Any>> {
+  // A Counter is a dict as well, but one that holds ints: it cannot become a Dict<Any, Any>.
+  static bool is(const Any& x) {
+    return x.object() && (dynamic_cast<DictObj<K, V>*>(x.object()) || x.object()->py_is_dict());
+  }
   static Any box(const Dict<K, V>& d) {
     // A defaultdict seen as a dict must keep its class: share it.
     if (d.get() && typeid(*d.get()) != typeid(DictObj<K, V>)) return Any(static_cast<Object*>(d.get()));

@@ -427,6 +427,9 @@ class OperatorMixin(EngineBase):
         if base is ANY:
             self.box(index)
             return ANY
+        if index is ANY and (base is STR or isinstance(base, TupleT) or self.is_con(base, "list", "tuple")) \
+                and self._number_or_slice(index_node):
+            return self.dynamic(node, base, index)
         if base is STR:
             return STR
         if isinstance(base, TupleT) or isinstance(base, InstT) and base.cls.is_namedtuple:
@@ -450,6 +453,8 @@ class OperatorMixin(EngineBase):
             if base.cls.name == "defaultdict":
                 self.flow(index, base.args[0])
                 return base.args[1].type
+        if base is NONE:                                      # raises when it runs
+            return self.dynamic(node, base, index)
         cls = self.stub_class_of(base)
         found = find_stub_method(cls, "__getitem__") if cls is not None else None
         if found is not None and not is_slice:
@@ -457,6 +462,15 @@ class OperatorMixin(EngineBase):
             return BOTTOM if result is None else result
         what = "slicing" if is_slice and found is not None else "subscripting"
         return self.error(f"{what} a '{self.describe(base)}' object is not supported", node)
+
+    def _number_or_slice(self, node: ast.expr) -> bool:
+        """`def __getitem__(self, i): return self.items[i]`, called with x[0] and with x[1:]."""
+        func = self.func
+        if func is None or func.name != "__getitem__" or not func.params \
+                or getattr(node, "sym", None) is not func.params[0].info:
+            return False
+        return not any(isinstance(n, ast.Call) and getattr(n.func, "id", "") == "isinstance"
+                       for n in ast.walk(func.node))          # that sorts out which one it is
 
     def _tuple_index(self, node: Any, base: Type, index_node: ast.expr) -> Type:
         elems: list[Var] = list(base.elems) if isinstance(base, TupleT) else \

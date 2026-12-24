@@ -55,14 +55,14 @@ one to two minutes for the 1,000-line game. Running an unchanged program again s
   exceptions, `with`, f-strings
 - **Classes:** inheritance, properties, operators, dataclasses, enums, abstract classes
 - **Library:** the common parts of `re`, `json`, `csv`, `math`, `random`, `datetime`,
-  `collections`, `itertools`, `pathlib`, `threading` and others
+  `collections`, `itertools`, `pathlib`, `struct`, `hashlib`, `threading` and others
 - **Files:** text and binary files in every mode, with `bytes` and `bytearray`
 
 ## What it does not
 
 - `async`, `eval`, `exec`, metaclasses and complex numbers
 - NumPy, pandas and other compiled libraries
-- `re` on bytes, and the modules `struct`, `io`, `base64` and `hashlib`
+- `re` on bytes, and less common modules such as `logging`, `argparse` and `decimal`
 
 Threads take turns, as in standard Python, so they do not speed up calculations.
 

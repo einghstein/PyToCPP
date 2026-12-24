@@ -7,7 +7,7 @@
 
 namespace py::json {
 
-class JSONDecodeError : public ValueError {
+class JSONDecodeError : public PYRT_BASE ValueError {
  public:
   Str msg, doc;
   Int pos, lineno, colno;
@@ -86,7 +86,8 @@ class Writer {
     else if (x.is_float()) write_float(x.as_float());
     else if (x.is_str()) write_string(x.as_str().view());
     else if (x.is<List<Any>>()) write_array(cast<List<Any>>(x));
-    else if (x.is<VTuple<Any>>()) write_array(cast<VTuple<Any>>(x));
+    else if (x.is<VTuple<Any>>()) write_array(py::detail::tuple_items(x));
+    else if (auto* counts = dynamic_cast<DictObj<Any, Int>*>(x.object())) write_object(Dict<Any, Int>(counts));  // a Counter
     else if (x.is<Dict<Any, Any>>()) write_object(cast<Dict<Any, Any>>(x));
     else if (const auto* member = dynamic_cast<Enum*>(x.object()); member && member->py_acts_as_value()) write(member->value);
     else if (format_.fallback) {

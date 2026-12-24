@@ -131,18 +131,20 @@ Each module offers its commonly used functions, not everything in it.
 | Data | `collections` `copy` `dataclasses` `enum` `heapq` `bisect` `queue` |
 | Functions | `functools` `itertools` `operator` `contextlib` (only `contextmanager`) |
 | Maths | `math` `random` `statistics` `fractions` |
-| Text | `re` `string` `json` `csv` |
+| Text | `re` `string` `textwrap` `json` `csv` `html` (only `escape`) |
+| Binary data | `struct` `io` `base64` `binascii` `hashlib` `hmac` `zlib` (only `crc32` and `adler32`) |
 | Files and system | `os` `os.path` `pathlib` `sys` |
 | Time | `time` `datetime` |
 | Threads | `threading` `concurrent.futures` (`ThreadPoolExecutor`) |
 | Hints and classes | `typing` `abc` |
 
-The exact list of functions is in `pytocpp/stubs/<module>.pyi`. Using something that is
+The exact list of functions is in `pytocpp/stubs/<module>.pyi`; `textwrap` and `html` are Python
+files in `pytocpp/library/`, which are translated with your program. Using something that is
 missing gives an error with the line number. A seeded `random` gives the same numbers as
 Python. `re` has no `\N{...}`; `csv` has no dialects, `escapechar` or `strict`.
 
 Files can be text or binary. Text files are in UTF-8, ASCII or Latin-1. To take binary data
-apart, use slices and `int.from_bytes`; there is no `struct`, `io`, `base64` or `hashlib`.
+apart, use `struct`, slices or `int.from_bytes`.
 
 ## Limitations
 
@@ -153,7 +155,7 @@ including small differences in behaviour.
 
 - `async`/`await`, `eval`, `exec`, metaclasses
 - complex numbers, `memoryview`, and `re` on bytes
-- `__new__`, `__getattr__`, `__del__`, `__dict__`, descriptors
+- `__new__`, `__getattr__`, `__del__`, descriptors, and most uses of `__dict__`
 - classes based on `list`, `dict` or another built-in type (exceptions are fine)
 - NumPy, pandas, pygame and other installed packages
 

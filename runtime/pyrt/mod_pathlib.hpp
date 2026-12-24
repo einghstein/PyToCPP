@@ -491,6 +491,7 @@ class Path final : public Object {
   // -- the dynamic protocol --------------------------------------------------
   Str repr_() const { return Str((pure_ ? "PurePosixPath(" : "PosixPath(") + repr(str_).to_std() + ")"); }
   Str py_type_name() override { return pure_ ? "PurePosixPath" : "PosixPath"; }
+  Ref<Object> py_copy(CopyMemo*) override { return Ref<Object>(this); }  // it cannot change
   std::string_view py_module() override { return "pathlib._local"; }
   Str py_str() override { return str_; }
   Str py_repr() override { return repr_(); }

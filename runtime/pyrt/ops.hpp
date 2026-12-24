@@ -36,6 +36,11 @@ template <class T> Int hash(const T& x);
 template <class T> std::int64_t hash_raw(const T& x);  // the value of hash(x); overload this one
 template <class T> Int len(const T& x);
 template <class T> Str type_name(const T& x);
+template <class T> Dict<Str, Any> vars(const T& x, bool attribute = false);   // true: x.__dict__
+// f(*xs) for a runtime function that takes from Least to Most values.
+template <std::size_t Least, std::size_t Most, class X> auto star_args(const X& xs, std::string_view name);
+template <class T> Str type_qualname(const T& x);                    // type(x).__qualname__
+template <class A, class B> bool same_type(const A& a, const B& b);  // type(a) is type(b)
 template <class T> Int id(const T& x);
 
 template <class A, class B> bool eq(const A& a, const B& b);

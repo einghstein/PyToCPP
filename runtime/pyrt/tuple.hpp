@@ -647,7 +647,7 @@ struct AnyTraits<VTuple<T>> {
       return Any(static_cast<Object*>(cast<VTuple<Any>>(t).get()));
     }
   }
-  static bool is(const Any& x) { return dynamic_cast<VTupleObj<Any>*>(x.object()) != nullptr; }
+  static bool is(const Any& x) { return x.object() && (dynamic_cast<VTupleObj<Any>*>(x.object()) || x.object()->py_is_tuple()); }
   static VTuple<T> unbox(const Any& x) {
     if (x.is_none()) return VTuple<T>();
     auto* p = dynamic_cast<VTupleObj<Any>*>(x.object());
@@ -655,6 +655,13 @@ struct AnyTraits<VTuple<T>> {
     return cast<VTuple<T>>(VTuple<Any>(p));
   }
 };
+namespace detail {
+// The items of an Any that is a tuple or a named tuple.
+template <class X>
+VTuple<Any> tuple_items(const X& x) {
+  return dynamic_cast<VTupleObj<Any>*>(x.object()) ? cast<VTuple<Any>>(x) : VTuple<Any>::make(x);
+}
+}  // namespace detail
 template <class... Ts>
 struct AnyTraits<Tuple<Ts...>> {
   static Any box(const Tuple<Ts...>& t) { return Any(static_cast<Object*>(cast<VTuple<Any>>(t).get())); }

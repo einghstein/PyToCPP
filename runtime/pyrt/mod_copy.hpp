@@ -41,7 +41,7 @@ class CopyMemo {
 
 namespace copy {
 
-class Error : public Exception {
+class Error : public PYRT_BASE Exception {
  public:
   Str py_type_name() override { return "Error"; }
   std::string_view py_module() override { return "copy"; }
@@ -64,7 +64,8 @@ inline constexpr bool is_sequence<FrozenSet<T>> = true;
 template <class T>
 T deep(const T& x, CopyMemo& memo);
 
-// Calls f(typed handle) for a boxed container; false for other objects.
+// Calls f(typed handle) for a boxed container; false for other objects, also for named
+// tuples, which copy themselves.
 template <class F>
 bool visit_container(const Any& x, F&& f) {
   const auto try_as = [&]<class H>(std::type_identity<H>) {
@@ -72,7 +73,8 @@ bool visit_container(const Any& x, F&& f) {
     f(cast<H>(x));
     return true;
   };
-  return try_as(std::type_identity<List<Any>>()) || try_as(std::type_identity<Dict<Any, Any>>()) ||
+  if (x.object() && x.object()->py_is_tuple()) return false;
+  return try_as(std::type_identity<List<Any>>()) || try_as(std::type_identity<Counter<Any>>()) || try_as(std::type_identity<Dict<Any, Any>>()) ||
          try_as(std::type_identity<Set<Any>>()) || try_as(std::type_identity<VTuple<Any>>()) ||
          try_as(std::type_identity<FrozenSet<Any>>()) || try_as(std::type_identity<Deque<Any>>());
 }
@@ -164,6 +166,10 @@ template <class T>
 void copy_field(T& to, const T& from, CopyMemo* memo) {
   to = memo ? copy::detail::deep(from, *memo) : from;
 }
+template <class T>
+void copy_field(Inherited<T>& to, const Inherited<T>& from, CopyMemo* memo) {
+  if (from.has_own()) copy_field(to.own(), from.get(), memo);
+}
 
 template <class T>
 Ref<Object> copy_object(T* from, CopyMemo* memo) {
@@ -177,11 +183,16 @@ Ref<Object> copy_object(T* from, CopyMemo* memo) {
   if constexpr (requires { from->__copy__(); }) {
     if (!memo) return Ref<Object>(Any(from->__copy__()).object());
   }
-  const Ref<T> result(new T());
-  if (memo) memo->add(from, result.get());
-  if constexpr (std::derived_from<T, BaseException>) result->args = from->args;
-  result->py_copy_fields(*from, memo);
-  return result;
+  if constexpr (std::is_abstract_v<T>) {
+    return {};  // never runs: every class that has objects overrides py_copy()
+  } else {
+    const Ref<T> result(new T());
+    if (memo) memo->add(from, result.get());
+    if constexpr (std::derived_from<T, BaseException>) result->args = from->args;
+    result->py_copy_fields(*from, memo);
+    if constexpr (requires { result->py_finished; }) result->py_finished = from->py_finished;
+    return result;
+  }
 }
 
 }  // namespace py

@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Iterator, Optional
 
 from ..errors import TranslateError
-from ..model import ClassInfo, FuncInfo, ModuleInfo, Program, VarInfo
+from ..model import ClassInfo, ModuleInfo, Program, StubFunc, VarInfo
 from ..types import ANY, FuncT, type_of
 from .comments import Comments
 from .cpptypes import TypeSpeller
@@ -27,17 +27,58 @@ def runtime_dir() -> Path:
     return here.parents[2] / "runtime"
 
 
-@lru_cache(maxsize=1)
-def runtime_functions() -> frozenset[str]:
-    """Functions that argument-dependent lookup can find in namespace py."""
+_NO_HEADER = {"builtins", "enum", "typing", "typing_extensions", "abc", "dataclasses",
+              "__future__", "contextlib", "collections.abc"}
+
+
+def header_of(module: str) -> Optional[str]:
+    """The runtime header of a Python standard module."""
+    if module in _NO_HEADER:
+        return None
+    return "mod_os.hpp" if module == "os.path" else f"mod_{module.replace('.', '_')}.hpp"
+
+
+# What needs mod_functools.hpp; the rest is resolved when translating.
+_FUNCTOOLS = {"reduce", "partial", "cmp_to_key"}
+
+
+def module_headers(program: Program, identifiers: set[str]) -> list[str]:
+    """The headers of the Python modules a program uses."""
+    needed = set(program.stub_modules) - {"functools"}
+    if identifiers & _FUNCTOOLS or any(f.cache for f in program.functions):
+        needed.add("functools")
+    if not identifiers & {"deque", "defaultdict", "Counter", "OrderedDict", "ChainMap"}:
+        needed.discard("collections")               # namedtuple needs no runtime support
+    return sorted({h for m in needed if (h := header_of(m)) is not None})
+
+
+def runtime_functions(headers: list[str]) -> frozenset[str]:
+    """Functions that argument-dependent lookup can find in a program with these headers."""
+    folder = runtime_dir() / "pyrt"
+    todo = [p.name for p in folder.glob("*.hpp") if not p.name.startswith("mod_")] + headers
+    seen: set[str] = set()
     found: set[str] = set()
-    for path in sorted((runtime_dir() / "pyrt").glob("*.hpp")):
-        text = _COMMENT_OR_STRING.sub('""', path.read_text(encoding="utf-8"))
-        text = re.sub(r"^\s*#.*?(?<!\\)$", "", text, flags=re.M | re.S)
-        for match in re.finditer(r"\bfriend\b[^;{]*", text):
-            found.update(_NAME_BEFORE_PAREN.findall(match.group()))
-        found.update(_namespace_level_functions(text))
+    while todo:
+        header = todo.pop()
+        if header not in seen:
+            seen.add(header)
+            names, more = _functions_of(folder / header)
+            found |= names
+            todo += more
     return frozenset(found)
+
+
+@lru_cache(maxsize=None)
+def _functions_of(path: Path) -> tuple[set[str], list[str]]:
+    """The functions a header declares, and the module headers it includes."""
+    source = path.read_text(encoding="utf-8")
+    text = _COMMENT_OR_STRING.sub('""', source)
+    text = re.sub(r"^\s*#.*?(?<!\\)$", "", text, flags=re.M | re.S)
+    found: set[str] = set()
+    for match in re.finditer(r"\bfriend\b[^;{]*", text):
+        found.update(_NAME_BEFORE_PAREN.findall(match.group()))
+    found.update(_namespace_level_functions(text))
+    return found, re.findall(r'#include "(mod_\w+\.hpp)"', source)
 
 
 def _namespace_level_functions(text: str) -> Iterator[str]:
@@ -86,6 +127,8 @@ class Generator:
         self.list_class = registry.cls("list") if registry is not None else None
         self.comments: dict[ModuleInfo, Comments] = {}
         self.identifiers: set[str] = set()          # every name in the sources
+        self.caught: set[str] = set()               # names in `except ...:`
+        self.opens_files = False
         self.member_names: set[str] = set()         # C++ names of variables and functions
         self.read: set[VarInfo] = set()             # variables somebody reads
         self.shared: set[VarInfo] = set()           # globals used outside top-level code
@@ -108,6 +151,8 @@ class Generator:
             self.member_names.update(info.cpp_name for info in func.locals.values())
         for module in program.modules:
             self.member_names.update(i.cpp_name for i in module.globals.values())
+        self.headers = module_headers(program, self.identifiers)
+        self.runtime_names = runtime_functions(self.headers)
 
     # -- pre-scan ----------------------------------------------------------
     def _scan(self, node: ast.AST, module: ModuleInfo, top: bool) -> None:
@@ -128,6 +173,8 @@ class Generator:
         elif isinstance(node, (ast.FunctionDef, ast.ClassDef)):
             self.identifiers.add(node.name)
         call = getattr(node, "call", None)
+        self.opens_files |= getattr(getattr(call, "target", None), "name", "") == "open" \
+            and isinstance(call.target, StubFunc)
         if call is not None and call.kind == "special":
             self.uses_asdict |= call.target == "dataclass_asdict"
             if call.target in ("getattr", "hasattr"):
@@ -139,6 +186,9 @@ class Generator:
         elif isinstance(node, ast.Attribute) and getattr(node, "access", "") == "dynamic" \
                 and id(node) not in self._callees:
             self.method_values.add(node.attr)
+        elif isinstance(node, ast.ExceptHandler) and node.type is not None:
+            self.caught.update(n.attr if isinstance(n, ast.Attribute) else getattr(n, "id", "")
+                               for n in ast.walk(node.type))
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             for alias in node.names:
                 self.identifiers.add(alias.asname or alias.name.split(".")[0])

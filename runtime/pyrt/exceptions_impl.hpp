@@ -1,19 +1,23 @@
 // The exception classes and the functions that raise them.
 #pragma once
 
+#include <cerrno>
+#include <tuple>
+
 #include "exceptions.hpp"
 #include "bytes.hpp"
 #include "func.hpp"
 
 namespace py {
 
-class BaseException : public Object {
+class BaseException : public PYRT_BASE Object {
  public:
   VTuple<Any> args;
   Ref<BaseException> __cause__;       // raise ... from X
   Ref<BaseException> __context__;     // what was being handled when this was raised
   bool __suppress_context__ = false;  // set by `from`
   std::vector<Str> notes;             // add_note()
+  bool py_var(std::size_t, Str&, Any&) override { return false; }
 
   template <class... A>
   void __init__(const A&... a) { set_args(a...); }
@@ -42,21 +46,28 @@ class BaseException : public Object {
   }
 };
 
-class Exception : public BaseException {
+class Exception : public PYRT_BASE BaseException {
  public:
   Str py_type_name() override { return "Exception"; }
 };
 
 #define X(name, base)                              \
-  class name : public base {                       \
+  class name : public PYRT_BASE base {                       \
    public:                                         \
     Str py_type_name() override { return #name; }  \
   };
 PYRT_SIMPLE_EXCEPTIONS(X)
 
+// Assigning to a frozen dataclass.
+class FrozenInstanceError : public PYRT_BASE AttributeError {
+ public:
+  Str py_type_name() override { return "FrozenInstanceError"; }
+  std::string_view py_module() override { return "dataclasses"; }
+};
+
 // bytes that are no text, and text that an encoding cannot express.
 template <class Text>
-class CodecError : public UnicodeError {
+class CodecError : public PYRT_BASE UnicodeError {
  public:
   Str encoding;
   Text object;
@@ -73,24 +84,24 @@ class CodecError : public UnicodeError {
  private:
   void set_fields();
 };
-class UnicodeDecodeError : public CodecError<Bytes> {
+class UnicodeDecodeError : public PYRT_BASE CodecError<Bytes> {
  public:
   Str py_type_name() override { return "UnicodeDecodeError"; }
   Str py_str() override;
 };
-class UnicodeEncodeError : public CodecError<Str> {
+class UnicodeEncodeError : public PYRT_BASE CodecError<Str> {
  public:
   Str py_type_name() override { return "UnicodeEncodeError"; }
   Str py_str() override;
 };
 
-class KeyError : public LookupError {
+class KeyError : public PYRT_BASE LookupError {
  public:
   Str py_type_name() override { return "KeyError"; }
   Str py_str() override;  // repr of the key
 };
 
-class StopIteration : public Exception {
+class StopIteration : public PYRT_BASE Exception {
  public:
   Any value;
   template <class... A>
@@ -102,7 +113,7 @@ class StopIteration : public Exception {
   Any py_getattr(std::string_view name) override;
 };
 
-class SystemExit : public BaseException {
+class SystemExit : public PYRT_BASE BaseException {
  public:
   Any code;
   template <class... A>
@@ -115,7 +126,7 @@ class SystemExit : public BaseException {
   Any py_getattr(std::string_view name) override;
 };
 
-class OSError : public Exception {
+class OSError : public PYRT_BASE Exception {
  public:
   Any errno_, strerror, filename;
   template <class... A>
@@ -237,6 +248,53 @@ inline Any OSError::py_getattr(std::string_view name) {
   return BaseException::py_getattr(name);
 }
 
+// OSError(errno, text...) makes an object of the class that belongs to the number.
+template <class... A>
+Ref<OSError> make_os_error(const A&... a) {
+  if constexpr (sizeof...(A) >= 2) {
+    const Any number(std::get<0>(std::tie(a...)));
+    if (number.is_int()) {
+      const auto code = number.as_int();
+      const auto is = [&](auto... n) { return ((code == n) || ...); };
+      if (is(ENOENT)) return make<FileNotFoundError>(a...);
+      if (is(EEXIST)) return make<FileExistsError>(a...);
+      if (is(EACCES, EPERM)) return make<PermissionError>(a...);
+      if (is(EISDIR)) return make<IsADirectoryError>(a...);
+      if (is(ENOTDIR)) return make<NotADirectoryError>(a...);
+      if (is(EAGAIN, EALREADY, EWOULDBLOCK, EINPROGRESS)) return make<BlockingIOError>(a...);
+      if (is(EPIPE, ESHUTDOWN)) return make<BrokenPipeError>(a...);
+      if (is(ECHILD)) return make<ChildProcessError>(a...);
+      if (is(ECONNABORTED)) return make<ConnectionAbortedError>(a...);
+      if (is(ECONNREFUSED)) return make<ConnectionRefusedError>(a...);
+      if (is(ECONNRESET)) return make<ConnectionResetError>(a...);
+      if (is(EINTR)) return make<InterruptedError>(a...);
+      if (is(ESRCH)) return make<ProcessLookupError>(a...);
+      if (is(ETIMEDOUT)) return make<TimeoutError>(a...);
+    }
+  }
+  return make<OSError>(a...);
+}
+
+// An exception class used as a value: called with any number of arguments.
+template <class E>
+Ref<E> make_star(const VTuple<Any>& xs) {
+  const auto with = [&](const auto&... a) -> Ref<E> {
+    if constexpr (std::same_as<E, OSError>) return make_os_error(a...);
+    else return make<E>(a...);
+  };
+  switch (len(xs).to_i64()) {
+    case 0: return with();
+    case 1: return with(xs[0]);
+    case 2: return with(xs[0], xs[1]);
+    case 3: return with(xs[0], xs[1], xs[2]);
+    case 4: return with(xs[0], xs[1], xs[2], xs[3]);
+    case 5: return with(xs[0], xs[1], xs[2], xs[3], xs[4]);
+  }
+  const auto e = with();
+  e->args = xs;
+  return e;
+}
+
 inline Ref<BaseException> Raised::exc() const { return as<BaseException>(); }
 
 namespace detail {
@@ -269,6 +327,10 @@ PYRT_COLD inline void link_context(const Ref<BaseException>& e) {
 
 inline Ref<BaseException> as_exception(const Any& e) {
   auto* x = dynamic_cast<BaseException*>(e.object());
+  if (!x && e.object() && e.object()->py_class()) {  // `raise kind`, where kind holds a class
+    const Any made = e.call_args(Args{});
+    if (dynamic_cast<BaseException*>(made.object())) return as_exception(made);
+  }
   if (!x) throw_type_error("exceptions must derive from BaseException");
   return Ref<BaseException>(x);
 }

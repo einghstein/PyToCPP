@@ -24,6 +24,8 @@ def cpp_ident(name: str) -> str:
     """A C++-safe spelling of a Python identifier.  Injective in practice."""
     if not name.isascii():
         name = "".join(c if c.isascii() else f"_u{ord(c):x}_" for c in name)
+    if name[:1] == "_" and name[1:2].isupper() and "__" in name:
+        name = name[1:]       # self.__x in class A is _A__x; C++ keeps _A... for itself
     if name in _RESERVED or name.startswith("py_"):
         return name + "_"
     if name.endswith("_") and name.rstrip("_") in _RESERVED:

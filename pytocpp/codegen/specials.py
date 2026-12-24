@@ -7,6 +7,7 @@ from typing import Optional
 from ..infer.exprs import module_docstring
 from ..model import CallInfo, ClassInfo, FuncInfo, Special, StubClass
 from ..types import (ANY, BOOL, FLOAT, INT, NONE, STR, ClassT, Con, FuncT, InstT, TupleT, Type, Var)
+from .attribute_order import Unordered, attribute_order
 from .base import EmitterBase
 from .cpptypes import slot
 from .literals import string_literal
@@ -93,7 +94,7 @@ class SpecialMixin(EmitterBase):
         classes = self._class_list(spec)
         subject = self.expr(subject_node)
         subject = self.types.convert(subject, subject.ty, explicit=subject.raw)
-        if len(classes) > 1 and not isinstance(subject_node, ast.Name):
+        if (len(classes) > 1 or isinstance(classes[0], ast.expr)) and not isinstance(subject_node, ast.Name):
             subject = self.temp(subject)
         tests = [self.instance_test(subject, c, node) for c in classes]
         if any(t.code == "true" for t in tests):
@@ -112,7 +113,7 @@ class SpecialMixin(EmitterBase):
             return self._class_list(spec.left) + self._class_list(spec.right)
         if isinstance(spec, ast.Constant) and spec.value is None:
             return [None]
-        sym = getattr(spec, "sym", None)
+        sym = self._class_named(spec)
         if isinstance(sym, (ClassInfo, StubClass)):
             return [sym]
         if isinstance(sym, Special) and sym.name in ("Callable", "Iterable", "Sequence", "Mapping",
@@ -124,6 +125,9 @@ class SpecialMixin(EmitterBase):
         """isinstance(subject, cls) as C++."""
         ty = subject.ty
         if isinstance(cls, ast.expr):
+            owner = self._type_subject(cls)
+            if getattr(owner, "is_self", False) and isinstance(self.ty(owner), InstT):
+                return self._instance_of_own_type(subject, owner, node)
             return Ex(f"py::is_instance({subject.code}, {self.value(cls, ANY).code})", BOOL)
         not_none = Ex(f"!py::is_none({subject.code})", BOOL, 15)
         if cls is None:
@@ -132,6 +136,12 @@ class SpecialMixin(EmitterBase):
             return self._protocol_test(subject, cls, node)
         if cls.is_stub and cls.is_object:
             return Ex("true", BOOL)
+        valued = cls.is_stub and cls.module == "builtins" and self.gen.program.has_value_enums(cls.name)
+        if valued and (ty is ANY or isinstance(ty, InstT)):   # an IntEnum member is an int as well
+            if ty is not ANY and ty.cls.value_kind == cls.name:
+                return not_none
+            boxed = subject.code if ty is ANY else f"py::Any({subject.code})"
+            return Ex(f"py::is_value<{self._boxed_name(cls, node)}>({boxed})", BOOL)
         if ty is ANY:
             return Ex(f"{subject.paren(P_PRIMARY)}.is<{self._boxed_name(cls, node)}>()", BOOL)
         if ty is NONE:
@@ -150,9 +160,25 @@ class SpecialMixin(EmitterBase):
         if isinstance(ty, Con):
             if cls in ty.cls.mro:
                 return not_none
-            if ty.cls in getattr(cls, "mro", ()):
+            if ty.cls in getattr(cls, "mro", ()) or any(
+                    ty.cls in c.mro and cls in c.mro for c in self.gen.program.classes):
+                return Ex(f"py::Any({subject.code}).is<{self._boxed_name(cls, node)}>()", BOOL)
+            if {ty.cls.name, cls.name} == {"OSError", "ValueError"}:    # UnsupportedOperation
                 return Ex(f"py::Any({subject.code}).is<{self._boxed_name(cls, node)}>()", BOOL)
         return Ex("false", BOOL)
+
+    def _instance_of_own_type(self, subject: Ex, owner: ast.expr, node: ast.AST) -> Ex:
+        """isinstance(subject, type(self)): self may be of any class below this one."""
+        cls: ClassInfo = self.ty(owner).cls
+        below = cls.all_subclasses()
+        if not below:
+            return self.instance_test(subject, cls, node)
+        tests = []
+        for c in [cls, *below]:
+            test = self.instance_test(subject, c, node)
+            tests.append(f"typeid(*{self.expr(owner).code}.get()) == typeid({self.class_ref(c)}) && "
+                         f"{test.paren(P_OR + 2)}")
+        return Ex(" || ".join(tests), BOOL, P_OR)
 
     def _protocol_test(self, subject: Ex, sym: Special, node: ast.AST) -> Ex:
         ty = subject.ty
@@ -175,11 +201,14 @@ class SpecialMixin(EmitterBase):
         return self.types.cpp(self.boxed_type(cls, node))
 
     def _special_issubclass(self, node: ast.Call, call: CallInfo) -> Ex:
-        sub = getattr(node.args[0], "sym", None)
+        sub = self._class_named(node.args[0])
         classes = self._class_list(node.args[1])
-        if not isinstance(sub, (ClassInfo, StubClass)):
+        if not all(isinstance(c, (ClassInfo, StubClass)) for c in (sub, *classes)):
             raise self.error("issubclass() needs a class that is known when translating", node)
-        return Ex("true" if any(c in sub.mro for c in classes) else "false", BOOL)
+        kind = "int" if sub.is_stub and sub.name == "bool" else None if sub.is_stub else \
+            "tuple" if sub.is_namedtuple else sub.value_kind
+        return Ex("true" if any(c in sub.mro or c.is_stub and c.module == "builtins"
+                                and c.name in (kind, "object") for c in classes) else "false", BOOL)
 
     def _type_subject(self, node: ast.expr) -> Optional[ast.expr]:
         """x of `type(x)` or `x.__class__`."""
@@ -190,34 +219,57 @@ class SpecialMixin(EmitterBase):
             return node.value
         return None
 
+    def _class_named(self, node: ast.expr) -> object:
+        """What a name stands for; `cls` is the class whose copy of the method this is."""
+        if getattr(node, "is_self", False) and node.method.kind == "classmethod":
+            return self.cls or node.method.cls
+        return getattr(node, "sym", None)
+
+    def _type_among(self, left: ast.expr, right: ast.expr) -> Optional[Ex]:
+        """type(x) in (int, str)"""
+        subject = self._type_subject(left)
+        if subject is None or not isinstance(right, (ast.Tuple, ast.List, ast.Set)) or not right.elts \
+                or not (isinstance(subject, ast.Name) or getattr(subject, "is_self", False)):
+            return None
+        tests = [self._type_comparison(ast.Is(), left, item) for item in right.elts]
+        return Ex(" || ".join(t.paren(P_OR + 1) for t in tests), BOOL, P_OR if len(tests) > 1 else tests[0].prec)
+
     def _type_comparison(self, op: ast.cmpop, left: ast.expr, right: ast.expr) -> Optional[Ex]:
         """type(a) is type(b), type(a) == C: classes are compared by name."""
         subjects = [self._type_subject(n) for n in (left, right)]
         if not any(subjects):
-            classes = [getattr(n, "sym", None) for n in (left, right)]
+            classes = [self._class_named(n) for n in (left, right)]
             if all(isinstance(c, (ClassInfo, StubClass)) for c in classes):
                 same = classes[0] is classes[1]
                 return Ex("true" if same != isinstance(op, (ast.IsNot, ast.NotEq)) else "false",
                           BOOL)
             return None
+        negated = "!" if isinstance(op, (ast.IsNot, ast.NotEq)) else ""
+        if all(subjects):
+            pair = ", ".join(self.own(s).code for s in subjects)
+            return Ex(f"{negated}py::same_type({pair})", BOOL, 15)
         sides = []
+        call = "type_name"
         for node, subject in zip((left, right), subjects):
-            sym = getattr(node, "sym", None)
+            sym = self._class_named(node)
             if subject is not None:
-                sides.append(f"py::type_name({self.own(subject).code})")
+                sides.append(self.own(subject).code)
             elif isinstance(sym, (ClassInfo, StubClass)):
                 same = [c for c in self.gen.program.classes if c.name == sym.name]
                 if len(same) + sym.is_stub > 1:
-                    raise self.error(f"there are several classes called '{sym.name}'", node)
-                sides.append(string_literal(sym.name))
+                    if sym.is_stub or sum(c.qualname == sym.qualname for c in same) > 1:
+                        raise self.error(f"there are several classes called '{sym.name}'", node)
+                    call = "type_qualname"
+                sides.append(string_literal(sym.name if call == "type_name" else sym.qualname))
             elif isinstance(self.ty(node), FuncT) or self.ty(node) is ANY:
                 other = subjects[0] or subjects[1]
                 pair = [self.own(other).code, self.value(node, ANY).code]
-                negated = "!" if isinstance(op, (ast.IsNot, ast.NotEq)) else ""
                 return Ex(f"{negated}py::type_is({', '.join(pair)})", BOOL, 15)
             else:
                 raise self.error("types can only be compared with classes or type(x)", node)
         sign = "!=" if isinstance(op, (ast.IsNot, ast.NotEq)) else "=="
+        at = 0 if subjects[0] is not None else 1
+        sides[at] = f"py::{call}({sides[at]})"
         return Ex(f"{sides[0]} {sign} {sides[1]}", BOOL, 8)
 
     def _special_type(self, node: ast.Call, call: CallInfo) -> Ex:
@@ -256,6 +308,20 @@ class SpecialMixin(EmitterBase):
             (node.args[1], lambda: self._attribute_name(node)),
             (node.args[2], lambda: self.value(node.args[2], ANY))])
         return Ex(f"{target.paren(P_PRIMARY)}.setattr({name.code}, {value.code})", NONE, void=True)
+
+    def _special_vars(self, node: ast.Call, call: CallInfo) -> Ex:
+        """vars(x) and x.__dict__: a new dictionary, or a view for the loop around it."""
+        source = node.args[0]
+        cls = self.user_class(self.ty(source))
+        for c in [cls, *cls.all_subclasses()] if cls is not None else []:
+            try:
+                attribute_order(self.gen.program, c)
+            except Unordered as reason:
+                shown = "__dict__" if getattr(node, "attribute", False) else "vars()"
+                raise self.error(f"{shown} is not supported here: {reason}", node) from None
+        name = "live_vars" if node.live else "vars"
+        flag = ", true" if getattr(node, "attribute", False) and cls is None else ""
+        return Ex(f"py::{name}({self.own(source).code}{flag})", self.ty(node))
 
     def _special_callable(self, node: ast.Call, call: CallInfo) -> Ex:
         ex = self.expr(node.args[0])
@@ -349,9 +415,9 @@ class SpecialMixin(EmitterBase):
         simple = isinstance(source, ast.Name)
         return cls, self.expr(source) if simple else self.temp(self.own(source))
 
-    def _fields_of(self, cls: ClassInfo, record: Ex) -> list[Ex]:
+    def _fields_of(self, cls: ClassInfo, record: Ex, fields: Optional[list] = None) -> list[Ex]:
         return [Ex(f"{record.code}->{p.info.cpp_name}", slot(p.info.var))
-                for p in cls.dataclass_fields]
+                for p in fields or cls.dataclass_fields]
 
     def _special_dataclass_replace(self, node: ast.Call, call: CallInfo) -> Ex:
         """dataclasses.replace(obj, x=1) and point._replace(x=1)"""
@@ -382,7 +448,7 @@ class SpecialMixin(EmitterBase):
     def record_dict(self, cls: ClassInfo, record: Ex, name: str, value_ty: Type) -> str:
         """asdict(record): nested dataclasses become dicts, containers are copied."""
         pairs = []
-        for param, field in zip(cls.dataclass_fields, self._fields_of(cls, record)):
+        for param, field in zip(cls.stored_fields, self._fields_of(cls, record, cls.stored_fields)):
             if field.ty not in (INT, FLOAT, BOOL, STR):
                 field = Ex(f"{self.support('as_plain')}({field.code})", ANY)
             pairs.append(f'{{"{param.name}", {self.types.convert(field, value_ty).code}}}')
@@ -400,7 +466,7 @@ class SpecialMixin(EmitterBase):
 
     def _special_dataclass_astuple(self, node: ast.Call, call: CallInfo) -> Ex:
         cls, record = self._record(node, call)
-        fields = self._fields_of(cls, record)
+        fields = self._fields_of(cls, record, cls.stored_fields)
         if any(self._holds_records(f.ty) for f in fields):
             raise self.error("astuple() with nested dataclasses is not supported", node)
         return Ex(f"{self.types.cpp(self.ty(node))}{{{', '.join(f.code for f in fields)}}}",

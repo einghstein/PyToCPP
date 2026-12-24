@@ -16,7 +16,7 @@ inline const Int NOFLAG = 0, IGNORECASE = 2, MULTILINE = 8, DOTALL = 16, VERBOSE
 inline const Int I_ = 2;
 inline const Int I = 2, M = 8, S = 16, X = 64, A = 256;
 
-class PatternError : public Exception {
+class PatternError : public PYRT_BASE Exception {
  public:
   Str msg;
   Any pattern, pos, lineno, colno;
@@ -1145,6 +1145,7 @@ class Match : public Object {
   Str lastgroup() const;
 
   Str py_type_name() override { return "Match"; }
+  Ref<Object> py_copy(CopyMemo*) override { return Ref<Object>(this); }  // it cannot change
   std::string_view py_module() override { return "re"; }
   Str py_repr() override {
     const std::string whole = at(0).quoted().to_std();
@@ -1413,6 +1414,7 @@ class Pattern : public Object {
     return Object::py_call_method(name, args);
   }
   Str py_type_name() override { return "Pattern"; }
+  Ref<Object> py_copy(CopyMemo*) override { return Ref<Object>(this); }  // it cannot change
   std::string_view py_module() override { return "re"; }
   Str py_repr() override {
     const std::string whole = source_.quoted().to_std();

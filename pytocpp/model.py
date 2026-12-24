@@ -10,7 +10,7 @@ import ast
 from dataclasses import dataclass, field
 from typing import Any, Optional, Union
 
-from .types import Con, FuncT, InstT, Type, Var
+from .types import NONE, Con, FuncT, InstT, Type, Var
 
 
 @dataclass
@@ -41,6 +41,12 @@ class VarInfo:
     overridden: bool = False        # a subclass redefines it -> virtual accessor
     # field only: also a class attribute of the same name gives its first value
     init_from_classattr: Optional["VarInfo"] = None
+    # classattr only: `Sub.x = ...` gave the subclass an attribute of its own; until then
+    # it shows the value of this attribute of a base class
+    follows: Optional["VarInfo"] = None
+    # The C++ member is a py::Inherited<T>: it shows another attribute until it is assigned.
+    # Classattr: it follows one; field: the class attribute can change after the object exists
+    inherits: bool = False
     is_handler: bool = False        # `except E as name`: visible in the handler only
     is_comp: bool = False           # loop variable of a comprehension
 
@@ -105,12 +111,17 @@ class FuncInfo:
     wraps: Optional[ast.expr] = None     # argument of @functools.wraps
     cache_maxsize: Optional[ast.expr] = None
     falls_through: bool = True           # control can reach the end of the body
+    generated: bool = False              # the __init__ that @dataclass writes: no body
 
     @property
     def body(self) -> list[ast.stmt]:
         if isinstance(self.node, ast.Lambda):
             return [ast.copy_location(ast.Return(self.node.body), self.node.body)]
         return self.node.body
+
+
+VALUE_ENUMS = {"IntEnum": "int", "IntFlag": "int", "_IntMixinEnum": "int",
+               "StrEnum": "str", "_StrMixinEnum": "str"}
 
 
 @dataclass(eq=False)
@@ -129,6 +140,8 @@ class ClassInfo:
     is_dataclass: bool = False
     dataclass_opts: dict[str, bool] = field(default_factory=dict)  # frozen, order, eq...
     dataclass_fields: list[ParamInfo] = field(default_factory=list)  # with inherited ones
+    stored_fields: list[ParamInfo] = field(default_factory=list)  # the same in the order of
+    # the class body: keyword-only fields come last in the constructor alone
     is_enum: bool = False
     enum_members: list[tuple[str, ast.expr]] = field(default_factory=list)
     enum_value: Optional[Var] = None
@@ -160,14 +173,51 @@ class ClassInfo:
                 return c, "method", c.methods[name]
             if name in c.fields:
                 return c, "field", c.fields[name]
-            if name in c.class_attrs:
+            if name in c.class_attrs:                         # an instance's own value wins
+                home = next((b for b in self.mro if not b.is_stub and name in b.fields), None)
+                if home is not None:
+                    return home, "field", home.fields[name]
                 return c, "classattr", c.class_attrs[name]
         return None
+
+    @property
+    def several_bases(self) -> bool:
+        """Has it more than one C++ base class?"""
+        return not self.is_enum and sum(not (b.is_stub and b.is_object) for b in self.bases) > 1
 
     def find_method(self, name: str) -> Optional[FuncInfo]:
         for c in self.mro:
             if not c.is_stub and name in c.methods:
                 return c.methods[name]
+        return None
+
+    def own_constructor(self) -> Optional[FuncInfo]:
+        """The __init__ this class defines, or the one that @dataclass writes for it."""
+        if "__init__" in self.methods or not self.is_dataclass or not self.dataclass_opts.get("init", True):
+            return self.methods.get("__init__")
+        made: Optional[FuncInfo] = getattr(self, "_generated_init", None)
+        if made is None:
+            node = ast.FunctionDef("__init__", ast.arguments([], [], None, [], [], None, []), [], [], None)
+            made = FuncInfo("__init__", f"{self.qualname}.__init__", "__init__",
+                            ast.copy_location(node, self.node), self.module, "method", cls=self,
+                            ret=Var(NONE), generated=True)
+            self._generated_init = made
+        made.params = [p for p in self.dataclass_fields if p.init]
+        return made
+
+    def constructor(self) -> Optional[FuncInfo]:
+        """The __init__ that making an object calls; None for the runtime's own."""
+        for c in self.mro:
+            if not c.is_stub and (c.own_constructor() is not None or c.is_namedtuple):
+                return c.own_constructor()
+        return None
+
+    @property
+    def value_kind(self) -> Optional[str]:
+        """"int" or "str" for an enum class whose members are also ints or strs."""
+        for c in self.mro:
+            if c.is_stub and c.module == "enum" and c.name in VALUE_ENUMS:
+                return VALUE_ENUMS[c.name]
         return None
 
     def all_subclasses(self) -> list["ClassInfo"]:
@@ -214,7 +264,7 @@ class ClassInfo:
         """The least and most positional arguments the constructor takes; (1, 0) if it
         needs a keyword argument."""
         params = self.ctor_params()
-        required = [p for p in params if p.default is None and p.default_factory is None
+        required = [p for p in params if p.default is None
                     and p.kind in ("pos", "kwonly")]
         if any(p.kind == "kwonly" for p in required):
             return 1, 0
@@ -257,6 +307,13 @@ class Program:
     dynamic_attrs: set[str] = field(default_factory=set)     # names read/written on Any
     open_attrs: dict[ClassInfo, set[str]] = field(default_factory=dict)   # by getattr, setattr
     dynamic_methods: set[str] = field(default_factory=set)   # names called on Any
+    listed_classes: set[ClassInfo] = field(default_factory=set)   # vars(x) is used on their objects
+    class_reads: set[str] = field(default_factory=set)       # `type(x).name`
+    class_stores: dict[str, set[ClassInfo]] = field(default_factory=dict)  # `type(x).name = `
+
+    def has_value_enums(self, kind: str) -> bool:
+        """Is there an enum class whose members are also of type int or str?"""
+        return any(c.value_kind == kind for c in self.classes)
 
     def attrs_of(self, cls: ClassInfo) -> set[str]:
         """Names of attributes that objects of ``cls`` must offer at run time."""
@@ -292,6 +349,7 @@ class StubFunc:
     expands: Optional[str] = None        # @expands: source of an equivalent lambda
     expands_items: Optional[str] = None  # @expands_items: same, `$` = each argument
     spreads: Optional[tuple[str, str]] = None   # @spreads(callable, tuple of args)
+    shown: str = ""                 # @shown: what __name__ gives, when not the name
 
 
 @dataclass(eq=False)
@@ -407,6 +465,26 @@ class BoundArg:
     items: Optional[list[ast.expr]] = None  # vararg: positional items, may hold Starred
     kw_items: Optional[list[tuple[Optional[str], ast.expr]]] = None  # kwarg: None = **x
     target: Optional[Var] = None            # slot the value is converted to
+
+
+class StarItem(ast.expr):
+    """Item ``index`` of ``*source`` in a call of a runtime function with fixed parameters.
+
+    The first one evaluates the source and checks how many items there are.  With the index
+    REST it stands for a list of all items after the first.
+    """
+
+    REST = -1
+
+    def __init__(self, source: ast.expr, index: int, first: Optional["StarItem"], least: int,
+                 most: int, default: Optional[ast.expr], name: str) -> None:
+        super().__init__()
+        self._fields = ("source",) if first is None else ()
+        self.source, self.index, self.first = source, index, first or self
+        self.least, self.most, self.default, self.called = least, most, default, name
+        self.first.parts = getattr(self.first, "parts", 0) + 1    # items made from this source
+        self.kept, self.unused = "", 0                        # for codegen
+        ast.copy_location(self, source)
 
 
 @dataclass(eq=False)

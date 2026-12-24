@@ -124,10 +124,14 @@ class AssignMixin(EmitterBase):
         elif access in ("field", "classattr", "module") and isinstance(sym, VarInfo):
             cls = sym.owner
             if access == "field" and isinstance(cls, ClassInfo) and self._is_frozen(node):
-                self.out.line("py::throw_error<py::AttributeError>"
+                self.out.line("py::throw_error<py::FrozenInstanceError>"
                               f"(\"cannot assign to field '{node.attr}'\");")
                 return
-            place = self._x_Attribute(node, None)
+            if getattr(node, "of_class", False):
+                self.out.line(f"{self.member(node.value, sym.cpp_name + '_set')}"
+                              f"({self.types.convert(ex, sym.var).code});")
+                return
+            place = self.attribute_place(node)
             self.out.line(f"{place.code} = {self.types.convert(ex, sym.var).code};")
         elif access == "stubattr" and not isinstance(sym, (list, StubFunc)):
             place = self._x_Attribute(node, None)
@@ -136,6 +140,8 @@ class AssignMixin(EmitterBase):
             raise self.error(f"cannot assign to attribute '{node.attr}'", node)
 
     def _is_frozen(self, node: ast.Attribute) -> bool:
+        if getattr(node, "forced", False):
+            return False
         cls = self.user_class(self.ty(node.value)) if not getattr(node.value, "is_self", False) \
             else self.cls_of_self()
         return cls is not None and any(
@@ -404,15 +410,15 @@ class AssignMixin(EmitterBase):
 
     def _augment_attribute(self, node: ast.AugAssign, target: ast.Attribute, call) -> None:
         if target.access == "field" and self._is_frozen(target) or target.access in (
-                "property", "dynamic") or call is not None:
+                "property", "dynamic") or call is not None or getattr(target, "of_class", False):
             target = ast.copy_location(ast.Attribute(self._stable(target.value), target.attr,
                                                      target.ctx), target)
-            for name in ("access", "sym", "ty"):
+            for name in ("access", "sym", "ty", "of_class"):
                 setattr(target, name, getattr(node.target, name, None))
             old = self.expr(target)
             self.assign_to(target, self._combined(node, old, target, call), source=node.value)
             return
-        self._augment(node, self._x_Attribute(target, None), target, None)
+        self._augment(node, self.attribute_place(target, change=True), target, None)
 
     def _augment_item(self, node: ast.AugAssign, target: ast.Subscript, call) -> None:
         base = self.ty(target.value)

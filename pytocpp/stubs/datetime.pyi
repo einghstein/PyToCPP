@@ -9,6 +9,15 @@ MAXYEAR: int
 
 @ref
 class timedelta:
+    @staticmethod
+    @prop
+    def min() -> timedelta: ...
+    @staticmethod
+    @prop
+    def max() -> timedelta: ...
+    @staticmethod
+    @prop
+    def resolution() -> timedelta: ...
     @pure
     def __init__(self, days: float = 0, seconds: float = 0, microseconds: float = 0, milliseconds: float = 0, minutes: float = 0, hours: float = 0, weeks: float = 0) -> None: ...
     @prop
@@ -67,6 +76,15 @@ class timedelta:
 
 @ref
 class date:
+    @staticmethod
+    @prop
+    def min() -> date: ...
+    @staticmethod
+    @prop
+    def max() -> date: ...
+    @staticmethod
+    @prop
+    def resolution() -> timedelta: ...
     @pure
     def __init__(self, year: int, month: int, day: int) -> None: ...
     @staticmethod
@@ -110,6 +128,15 @@ class date:
 
 @ref
 class time:
+    @staticmethod
+    @prop
+    def min() -> time: ...
+    @staticmethod
+    @prop
+    def max() -> time: ...
+    @staticmethod
+    @prop
+    def resolution() -> timedelta: ...
     @pure
     def __init__(self, hour: int = 0, minute: int = 0, second: int = 0, microsecond: int = 0) -> None: ...
     @prop
@@ -127,6 +154,15 @@ class time:
 
 @ref
 class datetime(date):
+    @staticmethod
+    @prop
+    def min() -> datetime: ...
+    @staticmethod
+    @prop
+    def max() -> datetime: ...
+    @staticmethod
+    @prop
+    def resolution() -> timedelta: ...
     @pure
     def __init__(self, year: int, month: int, day: int, hour: int = 0, minute: int = 0, second: int = 0, microsecond: int = 0) -> None: ...
     @staticmethod

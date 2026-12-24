@@ -75,6 +75,9 @@ class timedelta : public Object {
     micros_ += static_cast<detail::Wide>(std::nearbyint(fraction));
     check();
   }
+  static DeltaRef min() { return from_micros(-detail::Wide(999'999'999) * detail::kDay); }
+  static DeltaRef max() { return from_micros(detail::Wide(1'000'000'000) * detail::kDay - 1); }
+  static DeltaRef resolution() { return from_micros(1); }
   static DeltaRef from_micros(detail::Wide micros) {
     DeltaRef d = make<timedelta>();
     d->micros_ = micros;
@@ -90,6 +93,7 @@ class timedelta : public Object {
   DeltaRef __abs__() const { return from_micros(micros_ < 0 ? -micros_ : micros_); }
 
   Str py_type_name() override { return "timedelta"; }
+  Ref<Object> py_copy(CopyMemo*) override { return Ref<Object>(this); }  // it cannot change
   std::string_view py_module() override { return "datetime"; }
   Str py_repr() override {
     std::string parts;
@@ -162,6 +166,9 @@ class date : public Object {
     month_ = detail::to_int(month, 1, 12, "month must be in 1..12");
     day_ = detail::to_int(day, 1, detail::days_in_month(year_, month_), "day is out of range for month");
   }
+  static DateRef min() { return make<date>(1, 1, 1); }
+  static DateRef max() { return make<date>(9999, 12, 31); }
+  static DeltaRef resolution() { return make<timedelta>(1.0); }
   static DateRef today();
   static DateRef fromtimestamp(double timestamp);
   static DateRef fromordinal(const Int& ordinal) {
@@ -195,6 +202,7 @@ class date : public Object {
   virtual std::int64_t micros_of_day() const { return 0; }
 
   Str py_type_name() override { return "date"; }
+  Ref<Object> py_copy(CopyMemo*) override { return Ref<Object>(this); }  // it cannot change
   std::string_view py_module() override { return "datetime"; }
   Str py_repr() override { return fmt("datetime.date({}, {}, {})", year_, month_, day_); }
   Str py_str() override { return date_text(); }
@@ -257,6 +265,9 @@ class date : public Object {
 // ---- time --------------------------------------------------------------------------------------
 class time : public Object {
  public:
+  static TimeRef min() { return make<time>(); }
+  static TimeRef max() { return make<time>(23, 59, 59, 999'999); }
+  static DeltaRef resolution() { return timedelta::resolution(); }
   explicit time(const Int& hour = 0, const Int& minute = 0, const Int& second = 0, const Int& microsecond = 0)
       : micros_(detail::clock_micros(hour, minute, second, microsecond)) {}
 
@@ -269,6 +280,7 @@ class time : public Object {
   Str strftime(const Str& format) const;
 
   Str py_type_name() override { return "time"; }
+  Ref<Object> py_copy(CopyMemo*) override { return Ref<Object>(this); }  // it cannot change
   std::string_view py_module() override { return "datetime"; }
   Str py_str() override { return isoformat(); }
   Str py_repr() override {
@@ -295,6 +307,9 @@ class datetime : public date {
            const Int& second = 0, const Int& microsecond = 0)
       : py::datetime::date(year, month, day), micros_(detail::clock_micros(hour, minute, second, microsecond)) {}
 
+  static DateTimeRef min() { return make<datetime>(1, 1, 1); }
+  static DateTimeRef max() { return make<datetime>(9999, 12, 31, 23, 59, 59, 999'999); }
+  static DeltaRef resolution() { return timedelta::resolution(); }
   static DateTimeRef from_position(detail::Wide micros) {
     const DateRef day = fromordinal_date(static_cast<std::int64_t>(detail::floor_div<detail::Wide>(micros, detail::kDay)));
     DateTimeRef d = make<datetime>(day->year(), day->month(), day->day());

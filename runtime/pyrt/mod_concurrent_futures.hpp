@@ -14,7 +14,7 @@ inline const Str ALL_COMPLETED = "ALL_COMPLETED";
 using TimeoutError = py::TimeoutError;
 
 #define X(name, base)                                                                \
-  class name : public base {                                                         \
+  class name : public PYRT_BASE base {                                                         \
    public:                                                                           \
     Str py_type_name() override { return #name; }                                    \
     std::string_view py_module() override { return "concurrent.futures._base"; }     \

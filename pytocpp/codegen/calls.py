@@ -24,6 +24,10 @@ _EAGER = frozenset("""list tuple set frozenset dict sorted sum min max join exte
 Counter union intersection difference issubset issuperset isdisjoint prod fsum mean median
 heapify nlargest nsmallest shuffle OrderedDict writelines""".split())
 _PRIM_ANN = {"int": INT, "float": FLOAT, "bool": BOOL, "str": STR, "Any": ANY}
+# What int(), list() and the others make without an argument is what they make of this.
+_EMPTY = {"int": "py::Int(0)", "float": "0.0", "bool": "false", "str": 'py::Str("")',
+          "dict": "py::Dict<py::Any, py::Any>::make()",
+          **dict.fromkeys(("list", "tuple", "set", "frozenset"), "py::List<py::Any>::make()")}
 
 
 def ann_name(ann: Optional[ast.expr]) -> str:
@@ -49,6 +53,8 @@ class CallMixin(EmitterBase):
                    node: ast.AST, always: bool = False) -> list[Part]:
         """Arguments for a user function; trailing defaults are left to C++."""
         args = list(args)
+        if func is not None and func.generated:               # as for making an object
+            func = None
         always = always or (func is not None and self._needs_all_args(func))
         while args and not always and self._omitted(args[-1]):
             if func is not None and args[-1].param.default is not None:
@@ -231,7 +237,7 @@ class CallMixin(EmitterBase):
         missing = self.missing_methods(cls)
         if missing:
             return self._abstract_instance(cls, missing, node)
-        init = cls.find_method("__init__")
+        init = cls.constructor()
         name = self.class_ref(cls)
         if call.args and any(not isinstance(a.param, ParamInfo) for a in call.args):
             parts = [(a.expr, lambda a=a: self.expr(a.expr)) for a in call.args if a.expr]
@@ -250,12 +256,15 @@ class CallMixin(EmitterBase):
         for arg in [*node.args, *(k.value for k in node.keywords)]:
             if not isinstance(arg, (ast.Constant, ast.Name)):
                 self.out.line(f"static_cast<void>({self.own(arg).code});")
+        return Ex(f"{self._no_instance(cls, missing, '')}()", InstT(cls))
+
+    def _no_instance(self, cls: ClassInfo, missing: list[str], params: str) -> str:
+        """The constructor of an abstract class as a C++ function."""
         names = ", ".join(f"'{m}'" for m in missing)
         text = (f"Can't instantiate abstract class {cls.name} without an implementation for "
                 f"abstract method{'s' if len(missing) > 1 else ''} {names}")
-        ty = InstT(cls)
-        return Ex(f"[]() -> {self.types.cpp(ty)} {{ "
-                  f"py::throw_error<py::TypeError>({string_literal(text)}); }}()", ty)
+        return (f"[]({params}) -> {self.types.cpp(InstT(cls))} {{ "
+                f"py::throw_error<py::TypeError>({string_literal(text)}); }}")
 
     def _call_enum_ctor(self, node: ast.Call, call: CallInfo) -> Ex:
         cls: ClassInfo = call.target
@@ -306,6 +315,12 @@ class CallMixin(EmitterBase):
         """Signature, C++ function and py::FuncMeta fields of a constructor that takes
         every parameter and knows its defaults."""
         params = cls.ctor_params()
+        missing = self.missing_methods(cls)
+        if missing:                                           # abstract: the arguments do not matter
+            rest = ("py::VTuple<py::Any>", "py::Dict<py::Str, py::Any>")
+            return (f"{self.types.cpp(InstT(cls))}({', '.join(rest)})",
+                    self._no_instance(cls, missing, ", ".join(rest)),
+                    f'.name = "{name}", .varargs = true, .kwargs = true')
         kinds = [p.kind for p in params]
         if set(kinds) - {"pos", "kwonly"} or kinds != sorted(kinds, reverse=True):
             return None
@@ -477,6 +492,8 @@ class CallMixin(EmitterBase):
             return Ex(f"py::List<{elem}>::make()" if elem else "py::VTuple<py::Any>::make()", ANY)
         if isinstance(default, ast.Constant):
             from .literals import constant
+            if default.value == b"":
+                return Ex("py::bytes_()", ANY)
             ex = constant(default.value)
             if ex is not None:
                 return ex
@@ -501,7 +518,11 @@ class CallMixin(EmitterBase):
         if name in _PRIM_ANN:
             return self.value(node, _PRIM_ANN[name])
         if name in ("Iterable", "Mapping", "Iterator") or isinstance(ann, ast.BinOp):
-            return self._deduced(self.own(node))
+            ex = self._deduced(self.own(node))
+            kind = ex.ty.cls.value_kind if isinstance(ex.ty, InstT) and not ex.ty.cls.is_stub else None
+            if kind and any(isinstance(n, ast.Name) and n.id == kind for n in ast.walk(ann)):
+                return self.types.convert(ex, _PRIM_ANN[kind])          # `int | None`: an IntEnum member
+            return ex
         if wanted is None:
             return self.own(node)
         ex = self.expr(node, wanted)
@@ -516,8 +537,8 @@ class CallMixin(EmitterBase):
 
     def _with_defaults(self, ex: Ex, wanted: Optional[Type]) -> Ex:
         """A bare C++ function loses its default arguments: wrap it when they are needed."""
-        if not ex.raw or ".defaults" not in (ex.meta or ""):
-            return ex
+        if not ex.raw or ".defaults" not in (ex.meta or "") or '.params = {""}' in ex.meta:
+            return ex                                         # nobody here calls str() without one
         if not isinstance(wanted, FuncT):
             return self.types.convert(ex, ANY, explicit=True)
         count = len(wanted.params)
@@ -552,14 +573,16 @@ class CallMixin(EmitterBase):
         name = stub.cpp
         if call.star:
             head, angle, rest = name.partition("<")
-            name = f"{head}_star{angle}{rest}"
+            name = f"{head.rstrip('_')}_star{angle}{rest}"
         for var, ty in call.type_args.items():
             name = name.replace(f"{{{var}}}", self.types.slot(ty))
         return name
 
     def stub_result(self, code: str, node: ast.Call) -> Ex:
         ty = self.ty(node)
-        return Ex(code, ty, void=ty is NONE)
+        target = getattr(node.call, "target", None)           # partial() makes a C++ lambda
+        raw = getattr(target, "name", "") == "partial" and isinstance(ty, FuncT)
+        return Ex(code, ty, void=ty is NONE, raw=raw)
 
     def _call_stub_func(self, node: ast.Call, call: CallInfo) -> Ex:
         stub: StubFunc = call.target
@@ -583,6 +606,8 @@ class CallMixin(EmitterBase):
 
     def _call_stub_method(self, node: ast.Call, call: CallInfo) -> Ex:
         stub: StubFunc = call.target
+        if stub.name == "__init__" and stub.cls.is_object:
+            return Ex("py::None", NONE)         # object.__init__(self) does nothing
         if stub.name == "format" and node.keywords and self.ty(call.recv) is STR:
             return self._format_with_names(node, call)
         parts = self.stub_parts(stub, call, node)
@@ -597,8 +622,18 @@ class CallMixin(EmitterBase):
             args = ", ".join(a.code for a in self.operands([recv, *parts]))
             return self.stub_result(f"{self.stub_name(stub, call)}({args})", node)
         base = self.ty(call.recv)
+        enum_kind = base.cls.value_kind if isinstance(base, InstT) and not base.cls.is_stub else None
+        if stub.cls is not None and (base is ANY or enum_kind == stub.cls.name):   # set.union(x, y)
+            base = self.boxed_type(stub.cls, node)
+            subject = self.temp(self.types.convert(self.expr(call.recv), base, explicit=True))
+            args = ", ".join(a.code for a in self.operands(parts))
+            arrow = "->" if self._is_ref(base) else "."
+            return self.stub_result(f"{subject.code}{arrow}{self.stub_name(stub, call)}({args})", node)
         arrow = "->" if self._is_ref(base) else "."
         name = self.stub_name(stub, call)
+        named = getattr(getattr(node.func, "value", None), "sym", None)
+        if isinstance(named, StubClass) and named.is_ref and isinstance(base, InstT):
+            name = f"{named.cpp}::{name}"       # Exception.__init__(self, ...): not our own
 
         def target() -> Ex:
             if self.is_self(call.recv):
@@ -643,6 +678,8 @@ class CallMixin(EmitterBase):
         if stub is not None and "::" in stub.cpp:
             return Ex(f"{self.stub_name(stub, call)}({code})", ty)
         name = self.types.cpp(ty)
+        if cls.name == "OSError" and len(args) > 1:
+            return Ex(f"py::make_os_error({code})", ty)
         if cls.is_ref:
             return Ex(f"py::make<{name.removeprefix('py::Ref<').removesuffix('>')}>({code})", ty)
         return Ex(f"{name}::make({code})", ty)
@@ -689,8 +726,8 @@ class CallMixin(EmitterBase):
         if func.wraps is None or not self.gen.function_names:
             return f'"{func.qualname if func.kind != "lambda" else "<lambda>"}"'
         wrapped = getattr(func.wraps, "sym", None)          # @functools.wraps(wrapped)
-        if isinstance(wrapped, FuncInfo):
-            return f'"{wrapped.qualname}"'
+        if isinstance(wrapped, FuncInfo):                     # it may have taken another's name too
+            return self._meta_name(wrapped)
         ex = self.own(func.wraps)
         name = f"{ex.code}.qualname()" if isinstance(ex.ty, FuncT) else \
             f'py::str({self.types.convert(ex, ANY, explicit=True).code}.getattr("__qualname__"))'
@@ -718,6 +755,13 @@ class CallMixin(EmitterBase):
 
     def class_value(self, cls, node: ast.expr, want: Optional[Type]) -> Ex:
         """A class used as a function that makes instances."""
+        if cls.is_exception and not isinstance(want, FuncT) and not isinstance(self.ty(node), FuncT) \
+                and self._takes_anything(cls):
+            name = cls.cpp if cls.is_stub else self.class_ref(cls)
+            many = FuncT((Var(Con(self.gen.registry.cls("tuple"), (Var(ANY),))),), Var(ANY))
+            return Ex(f"[](py::VTuple<py::Any> xs) {{ return py::make_star<{name}>(xs); }}", many,
+                      raw=True, meta=f'{{.name = "{getattr(cls, "qualname", cls.name)}", .varargs = true'
+                                     f"{self._class_tag(cls, node)}}}")
         if isinstance(cls, StubClass):
             return self._stub_class_value(cls, node, want)
         ty = self.ty(node)
@@ -726,7 +770,9 @@ class CallMixin(EmitterBase):
         if ty is not None and isinstance(want, FuncT) and ty.least <= len(want.params) < len(ty.params):
             ty = FuncT(ty.params[:len(want.params)], ty.ret, least=ty.least)
         boxed = ""
-        optional = ty is not None and cls.ctor_arity()[0] < len(cls.ctor_params())
+        named = cls.ctor_params()
+        least = cls.ctor_arity()[0]
+        optional = ty is not None and (least < len(named) or len(ty.params) < len(named))
         if not cls.is_enum and (ty is None or optional):
             parts = self._whole_constructor(cls, cls.name)
             if parts is not None:
@@ -739,16 +785,42 @@ class CallMixin(EmitterBase):
                              "does not take plain positional parameters", node,
                              "wrap it in a lambda")
         params = [(f"{self.types.slot(p)}", cpp_ident(info.name))
-                  for p, info in zip(ty.params, cls.ctor_params())]
+                  for p, info in zip(ty.params, named)]
         head = ", ".join(f"{t} {n}" for t, n in params)
         code = f"[]({head}) {{ return py::make<{self.class_ref(cls)}>(" \
                f"{', '.join(n for _, n in params)}); }}"
+        if len(params) < least:                               # kept with classes that take fewer
+            text = string_literal(self._missing(cls, [i.name for i in named[len(params):least]]))
+            code = f"[]({', '.join(t for t, _ in params)}) -> {self.types.ret(ty.ret)} " \
+                   f"{{ py::raise(py::make<py::TypeError>({text})); }}"
+        missing = self.missing_methods(cls)
+        if missing:
+            code = self._no_instance(cls, missing, ", ".join(t for t, _ in params))
         names = ", ".join(f'"{info.name}"' for info in cls.ctor_params())
-        meta = f'{{.name = "{cls.name}"' + (f", .params = {{{names}}}" if names else "")
+        meta = f'{{.name = "{cls.qualname}"' + (f", .params = {{{names}}}" if names else "")
         meta += self._class_tag(cls, node)
         if boxed:
             meta += f", .whole = {boxed}"
         return Ex(code, ty, raw=True, meta=meta + "}", boxed=boxed)
+
+    @staticmethod
+    def _missing(cls: ClassInfo, names: list[str]) -> str:
+        """CPython's message for a constructor called without these arguments."""
+        method = "__new__" if cls.is_namedtuple else "__init__"
+        *others, last = [repr(n) for n in names]
+        listed = last if not others else f"{others[0]} and {last}" if len(others) == 1 \
+            else f"{', '.join(others)}, and {last}"
+        return f"{cls.qualname}.{method}() missing {len(names)} required positional " \
+               f"argument{'s' if others else ''}: {listed}"
+
+    def _takes_anything(self, cls) -> bool:
+        """Is the constructor of this exception class BaseException's?"""
+        for c in cls.mro:
+            if not c.is_stub and ("__init__" in c.methods or self._generated_init(c)):
+                return False
+            if c.is_stub and "__init__" in c.methods:
+                return c.name == "BaseException"
+        return False
 
     def _class_tag(self, cls, node: ast.expr) -> str:
         """The part of a py::FuncMeta that makes a function a class."""
@@ -767,7 +839,7 @@ class CallMixin(EmitterBase):
             make = converters[cls.name]
         elif isinstance(result, Con) and not result.cls.is_ref:
             make = f"{self.types.cpp(result)}::make"
-        elif cls.is_ref and not cls.type_params:
+        elif cls.is_ref and not cls.type_params and not cls.is_object:
             make = f"py::make<{cls.cpp}>"
         elif cls.name in ("list", "tuple", "dict", "set", "frozenset"):
             make = f"{self._boxed_name(cls, node)}::make"
@@ -782,8 +854,15 @@ class CallMixin(EmitterBase):
         if isinstance(ty, FuncT):
             names = [f"x{i + 1}" if count > 1 else "x" for i in range(count)]
             head = ", ".join(f"{self.types.slot(p)} {n}" for p, n in zip(ty.params, names))
+            init = cls.methods.get("__init__") or []
+            if make.startswith("py::make") and len(init) == 1:            # date takes ints, not Any
+                kinds = [_PRIM_ANN.get(ann_name(p.ann)) for p in init[0].params if p.kind == "pos"]
+                names = [self.types.convert(Ex(n, slot(p)), kind or slot(p)).code
+                         for n, p, kind in zip(names, ty.params, [*kinds, *[None] * count])]
+            empty = _EMPTY.get(cls.name) if count == 1 and type_of(ty.params[0]) is ANY else None
+            alone = f', .params = {{""}}, .defaults = {{{empty}}}' if empty else ""         # int()
             return Ex(f"[]({head}) {{ return {make}({', '.join(names)}); }}", ty, raw=True,
-                      meta=f'{{.name = "{cls.name}"{self._class_tag(cls, node)}}}')
+                      meta=f'{{.name = "{cls.name}"{alone}{self._class_tag(cls, node)}}}')
         return Ex(f"[](const auto& x) {{ return {make}(x); }}", ty, raw=True)
 
     def stub_value(self, stubs: list[StubFunc], node: ast.expr, want: Optional[Type]) -> Ex:
@@ -793,7 +872,7 @@ class CallMixin(EmitterBase):
         if "{" in name:
             raise self.error(f"'{stubs[0].name}' cannot be used as a value", node,
                              "wrap it in a lambda")
-        meta = f'{{.name = "{stubs[0].name}"}}'
+        meta = f'{{.name = "{stubs[0].shown}"}}'
         many = FuncT((Var(Con(self.gen.registry.cls("tuple"), (Var(ANY),))),), Var(ANY))
         if not isinstance(want, FuncT) and len(stubs) == 1 and stubs[0].params \
                 and stubs[0].params[0].kind == "vararg":
@@ -813,8 +892,23 @@ class CallMixin(EmitterBase):
             head = ", ".join(f"{self.types.slot(p)} {n}" for p, n in zip(ty.params, names))
             body = f"{name}({', '.join(names)})"
             back = "" if type_of(ty.ret) is NONE else "return "
+            if len(stubs) == 1:
+                meta = self._stub_meta(stubs[0], len(ty.params))
             return Ex(f"[]({head}) {{ {back}{body}; }}", ty, raw=True, meta=meta)
         return Ex(f"[](const auto&... x) {{ return {name}(x...); }}", ty, raw=True, meta=meta)
+
+    def _stub_meta(self, stub: StubFunc, count: int) -> str:
+        """The names and defaults of the first parameters, for dynamic callers."""
+        params = [p for p in stub.params if p.kind == "pos"][:count]
+        meta = f'{{.name = "{stub.shown}"'
+        if len(params) < count or not params or any(c in params[-1].name for c in "_0123456789"):
+            return meta + "}"
+        meta += f", .params = {{{', '.join(f'"{p.name}"' for p in params)}}}"
+        given = [p for p in params if isinstance(p.default, ast.Constant)]
+        if given and given == params[-len(given):]:
+            defaults = [self._stub_default(p, CallInfo("stub_func", stub)).code for p in given]
+            meta += f", .defaults = {{{', '.join(f'py::Any({d})' for d in defaults)}}}"
+        return meta + "}"
 
     def _attr_method(self, node: ast.Attribute, want: Optional[Type]) -> Ex:
         """A bound method as a value (or Class.method, unbound)."""
@@ -874,8 +968,21 @@ class CallMixin(EmitterBase):
         back = "" if void else "return "
         if unbound:
             cls: StubClass = node.value.sym
-            return Ex(f"[](const {cls.cpp if not cls.type_params else 'auto'}& x) "
-                      f"{{ {back}x.{stub.cpp}(); }}", ty, raw=True)
+            meta = f'{{.name = "{stub.name}"}}'
+            if not isinstance(ty, FuncT) or not ty.params:
+                return Ex(f"[](const {cls.cpp if not cls.type_params else 'auto'}& x) "
+                          f"{{ {back}x.{stub.cpp}(); }}", ty, raw=True, meta=meta)
+            kinds = [self.types.slot(p) for p in ty.params]
+            names = ["x"] + [f"x{i + 2}" for i in range(len(kinds) - 1)]
+            call = f"x{'->' if self._is_ref(ty.params[0]) else '.'}{stub.cpp}("
+            if type_of(ty.params[0]) is ANY:
+                call = f'x.call_method("{stub.name}"' + (", " if names[1:] else "") \
+                    if cls.type_params else f"py::cast<{cls.cpp}>(x).{stub.cpp}("
+            simple = (INT, BOOL, FLOAT)
+            head = ", ".join(f"{k} {n}" if type_of(p) in simple else f"const {k}& {n}"
+                             for k, n, p in zip(kinds, names, ty.params))
+            return Ex(f"[]({head}) {{ {back}{call}{', '.join(names[1:])}); }}", ty, raw=True,
+                      meta=meta)
         recv = self.names.fresh("obj")
         arrow = "->" if self._is_ref(self.ty(node.value)) else "."
         if isinstance(ty, FuncT):

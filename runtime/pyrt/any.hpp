@@ -219,9 +219,14 @@ std::string type_name_std(const Any& x);
 [[noreturn]] void throw_expected(std::string_view expected, const Any& got);  // "expected int, got str"
 
 Any binop(BinOp op, const Any& a, const Any& b);     // a OP b
+[[noreturn]] void refuse(BinOp op, const Any& a, const Any& b, bool in_place = false);  // TypeError: neither can do it
 void inplace_binop(BinOp op, Any& a, const Any& b);  // a OP= b
 Any unary(UnaryOp op, const Any& a);
 const char* binop_symbol(BinOp op);
 Int to_index(const Any& x);  // an int where Python needs __index__
+
+namespace detail {
+inline Any enum_plain(const Any& x);  // enum.hpp: the value of an IntEnum or StrEnum member, else x
+}
 
 }  // namespace py

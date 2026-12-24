@@ -77,6 +77,8 @@ than Python. `--types` shows where that happens. Common causes:
 - **`setattr` with a variable name** and a dynamic value makes the fields it can reach
   dynamic. With a value of a known type it costs nothing. A fixed list of names, as in
   `for name in ("hp", "xp")`, limits it to those fields.
+- **`getattr` with a variable name** makes every attribute it can reach dynamic. A name with a
+  fixed start or end, as in `getattr(self, f"visit_{kind}")`, reaches only those that fit.
 - **Ints and floats** mixed in one variable.
 - **Exceptions** cost about 4 times as much as in Python (1.7 against 0.4 microseconds each),
   so avoid them in inner loops. Leaving a generator early while it is inside `try` or `with`
@@ -95,17 +97,20 @@ than Python. `--types` shows where that happens. Common causes:
 - **Language:** functions, closures, decorators (on functions and methods), generators, comprehensions, `match`,
   exceptions with `finally`, `with`, f-strings, slicing, unpacking, `*args`/`**kwargs`
 - **Classes:** inheritance (also multiple), properties, operator overloading,
-  dataclasses, enums, named tuples, abstract classes, iterators, context managers
+  dataclasses, enums (also `class Kind(str, Enum)`), named tuples, abstract classes,
+  iterators, context managers, private `__names`, `functools.singledispatch`
 - **Projects** of several modules and packages
 - **Bytes:** `bytes` and `bytearray` with all their methods, `encode` and `decode`,
   `int.from_bytes` and `to_bytes`, `b"%d"` formatting, `__bytes__` in your own classes
 - **Files:** `open()` in every text and binary mode, `with`, reading line by line, `seek`,
-  `print(..., file=f)`, `read_bytes()`, `sys.stdin.buffer` and `sys.stdout.buffer`.
+  `print(..., file=f)` (`f` can be an object of your own with a `write` method),
+  `read_bytes()`, `sys.stdin.buffer` and `sys.stdout.buffer`, `io.StringIO` and `io.BytesIO`.
   Text files are in UTF-8 (with or without a byte order mark), ASCII or Latin-1
-- **Library:** `bisect collections copy csv datetime enum fractions functools heapq
-  itertools json math operator os pathlib queue random re statistics string sys threading
-  time` and `concurrent.futures`, each with its commonly used functions. Seeded `random`
-  gives the same numbers as Python.
+- **Library:** `base64 binascii bisect collections copy csv datetime enum fractions functools
+  hashlib heapq hmac io itertools json math operator os pathlib queue random re statistics
+  string struct sys textwrap threading time` and `concurrent.futures`, each with its commonly
+  used functions, and `html.escape`, `zlib.crc32` and `zlib.adler32`. Seeded `random` gives
+  the same numbers as Python.
 
 ## Limitations
 
@@ -113,14 +118,17 @@ than Python. `--types` shows where that happens. Common causes:
 
 - `async`/`await`, `eval`, `exec`, metaclasses, changing classes at run time
 - complex numbers, `memoryview`, and `re` on bytes (decode them to a string first)
-- `__new__`, `__getattr__`, `__del__`, `__init_subclass__`, descriptors, deleting attributes,
-  `vars()` and `__dict__`
+- `__new__`, `__getattr__`, `__del__`, `__init_subclass__`, descriptors, deleting attributes
+- `vars(x)` and `x.__dict__` where the dictionary is kept or changed instead of read at once, or
+  where the order of the attributes is not certain, for example because `__init__` sets one
+  of them only in some cases
 - classes based on `list`, `dict`, `bytes` or another built-in type (exceptions are fine)
 - your own decorators on methods in four cases: together with `@classmethod`; above `@property`
   or `@staticmethod` (below them they work); in a class that is inside a function or another
   class; and when the decorator is itself a class
-- a class attribute that is both changed on the class later and set on instances
-- an exception class with two exception parents; two unrelated parents that set the same field
+- two unrelated parents that set the same field
+- enums with several bases, except `(str, Enum)` and `(int, Enum)`; `auto()` in `(str, Enum)`
+- `id()` of a function or class; attributes of your own on a function (`f.calls = 0`)
 - NumPy, pandas and other compiled libraries, and standard modules not listed above
 
 **Behaves differently from Python**

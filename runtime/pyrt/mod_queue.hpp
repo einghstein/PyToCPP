@@ -6,17 +6,17 @@
 
 namespace py::queue {
 
-class Empty : public Exception {
+class Empty : public PYRT_BASE Exception {
  public:
   Str py_type_name() override { return "Empty"; }
   std::string_view py_module() override { return "_queue"; }
 };
-class Full : public Exception {
+class Full : public PYRT_BASE Exception {
  public:
   Str py_type_name() override { return "Full"; }
   std::string_view py_module() override { return "queue"; }
 };
-class ShutDown : public Exception {
+class ShutDown : public PYRT_BASE Exception {
  public:
   Str py_type_name() override { return "ShutDown"; }
   std::string_view py_module() override { return "queue"; }

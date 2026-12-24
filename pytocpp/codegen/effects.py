@@ -82,7 +82,7 @@ class EffectAnalysis:
         return found
 
     def _is_quiet(self, func: FuncInfo) -> bool:
-        if func.is_generator or func.cache or func.decorated_as is not None \
+        if func.is_generator or func.cache or func.generated or func.decorated_as is not None \
                 or isinstance(func.node, ast.Lambda):
             return False
         if func.is_overridden and func.cls is not None and func.name != "__init__":
@@ -163,7 +163,7 @@ class EffectAnalysis:
         if isinstance(sym, PropertyInfo):
             return out | self._func(sym.getter)
         if isinstance(sym, VarInfo) and sym.kind == "field":
-            fixed = sym not in self.mutable and sym.name not in self.dynamic
+            fixed = sym not in self.mutable and sym.name not in self.dynamic and not sym.inherits
             return out if fixed else out | READS
         if isinstance(sym, VarInfo) and sym.assign_count <= 1:
             return out
@@ -182,8 +182,14 @@ class EffectAnalysis:
             out |= self.of(call.recv)
         target = call.target
         if call.kind == "ctor":
-            init = target.find_method("__init__")
-            return out | (self._func(init) if init is not None else READS)
+            init = target.constructor()
+            if init is None or init.generated:                # @dataclass: defaults, __post_init__()
+                parts = [self.of(p.default) for p in target.ctor_params() if p.default_factory]
+                after = target.find_method("__post_init__") if init is not None else None
+                for part in parts:
+                    out |= part
+                return out | (self._func(after) if after is not None else READS)
+            return out | self._func(init)
         if isinstance(target, FuncInfo):
             return out | self._func(target)
         stub = target if isinstance(target, StubFunc) else call.stub

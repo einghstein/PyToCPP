@@ -8,7 +8,10 @@ namespace py {
 
 namespace detail {
 
-inline std::string type_of(Object& o) { return o.py_type_name().to_std(); }
+// The name in error messages: CPython says 'datetime.date', but only 'Fraction'.
+inline std::string type_of(Object& o) {
+  return (o.py_module() == "datetime" ? "datetime." : "") + o.py_type_name().to_std();
+}
 [[noreturn]] PYRT_COLD inline void no_support(Object& o, std::string_view what) {
   throw_type_error("'" + type_of(o) + "' object " + std::string(what));
 }
@@ -42,11 +45,13 @@ PYRT_COLD inline bool reflect(Object& self, const Any& other, const char* symbol
 
 }  // namespace detail
 
+inline bool Object::py_var(std::size_t, Str&, Any&) { throw_type_error("vars() argument must have __dict__ attribute"); }
+inline Str Object::py_type_qualname() { return py_type_name(); }
 inline Str Object::py_repr() {
   char address[32];
   std::snprintf(address, sizeof address, "0x%012llx",
                 static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(this)));
-  return "<" + std::string(py_module()) + "." + detail::type_of(*this) + " object at " + address + ">";
+  return "<" + std::string(py_module()) + "." + py_type_qualname().to_std() + " object at " + address + ">";
 }
 inline Str Object::py_str() { return py_repr(); }
 inline Str Object::py_format(const Str& spec) {

@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from ..errors import TranslateError
-from ..model import ClassInfo, FuncInfo, ModuleInfo, Special, StubFunc, StubModule, VarInfo
+from ..model import ClassInfo, FuncInfo, ModuleInfo, Special, StubClass, StubFunc, StubModule, VarInfo
 from ..names import cpp_ident
 from ..types import Var
 from .classes import classify_function
@@ -204,6 +204,14 @@ class Resolver(ast.NodeTransformer):
     def visit_Attribute(self, node: ast.Attribute) -> ast.expr:
         symbol = self.lookup.static(node, self.scope) if isinstance(node.ctx, ast.Load) else None
         owner = self.lookup.static(node.value, self.scope)
+        if node.attr in ("__name__", "__qualname__"):
+            while isinstance(owner, FuncInfo) and isinstance(owner.wraps, ast.Name):
+                wrapped = self.lookup.find(owner.wraps.id, self.scope)
+                if wrapped is not self.lookup.find(owner.wraps.id, owner.scope.parent):  # type: ignore
+                    raise TranslateError(f"'{owner.name}.{node.attr}' is not supported here: '{owner.wraps.id}' "
+                                         "means something else in this function", node, self.scope.module.path)
+                node.value = ast.copy_location(ast.Name(owner.wraps.id, ast.Load()), node.value)
+                owner = wrapped                               # @wraps(f) gave it the name of f
         if isinstance(owner, list) and owner[0].cls is None:  # itertools.chain.from_iterable
             module = self.lookup.registry.module(owner[0].module.name)
             joined = f"{owner[0].name}_{node.attr}"
@@ -227,6 +235,10 @@ class Resolver(ast.NodeTransformer):
     def visit_Call(self, node: ast.Call) -> ast.expr:
         callee = self.lookup.static(node.func, self.scope)
         name = getattr(node.func, "id", None) or getattr(node.func, "attr", "")
+        if name == "partial" and isinstance(callee, list) and callee[0].module.name == "functools":
+            made = self._partial(node)
+            if made is not None:
+                return self.visit(made)
         if isinstance(callee, list) and callee[0].expands and not node.keywords and not any(
                 isinstance(a, ast.Starred) for a in node.args):
             node.func = self._expand(callee[0], node.func)
@@ -249,6 +261,62 @@ class Resolver(ast.NodeTransformer):
                                               for a in node.args):
             return self._expand_items(callee[0], node)
         return node
+
+    def _partial(self, node: ast.Call) -> Optional[ast.Lambda]:
+        """`partial(int, base=2)` is `lambda x: int(x, base=2)`: a function of the library may
+        take its arguments in several ways, so the call has to be written out."""
+        if not node.args or any(isinstance(a, ast.Starred) for a in node.args) \
+                or any(k.arg is None for k in node.keywords):
+            return None
+        target = self.lookup.static(node.args[0], self.scope)
+        given, names = node.args[1:], {k.arg for k in node.keywords}
+        values = [*given, *(k.value for k in node.keywords)]
+        if not all(self._never_changes(a) for a in values):
+            return None
+        missing: list[str] = []
+        star = False
+        if isinstance(target, StubClass):
+            target = target.methods.get("__init__") or []
+        if isinstance(target, list) and target and target[0].module.name != "operator":
+            fits = [f for f in target if names <= {p.name for p in f.params}]
+            if not fits:
+                return None
+            star = any(p.kind == "vararg" for f in fits for p in f.params)
+            missing = min(([p.name for p in f.params if p.kind == "pos" and p.default is None
+                            and p.name not in names][len(given):] for f in fits), key=len)
+        elif not isinstance(target, Special) or target.name not in ("print", "max", "min"):
+            return None
+        if getattr(target, "name", "") == "print":
+            star = True
+        elif getattr(node.args[0], "id", "") in ("max", "min"):
+            star, missing = False, ["x"]
+        if star:
+            missing = ["rest"]
+        if {n.id for v in values for n in ast.walk(v) if isinstance(n, ast.Name)} & set(missing):
+            return None
+        rest: list[ast.expr] = [ast.Name(name, ast.Load()) for name in missing]
+        if star:
+            rest = [ast.Starred(rest[0], ast.Load())]
+        made = ast.parse(f"lambda {'*rest' if star else ', '.join(missing)}: 0", mode="eval").body
+        made.body = ast.Call(node.args[0], [*given, *rest], node.keywords)   # type: ignore[attr-defined]
+        for n in ast.walk(made):
+            if not hasattr(n, "lineno") or n.lineno == 1 or n in (made, *rest):
+                ast.copy_location(n, node)
+        return ast.fix_missing_locations(made)                # type: ignore[return-value]
+
+    def _never_changes(self, node: ast.expr) -> bool:
+        """Is this the same value now and whenever the function runs?"""
+        if is_constant(node):
+            return True
+        if isinstance(node, ast.Lambda):
+            return not node.args.defaults and not node.args.kw_defaults
+        if isinstance(node, ast.Call):                        # itemgetter(1)
+            made = self.lookup.static(node.func, self.scope)
+            return isinstance(made, list) and bool(made[0].expands_items) and not node.keywords \
+                and all(is_constant(a) for a in node.args)
+        symbol = self.lookup.static(node, self.scope)
+        return isinstance(symbol, (ClassInfo, StubClass, FuncInfo, list)) or isinstance(symbol, VarInfo) \
+            and symbol.kind == "param" and symbol.assign_count == 1
 
     def _argument(self, node: ast.expr, eager: bool) -> ast.expr:
         if isinstance(node, ast.Lambda):

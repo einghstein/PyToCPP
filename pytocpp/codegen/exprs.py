@@ -2,16 +2,17 @@
 from __future__ import annotations
 
 import ast
+import sys
 from typing import Callable, Optional
 
-from ..model import (ClassInfo, FuncInfo, ModuleInfo, PropertyInfo, Special, StubClass, StubFunc, StubValue,
+from ..model import (ClassInfo, FuncInfo, ModuleInfo, PropertyInfo, Special, StarItem, StubClass, StubFunc, StubValue,
                      VarInfo)
 from ..names import cpp_ident
 from ..types import (ANY, BOOL, FLOAT, INT, NONE, STR, ClassT, Con, FuncT, InstT, TupleT, Type,
-                     TypeLike, Var, type_of)
+                     TypeLike, Var)
 from .analysis import yields
 from .base import EmitterBase
-from .context import class_has_member, runtime_functions
+from .context import class_has_member
 from .cpptypes import slot
 from .literals import constant, string_literal
 from .writer import (P_ADD, P_AND, P_ASSIGN, P_COND, P_EQ, P_MUL, P_OR, P_PRIMARY, P_REL,
@@ -88,17 +89,13 @@ class ExpressionMixin(EmitterBase):
 
     def _x_Name(self, node: ast.Name, want: Optional[Type]) -> Ex:
         if getattr(node, "is_self", False):
+            if node.method.kind == "classmethod":             # cls: every class has its own copy
+                return self.symbol(self.cls or node.method.cls, node, want)
             return self.self_value(node)
         return self.symbol(node.sym, node, want)
 
     def self_value(self, node: ast.expr) -> Ex:
-        if self.cls is None and self.self_expr == "this":
-            raise self.error("the class itself cannot be used as a value here", node)
         ty = self.ty(node)
-        if isinstance(ty, ClassT):
-            if not ty.cls.is_enum:
-                raise self.error("the class itself cannot be used as a value here", node)
-            return self.enum_members(ty.cls, node)
         if self.self_expr != "this":
             return Ex(self.self_expr, ty)
         return Ex("py::self(this)", ty)
@@ -142,7 +139,7 @@ class ExpressionMixin(EmitterBase):
 
     def global_name(self, owner: ModuleInfo, name: str, adl: bool = False) -> str:
         """A module-level name, qualified when something would hide it."""
-        hidden = class_has_member(self.cls, name) or (adl and name in runtime_functions())
+        hidden = class_has_member(self.cls, name) or (adl and name in self.gen.runtime_names)
         return self.gen.qualify(owner.cpp_namespace, name, self.module.cpp_namespace, hidden)
 
     def place(self, info: VarInfo) -> Ex:
@@ -318,6 +315,8 @@ class ExpressionMixin(EmitterBase):
         name = _FUNCS[type(op)]
         if isinstance(op, ast.Pow) and ty is INT:
             name = "ipow"
+            left, right = (self.types.convert(e, INT) if isinstance(e.ty, InstT) else e   # an IntEnum member
+                           for e in (left, right))
         if left.raw and right.raw:
             left = self.types.convert(left, left.ty, explicit=True)
         return self._typed_result(Ex(f"py::{name}({left.code}, {right.code})", ty), (left, right))
@@ -391,7 +390,7 @@ class ExpressionMixin(EmitterBase):
                 return typed
             return self._identity(op, left, right, done)
         if isinstance(op, (ast.In, ast.NotIn)):
-            ex = self._membership(left, right, call, node, done)
+            ex = self._type_among(left, right) or self._membership(left, right, call, node, done)
             return self.negate(ex) if isinstance(op, ast.NotIn) else ex
         sign, name, prec = _COMPARE[type(op)]
         if call is not None and prec == P_REL and done is None:
@@ -593,10 +592,11 @@ class ExpressionMixin(EmitterBase):
                 raise self.error("tuple index out of range", node)
             tup = self.own(node.value)
             return Ex(f"py::get<{index % size}>({tup.code})", slot(base.elems[index]))
+        either = getattr(node, "dynamic", False) and base not in (ANY, NONE)   # a number or a slice
         parts = [(node.value, lambda: self.own(node.value)),
-                 (node.slice, lambda: self._index(node.slice, base))]
+                 (node.slice, lambda: self.value(node.slice, ANY) if either else self._index(node.slice, base))]
         target, key = self.operands(parts, ordered=True)
-        if self._is_slice_object(node.slice):
+        if either or self._is_slice_object(node.slice):
             boxed = self.types.convert(target, ANY, explicit=True)
             return Ex(f"{boxed.paren(P_PRIMARY)}.getitem({key.code})", ANY)
         elem = self._element_type(base, ty)
@@ -625,7 +625,13 @@ class ExpressionMixin(EmitterBase):
             return self.value(node, INT)
         if base is STR:
             return self.value(node, INT)
-        return self.own(node)
+        ex = self.own(node)
+        kind = ex.ty.cls.value_kind if isinstance(ex.ty, InstT) and not ex.ty.cls.is_stub else None
+        if kind and isinstance(base, Con) and len(base.args) == 2:       # {3: "x"}[Level.LOW]
+            key = slot(base.args[0])
+            if key is (INT if kind == "int" else STR):
+                return self.types.convert(ex, key)
+        return ex
 
     @staticmethod
     def _element_type(base: Type, fallback: Type) -> Type:
@@ -649,13 +655,21 @@ class ExpressionMixin(EmitterBase):
         bounds = [node.lower, node.upper, node.step]
         while len(bounds) > 1 and bounds[-1] is None:
             bounds.pop()
-        done = self.operands([(b, (lambda b=b: self.own(b)) if b is not None
-                               else (lambda: Ex("py::None", NONE))) for b in bounds])
-        return [d.code for d in done]
+        def bound(b: Optional[ast.expr]) -> Ex:
+            if b is None:
+                return Ex("py::None", NONE)
+            if isinstance(self.ty(b), (InstT, Con)):          # an IntEnum, or it has __index__
+                return self.types.convert(self.expr(b), ANY, explicit=True)
+            return self.own(b)
+
+        return [d.code for d in self.operands([(b, lambda b=b: bound(b)) for b in bounds])]
 
     def _slice(self, node: ast.Subscript, base: Type, ty: Type) -> Ex:
         if isinstance(base, TupleT):
             return self._tuple_slice(node, base, ty)
+        if isinstance(base, InstT) and base.cls.is_namedtuple and "__iter__" not in base.cls.methods:
+            fields = TupleT(tuple(p.info.var for p in base.cls.stored_fields))
+            return self._tuple_slice(node, fields, ty, Ex(f"{self.receiver(node.value)}->__iter__()", fields))
         if isinstance(base, InstT):
             raise self.error("slicing an object of a user class is not supported", node)
         slice_ = node.slice
@@ -667,15 +681,15 @@ class ExpressionMixin(EmitterBase):
         target = self.types.convert(target, target.ty, explicit=target.raw)
         return Ex(f"{target.paren(P_PRIMARY)}.slice({', '.join(self.slice_args(slice_))})", ty)
 
-    def _tuple_slice(self, node: ast.Subscript, base: TupleT, ty: Type) -> Ex:
+    def _tuple_slice(self, node: ast.Subscript, base: TupleT, ty: Type, made: Optional[Ex] = None) -> Ex:
+        tup = made or self.own(node.value)
         bounds = [node.slice.lower, node.slice.upper, node.slice.step]
         values = [const_int(b) for b in bounds]
         if any(b is not None and v is None for b, v in zip(bounds, values)):
-            return Ex(f"py::cast<{self.types.cpp(ty)}>({self.own(node.value).code})"
+            return Ex(f"py::cast<{self.types.cpp(ty)}>({tup.code})"
                       f".slice({', '.join(self.slice_args(node.slice))})", ty)
         picked = list(range(len(base.elems)))[slice(*values)]
-        tup = self.own(node.value)
-        if not isinstance(node.value, ast.Name):
+        if made or not isinstance(node.value, ast.Name):
             tup = self.temp(tup)
         items = []
         targets = (ty.elems if isinstance(ty, TupleT) else ty.args * len(picked))
@@ -691,7 +705,8 @@ class ExpressionMixin(EmitterBase):
         if node.attr in ("__name__", "__qualname__"):
             subject = self._type_subject(node.value)
             if subject is not None:
-                return Ex(f"py::type_name({self.own(subject).code})", STR)
+                call = "type_name" if node.attr == "__name__" else "type_qualname"
+                return Ex(f"py::{call}({self.own(subject).code})", STR)
         access = getattr(node, "access", None)
         handler = getattr(self, f"_attr_{access}", None)
         if handler is None:
@@ -717,6 +732,21 @@ class ExpressionMixin(EmitterBase):
         return name in self.comp_names
 
     def _attr_field(self, node: ast.Attribute, want: Optional[Type]) -> Ex:
+        return self.shown_value(self._field_place(node), node.sym)
+
+    @staticmethod
+    def shown_value(place: Ex, info: VarInfo) -> Ex:
+        return Ex(f"{place.code}.get()", place.ty) if info.inherits else place
+
+    def attribute_place(self, node: ast.Attribute, change: bool = False) -> Ex:
+        """An attribute as something that can be assigned to, or changed in place."""
+        kind = getattr(node, "access", None)
+        if kind not in ("field", "classattr") or not node.sym.inherits:
+            return self._x_Attribute(node, None)
+        place = self._field_place(node) if kind == "field" else self._classattr_place(node)
+        return Ex(f"{place.code}.own()", place.ty) if change else place
+
+    def _field_place(self, node: ast.Attribute) -> Ex:
         return Ex(self.member(node.value, node.sym.cpp_name), slot(node.sym.var))
 
     def _attr_classattr(self, node: ast.Attribute, want: Optional[Type]) -> Ex:
@@ -726,6 +756,10 @@ class ExpressionMixin(EmitterBase):
                        and self.func.kind == "classmethod")
         if info.overridden and not via_class and not static_self:
             return Ex(self.member(node.value, info.cpp_name + "_value()"), slot(info.var))
+        return self.shown_value(self._classattr_place(node), info)
+
+    def _classattr_place(self, node: ast.Attribute) -> Ex:
+        info: VarInfo = node.sym
         if self.is_self(node.value) and not self._hidden(info.cpp_name):
             return Ex(info.cpp_name, slot(info.var))
         return Ex(f"{self.class_ref(info.owner)}::{info.cpp_name}", slot(info.var))
@@ -756,6 +790,8 @@ class ExpressionMixin(EmitterBase):
         base = self.ty(node.value)
         arrow = "->" if self._is_ref(base) else "."
         if isinstance(sym, StubFunc):
+            if sym.is_static:                                 # date.max
+                return Ex(f"{sym.cpp}()", self.ty(node))
             if "::" in sym.cpp:
                 return Ex(f"{sym.cpp}({self.own(node.value).code})", self.ty(node))
             if self.is_self(node.value):
@@ -781,13 +817,19 @@ class ExpressionMixin(EmitterBase):
             whole = node.attr == "__qualname__"
             if whole and isinstance(sym, (ClassInfo, FuncInfo)):
                 return Ex(string_literal(sym.qualname or sym.name), STR, raw=True)
-            if isinstance(sym, (ClassInfo, StubClass, FuncInfo)):
+            if isinstance(sym, FuncInfo):                     # self.__run is _A__run
+                return Ex(string_literal(sym.qualname.rpartition(".")[2]), STR, raw=True)
+            if isinstance(sym, (ClassInfo, StubClass)):
                 return Ex(string_literal(sym.name), STR, raw=True)
+            stub = sym[0] if isinstance(sym, list) else sym   # overloads
+            if isinstance(stub, StubFunc) and stub.cls is None:
+                return Ex(string_literal(stub.shown), STR, raw=True)
             if isinstance(self.ty(owner), FuncT):
                 return Ex(f"{self.types.convert(self.expr(owner), self.ty(owner), True).code}"
                           + (".qualname()" if whole else ".name()"), STR)
             if isinstance(self.ty(owner), ClassT) and getattr(owner, "is_self", False):
-                return Ex(string_literal(self.cls.name if self.cls else "?"), STR, raw=True)
+                name = (self.cls.qualname if whole else self.cls.name) if self.cls else "?"
+                return Ex(string_literal(name), STR, raw=True)
         base = self.ty(owner)
         if node.attr == "__members__":
             return Ex(f"{self.class_ref(base.cls)}::py_members_by_name()", self.ty(node))
@@ -854,6 +896,31 @@ class ExpressionMixin(EmitterBase):
         raise self.error("starred expression is not supported here", node)
 
     # -- yield -------------------------------------------------------------
+    def _x_StarItem(self, node: StarItem, want: Optional[Type]) -> Ex:
+        """date(*parts): the first item keeps all of them, the others take theirs from there."""
+        source = node.source
+        whole = isinstance(self.ty(source), TupleT)
+        first = node.first
+        if not first.unused:                                  # the first of them that is needed
+            most = "std::size_t(-1)" if first.most == sys.maxsize else first.most
+            first.unused = first.parts
+            first.kept = (self.temp(self.own(source)) if whole else self.temp(Ex(
+                f"py::star_args<{first.least}, {most}>({self.iterable(source).code}, "
+                f"{string_literal(first.called)})", ANY))).code
+        first.unused -= 1
+        kept = first.kept
+        if node.index == StarItem.REST:
+            return Ex(f"{kept}.slice(1, py::None)", self.ty(node)) if not whole else \
+                Ex(f"{self.types.cpp(self.ty(node))}::make({kept}).slice(1, py::None)", self.ty(node))
+        if whole:
+            return Ex(f"py::get<{node.index}>({kept})", self.ty(node))
+        if node.default is None:
+            return Ex(f"{kept}[{node.index}]", self.ty(node))
+        default = self.value(node.default, self.ty(node), explicit=True)
+        item = f"{self.types.slot(self.ty(node))}({kept}[{node.index}])"
+        return Ex(f"({kept}.size() > {node.index} ? {item} : {default.code})",
+                  self.ty(node))
+
     def _x_Yield(self, node: ast.Yield, want: Optional[Type]) -> Ex:
         value = Ex("py::None", NONE)
         if node.value is not None:

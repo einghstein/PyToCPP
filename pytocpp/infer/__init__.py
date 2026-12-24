@@ -36,12 +36,13 @@ Node annotations beyond docs/DESIGN.md section 4 (all plain attributes):
 
 A static method of a runtime class (`dict.fromkeys`) is a 'stub_method' call whose
 target has is_static. A class attribute that is also assigned on instances exists twice:
-the class attribute (cpp_name `x_default`) and the field `x`, whose
-init_from_classattr is the class attribute. Inside `try`, a call or attribute that can
+the class attribute (cpp_name `x_default`) and the field `x`, whose init_from_classattr is
+the class attribute (see also VarInfo.inherits). Inside `try`, a call or attribute that can
 only fail becomes a dynamic one, so that it raises at run time as in Python.
 """
 from __future__ import annotations
 
+import ast
 from typing import Optional
 
 from ..errors import TranslateError
@@ -52,6 +53,9 @@ from .check import check_program
 from .classes import ClassBuilder, classify_function, clone_ast
 from .declare import Declarer, settle_aliases
 from .decorators import rewrite_decorated_methods
+from .dispatch import rewrite_dispatchers
+from .instance_dict import rewrite_instance_dicts
+from .private_names import rewrite_private_names
 from .dump import dump_types
 from .imports import settle_imports
 from .patterns import PatternSource
@@ -114,6 +118,40 @@ class Cloner:
         return clone
 
 
+def _split_return(stmt: ast.Return) -> ast.stmt:
+    """`return x if test else NotImplemented` as an `if` statement with two returns."""
+    value = stmt.value
+    if not isinstance(value, ast.IfExp) or not any(
+            isinstance(n, ast.Name) and n.id == "NotImplemented" for n in ast.walk(value)):
+        return stmt
+    yes, no = (_split_return(ast.copy_location(ast.Return(v), stmt)) for v in (value.body, value.orelse))
+    made = ast.copy_location(ast.If(value.test, [yes], [no]), stmt)
+    made.const = value.const                                  # type: ignore[attr-defined]
+    return made
+
+
+def rewrite_statements(tree: ast.Module) -> None:
+    """Statements that stand for others.  `object.__setattr__(self, "x", value)` is
+    `self.x = value`, also in a frozen dataclass; for returns see _split_return()."""
+    for owner in ast.walk(tree):
+        for name in ("body", "orelse", "finalbody"):
+            block = getattr(owner, name, None)
+            for i, stmt in enumerate(block if isinstance(block, list) else []):
+                if isinstance(stmt, ast.Return):
+                    block[i] = _split_return(stmt)
+                    continue
+                call = stmt.value if isinstance(stmt, ast.Expr) else None
+                if isinstance(call, ast.Call) and len(call.args) == 3 and not call.keywords \
+                        and ast.unparse(call.func) == "object.__setattr__" \
+                        and isinstance(call.args[1], ast.Constant) \
+                        and str(call.args[1].value).isidentifier() \
+                        and not any(isinstance(a, ast.Starred) for a in call.args):
+                    target = ast.copy_location(
+                        ast.Attribute(call.args[0], call.args[1].value, ast.Store()), call)
+                    target.forced = True                      # type: ignore[attr-defined]
+                    block[i] = ast.copy_location(ast.Assign([target], call.args[2]), stmt)
+
+
 def infer_program(path: str, options: Optional[Options] = None) -> Program:
     """Load the program starting at ``path`` and annotate it with types."""
     options = options or Options()
@@ -123,7 +161,13 @@ def infer_program(path: str, options: Optional[Options] = None) -> Program:
     program = Program(main, loader.order, options, stub_modules=loader.stub_modules)
     program.uses_threads = bool(program.stub_modules & THREAD_MODULES)
 
+    for module in program.modules:
+        rewrite_private_names(module.tree)
     rewrite_decorated_methods(program.modules)
+    for module in program.modules:
+        rewrite_dispatchers(module)
+        rewrite_instance_dicts(module.tree)
+        rewrite_statements(module.tree)
     lookup = Lookup(registry)
     declarer = Declarer(lookup)
     builder = ClassBuilder(lookup, declarer)
@@ -153,6 +197,7 @@ def infer_program(path: str, options: Optional[Options] = None) -> Program:
     engine = Engine(program, registry, lookup, PatternSource(registry, lookup), builder,
                     Cloner(declarer, resolver, program))
     engine.run()
+    builder.settle_inherited()
     mark_pure(program, bool(engine.solver.boxed))
     for cls in program.classes:
         if getattr(cls.node, "shown_name", None):             # P = namedtuple("Point", ...)

@@ -145,14 +145,16 @@ namespace detail {
 template <std::same_as<Any> A>
 OptInt::OptInt(const A& v) {
   if (v.is_none()) return;
-  if (!v.is_int() && !v.is_bool())
-    throw_type_error("slice indices must be integers or None or have an __index__ method");
   set_ = true;
-  v_ = v.as_int();
+  if (v.is_int() || v.is_bool()) v_ = v.as_int();
+  else if (Object* const object = v.object(); !object || !object->py_index(v_))
+    throw_type_error("slice indices must be integers or None or have an __index__ method");
 }
 inline Int to_index(const Any& x) {
-  if (!x.is_int() && !x.is_bool()) detail::no_support(x, "cannot be interpreted as an integer");
-  return x.as_int();
+  if (x.is_int() || x.is_bool()) [[likely]] return x.as_int();
+  Int index;
+  if (Object* const object = x.object(); object && object->py_index(index)) return index;
+  detail::no_support(x, "cannot be interpreted as an integer");
 }
 
 // ---- Operators -------------------------------------------------------------------------
@@ -238,11 +240,18 @@ inline Any binop_slow(BinOp op, const Any& a, const Any& b, bool in_place) {
   }
   if (Object* o = a.object(); o && o->py_binop(op, b, false, r)) return r;
   if (Object* o = b.object(); o && o->py_binop(op, a, true, r)) return r;
+  const auto named_tuple = [](const Any& x) { return x.object() && x.object()->py_is_tuple(); };
+  if ((op == BinOp::Add && (named_tuple(a) || named_tuple(b)) && a.is<VTuple<Any>>() && b.is<VTuple<Any>>()) ||
+      (op == BinOp::Mul && ((named_tuple(a) && is_integer(b)) || (named_tuple(b) && is_integer(a))))) {
+    const auto plain = [&](const Any& x) { return named_tuple(x) ? Any(tuple_items(x)) : x; };
+    return binop_slow(op, plain(a), plain(b), in_place);
+  }
   unsupported(op, a, b, in_place);
 }
 
 }  // namespace detail
 
+[[noreturn]] PYRT_COLD inline void refuse(BinOp op, const Any& a, const Any& b, bool in_place) { detail::unsupported(op, a, b, in_place); }
 PYRT_COLD inline Any binop_out_of_line(BinOp op, const Any& a, const Any& b) { return detail::binop_slow(op, a, b, false); }
 inline Any binop(BinOp op, const Any& a, const Any& b) { return detail::binop_slow(op, a, b, false); }
 inline void inplace_binop(BinOp op, Any& a, const Any& b) {
@@ -475,6 +484,7 @@ inline Any Any::getitem(const Any& key) const {
   if (!is_str()) detail::no_support(*this, "is not subscriptable");
   if (key.is_int() || key.is_bool()) return as_str()[key.as_int()];
   if (auto* s = detail::object_cast<Slice>(key.object())) return as_str().slice(s->start, s->stop, s->step);
+  if (Int index; key.object() && key.object()->py_index(index)) return as_str()[index];
   throw_type_error("string indices must be integers, not '" + type_name_std(key) + "'");
 }
 inline void Any::setitem(const Any& key, const Any& value) const {
@@ -498,6 +508,8 @@ inline void Any::del_slice(const Any& start, const Any& stop, const Any& step) c
 inline bool Any::contains(const Any& item) const {
   if (Object* o = object()) return o->py_contains(item);
   if (!is_str()) throw_type_error("argument of type '" + type_name_std(*this) + "' is not iterable");
+  if (item.is_object())
+    if (const Any plain = detail::enum_plain(item); plain.is_str()) return contains(plain);  // a StrEnum member
   if (!item.is_str()) throw_type_error("'in <string>' requires string as left operand, not " + type_name_std(item));
   return as_str().contains(item.as_str());
 }

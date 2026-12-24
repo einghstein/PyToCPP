@@ -157,7 +157,17 @@ class ClassBuilder:
         scope = cls.scope.parent                              # type: ignore[attr-defined]
         if getattr(cls.node, "is_namedtuple_call", False):
             cls.is_namedtuple = True
-        for expr in cls.node.bases:
+        bases = cls.node.bases
+        if len(bases) == 2:                                   # class C(str, Enum)
+            first, second = (self.lookup.static(b, scope) for b in bases)
+            if isinstance(first, StubClass) and isinstance(second, StubClass) \
+                    and first.module == "builtins" and first.name in ("int", "str") \
+                    and second.name == "Enum":
+                mixin = self.lookup.registry.module("enum").classes[   # type: ignore
+                    f"_{first.name.capitalize()}MixinEnum"]
+                cls.bases.append(mixin)
+                bases = []
+        for expr in bases:
             target = expr.value if isinstance(expr, ast.Subscript) else expr
             symbol = self.lookup.static(target, scope)
             if isinstance(symbol, Special):
@@ -376,9 +386,42 @@ class ClassBuilder:
         if info is None:
             info = VarInfo(name, cpp_ident(name), "classattr", Var(), cls, stmt, default=value)
             info.bindings = []                                # type: ignore[attr-defined]
+            info.late = value is None                         # type: ignore[attr-defined]
             cls.class_attrs[name] = info
         cls.scope.names[name] = info                          # type: ignore[attr-defined]
         return info
+
+    def late_attribute(self, cls: ClassInfo, name: str, node: ast.AST) -> VarInfo:
+        """`Class.name = value` for an attribute the class body does not define."""
+        info = self._attribute(cls, name, None, node)         # type: ignore[arg-type]
+        info.assign_count = 1                                 # it was something else before
+        for c in [*cls.mro, *cls.all_subclasses()]:
+            if not c.is_stub and name in c.fields:            # both exist as C++ members
+                info.cpp_name = cpp_ident(f"{name}_default")
+                if c.fields[name].init_from_classattr is None:
+                    c.fields[name].init_from_classattr = info
+        self.link_attributes()
+        return info
+
+    def link_attributes(self) -> None:
+        """Which class attributes hide one of a base class, and which only follow it."""
+        for cls in self.ordered:
+            for name, info in cls.class_attrs.items():
+                hidden = [b.class_attrs[name] for b in cls.mro[1:]
+                          if not b.is_stub and name in b.class_attrs]
+                for base in hidden:
+                    base.overridden = True
+                if hidden and getattr(info, "late", False):
+                    info.follows, info.inherits = hidden[0], True
+
+    def settle_inherited(self) -> None:
+        """Fields that show a class attribute which changes after the object was made."""
+        for cls in self.ordered:
+            for name, info in cls.fields.items():
+                if info.init_from_classattr is not None:
+                    sources = [info.init_from_classattr, *(
+                        s.class_attrs[name] for s in cls.all_subclasses() if name in s.class_attrs)]
+                    info.inherits = any(s.assign_count > 1 for s in sources)
 
     def _declaration(self, cls: ClassInfo, stmt: ast.AnnAssign) -> None:
         if not isinstance(stmt.target, ast.Name):
@@ -454,7 +497,7 @@ class ClassBuilder:
             if not c.is_stub and (c.is_dataclass or c.is_namedtuple):
                 for p in getattr(c, "own_params", []):
                     merged[p.name] = p
-        ordered = list(merged.values())
+        ordered = cls.stored_fields = list(merged.values())
         cls.dataclass_fields = [p for p in ordered if p.kind == "pos"] + \
                                [p for p in ordered if p.kind == "kwonly"]
         seen_default = False
@@ -469,14 +512,11 @@ class ClassBuilder:
     # -- after all classes are built -----------------------------------------
     def finish(self) -> None:
         for cls in self.ordered:
-            if any(len([b for b in c.bases if not b.is_stub]) > 1 for c in cls.mro if not c.is_stub):
+            if any(c.several_bases for c in cls.mro if not c.is_stub):
                 for c in cls.mro:
                     if not c.is_stub:
                         c.virtual_bases = True
-            for name, info in cls.class_attrs.items():
-                for base in cls.mro[1:]:
-                    if not base.is_stub and name in base.class_attrs:
-                        base.class_attrs[name].overridden = True
+        self.link_attributes()
 
     # -- fields (names are resolved now) -------------------------------------
     def collect_fields(self, tree: ast.AST) -> None:
@@ -496,7 +536,7 @@ class ClassBuilder:
                 raise self.fail("deleting attributes is not supported", node, cls)
             if method.kind == "classmethod":
                 if cls.lookup(node.attr) is None:
-                    self._attribute(cls, node.attr, None, node)    # type: ignore[arg-type]
+                    self.late_attribute(cls, node.attr, node)
                 continue
             info = self.field(cls, node.attr, node)
             if info is not None and annotation is not None:

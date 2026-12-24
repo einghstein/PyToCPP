@@ -303,12 +303,23 @@ class EngineBase:
                     self.box(prop.getter.ret)
                     if prop.setter is not None and name in self.dynamic_writes:
                         self.make_dynamic(prop.setter)
+                if name in self.dynamic_writes and name in cls.class_attrs:
+                    self.own_field(cls, name)
                 for table in (cls.fields, cls.class_attrs):
                     if name in table and (name in attrs or is_callable(table[name].var)):
                         if name in self.dynamic_writes:
                             self.solver.set_any(table[name].var)
                         else:
                             self.box(table[name].var)
+
+    def own_field(self, cls: ClassInfo, name: str) -> None:
+        """setattr() can give an object its own value of a class attribute."""
+        if cls.is_enum or cls.is_namedtuple or cls.dataclass_opts.get("frozen"):
+            return
+        info = self.builder.field(cls, name, cls.node)
+        if info is not None and not getattr(info, "prepared", False):
+            self.prepare_attribute(info.owner, info)
+            self.solver.changed = True
 
     @staticmethod
     def root_class(cls: ClassInfo) -> ClassInfo:
@@ -438,12 +449,13 @@ class EngineBase:
 
     @staticmethod
     def is_int_enum(t: Type) -> bool:
-        return isinstance(t, InstT) and any(c.is_stub and c.name in ("IntEnum", "IntFlag")
+        return isinstance(t, InstT) and any(c.is_stub and c.name in ("IntEnum", "IntFlag", "_IntMixinEnum")
                                             for c in t.cls.mro)
 
     @staticmethod
     def is_str_enum(t: Type) -> bool:
-        return isinstance(t, InstT) and any(c.is_stub and c.name == "StrEnum" for c in t.cls.mro)
+        return isinstance(t, InstT) and any(c.is_stub and c.name in ("StrEnum", "_StrMixinEnum")
+                                            for c in t.cls.mro)
 
     def is_con(self, t: Type, *names: str) -> bool:
         return isinstance(t, Con) and any(c.name in names and c.module == "builtins"

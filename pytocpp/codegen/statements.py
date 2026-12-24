@@ -7,9 +7,10 @@ from typing import Optional
 
 from ..errors import TranslateError
 from ..model import ClassInfo, FuncInfo, ModuleInfo, StubClass, VarInfo
-from ..types import ANY, NONE, type_of
+from ..types import ANY, NONE, InstT, type_of
 from .analysis import FUNCTIONS, Placement, is_true
 from .base import EmitterBase, Frame
+from .bridges import BINARY
 from .writer import P_OR, Ex, Writer
 
 
@@ -130,7 +131,7 @@ class StatementMixin(EmitterBase):
                                   ast.SetComp, ast.DictComp))
         if ex.code == "py::None":
             return
-        if re.match(r"py::Any\(\w+\)\(\w*\)$", ex.code):
+        if re.match(r"py::Any\(\w+(\[.*\])*\)\(", ex.code):
             call = False                    # C++ would read it as a declaration
         self.out.line(f"{ex.code};" if ex.void or call else f"static_cast<void>({ex.code});")
 
@@ -178,9 +179,6 @@ class StatementMixin(EmitterBase):
     def not_implemented(self, node: ast.AST) -> None:
         """``return NotImplemented``: what the operator does when nobody handles it."""
         func = self.func
-        symbols = {"add": "+", "sub": "-", "mul": "*", "truediv": "/", "floordiv": "//",
-                   "mod": "%", "pow": "** or pow()", "matmul": "@", "and": "&", "or": "|",
-                   "xor": "^", "lshift": "<<", "rshift": ">>"}
         orders = {"__lt__": "<", "__le__": "<=", "__gt__": ">", "__ge__": ">="}
         name = func.name if func is not None else ""
         if name in ("__eq__", "__ne__") and func.params:
@@ -190,19 +188,20 @@ class StatementMixin(EmitterBase):
             self.out.line(f"return {'!' if name == '__ne__' else ''}{same};")
             return
         base = name.strip("_")
-        reflected = base not in symbols and base[:1] in ("r", "i") and base[1:] in symbols
+        reflected = base not in BINARY and base[:1] in ("r", "i") and base[1:] in BINARY
         key = base[1:] if reflected else base
-        if (name not in orders and key not in symbols) or not func.params:
+        if (name not in orders and key not in BINARY) or not func.params:
             raise self.error("NotImplemented can only be returned by comparison and arithmetic "
                              "methods", node)
-        mine, other = f"py::type_name({self._self_code()})", \
-            f"py::type_name({func.params[0].info.cpp_name})"
-        if reflected and base[0] == "r":
-            mine, other = other, mine
-        if name in orders:
-            text = f"'{orders[name]}' not supported between instances of '{{}}' and '{{}}'"
-        else:
-            text = f"unsupported operand type(s) for {symbols[key]}: '{{}}' and '{{}}'"
+        mine, other = self._self_code(), func.params[0].info.cpp_name
+        if name not in orders:                                # the wording depends on both values
+            if reflected and base[0] == "r":
+                mine, other = other, mine
+            in_place = ", true" if reflected and base[0] == "i" else ""
+            self.out.line(f"py::refuse(py::BinOp::{BINARY[key]}, {mine}, {other}{in_place});")
+            return
+        text = f"'{orders[name]}' not supported between instances of '{{}}' and '{{}}'"
+        mine, other = f"py::type_name({mine})", f"py::type_name({other})"
         self.out.line(f'py::raise(py::make<py::TypeError>(py::fmt("{text}", {mine}, {other})));')
 
     def _self_code(self) -> str:
@@ -233,7 +232,10 @@ class StatementMixin(EmitterBase):
         """``raise ValueError`` creates the instance."""
         if self._is_class(node):
             return Ex(f"py::make<{self.class_ref(node.sym)}>()", ANY)
-        return self.own(node)
+        ex = self.own(node)
+        if isinstance(ex.ty, InstT) and not ex.ty.cls.is_exception:
+            return self.types.convert(ex, ANY, explicit=True)
+        return ex
 
     def _s_Assert(self, node: ast.Assert) -> None:
         test = self.negate(self.truth(node.test))

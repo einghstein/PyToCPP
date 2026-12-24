@@ -219,6 +219,89 @@ Str type_name(const T& x) {
   else return type_name(Any(x));
 }
 template <class T>
+Str type_qualname(const T& x) {
+  if constexpr (Handle<T> && !std::same_as<T, Str>) return x.get() ? static_cast<Object*>(x.get())->py_type_qualname() : Str("NoneType");
+  else if constexpr (detail::AnyType<T>) return x.is_object() ? x.object()->py_type_qualname() : type_name(x);
+  else return type_name(x);
+}
+template <std::size_t Least, std::size_t Most, class X>
+auto star_args(const X& xs, std::string_view name) {
+  auto items = List<elem_t<const X>>::make(xs);
+  if (const std::size_t n = items.size(); n < Least || n > Most)
+    throw_type_error(std::string(name) + (Least == Most ? "() takes exactly " : n < Least ? "() takes at least " : "() takes at most ") +
+                     std::to_string(n < Least ? Least : Most) + ((n < Least ? Least : Most) == 1 ? " argument (" : " arguments (") + std::to_string(n) + " given)");
+  return items;
+}
+
+// vars(x) in a `for` statement or comprehension: looks at the object again at every step, so
+// it sees attributes that the loop changes.
+class LiveVars {
+ public:
+  enum class Part { keys, values, items };
+  template <Part P>
+  struct View {
+    Ref<Object> object;
+    class iterator {
+     public:
+      using value_type = std::conditional_t<P == Part::items, Tuple<Str, Any>, std::conditional_t<P == Part::keys, Str, Any>>;
+      using difference_type = std::ptrdiff_t;
+      iterator() = default;
+      explicit iterator(Object* o) : o_(o) { load(); }
+      value_type operator*() const {
+        if constexpr (P == Part::items) return {name_, value_};
+        else if constexpr (P == Part::keys) return name_;
+        else return value_;
+      }
+      iterator& operator++() {
+        ++index_;
+        load();
+        return *this;
+      }
+      void operator++(int) { ++*this; }
+      bool operator==(std::default_sentinel_t) const { return !more_; }
+
+     private:
+      void load() { more_ = o_->py_var(index_, name_, value_); }
+      Object* o_ = nullptr;
+      std::size_t index_ = 0;
+      Str name_;
+      Any value_;
+      bool more_ = false;
+    };
+    iterator begin() const { return iterator(object.get()); }
+    std::default_sentinel_t end() const { return {}; }
+  };
+  explicit LiveVars(const Any& x, bool attribute) : object_(x.object()) {
+    if (object_.get()) return;
+    if (attribute) throw_error<AttributeError>(("'" + type_name_std(x) + "' object has no attribute '__dict__'").c_str());
+    throw_type_error("vars() argument must have __dict__ attribute");
+  }
+  View<Part::keys> keys() const { return {object_}; }
+  View<Part::values> values() const { return {object_}; }
+  View<Part::items> items() const { return {object_}; }
+  auto begin() const { return keys().begin(); }
+  auto end() const { return keys().end(); }
+
+ private:
+  Ref<Object> object_;
+};
+template <class T>
+LiveVars live_vars(const T& x, bool attribute = false) { return LiveVars(Any(x), attribute); }
+template <class T>
+Dict<Str, Any> vars(const T& x, bool attribute) {
+  auto out = Dict<Str, Any>::make();
+  for (auto [name, value] : live_vars(x, attribute).items()) out.set(name, value);
+  return out;
+}
+
+template <class A, class B>
+bool same_type(const A& a, const B& b) {
+  if (type_name(a) != type_name(b)) return false;
+  const Any x(a), y(b);
+  if (!x.is_object() || !y.is_object()) return true;
+  return x.object()->py_type_qualname() == y.object()->py_type_qualname() && x.object()->py_module() == y.object()->py_module();
+}
+template <class T>
 Int id(const T& x) {
   if constexpr (Handle<T>) return static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(static_cast<const Object*>(x.get())));
   else if constexpr (detail::AnyType<T>) return x.is_object() ? id(Ref<Object>(x.object())) : x.is_str() ? id(x.as_str()) : hash(x);

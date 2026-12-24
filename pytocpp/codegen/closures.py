@@ -5,7 +5,7 @@ import ast
 from typing import Callable, Iterable, Optional
 
 from ..model import FuncInfo, ParamInfo, VarInfo
-from ..types import (ANY, BOOL, FLOAT, INT, NONE, STR, Con, FuncT, InstT, TupleT, Type, TypeLike,
+from ..types import (ANY, BOOL, FLOAT, INT, NONE, STR, Con, FuncT, TupleT, Type, TypeLike,
                      type_of)
 from .base import EmitterBase
 from .cpptypes import slot
@@ -26,9 +26,9 @@ class ClosureMixin(EmitterBase):
         if iterable.raw:
             iterable = self.types.convert(iterable, iterable.ty, explicit=True)
         elem = slot(elem)
-        if isinstance(iterable.ty, TupleT) and isinstance(elem, InstT) \
+        if isinstance(iterable.ty, TupleT) and elem is not ANY \
                 and len({self.types.slot(e) for e in iterable.ty.elems}) > 1:
-            # A tuple of different classes holds them as py::Any.
+            # A tuple of different types hands them out as py::Any.
             iterable = Ex(f"py::each<{self.types.cpp(elem)}>({iterable.code})", iterable.ty)
         if isinstance(target, ast.Name) and isinstance(getattr(target, "sym", None), VarInfo):
             info: VarInfo = target.sym

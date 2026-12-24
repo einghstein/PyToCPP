@@ -293,6 +293,8 @@ struct FormatFields {
   const Args* named = nullptr;   // keyword arguments
   std::size_t next = 0;          // automatic numbering
   bool manual = false;
+  const void* mapping = nullptr;  // str.format_map: read(mapping, name) gives a value
+  Any (*read)(const void* mapping, const Str& name) = nullptr;
 };
 
 void format_fields(std::string& out, std::string_view s, FormatFields& fields, int depth);
@@ -304,7 +306,11 @@ inline void format_field(std::string& out, std::string_view name, char conversio
   const bool numeric = !head.empty() && head.find_first_not_of("0123456789") == std::string_view::npos;
   Any named;
   FmtArg arg{};
-  if (head.empty() || numeric) {
+  if (fields.mapping) {
+    if (head.empty() || numeric) throw_value_error("Format string contains positional fields");
+    named = fields.read(fields.mapping, Str(head));
+    arg = FmtArg::of(named);
+  } else if (head.empty() || numeric) {
     if (head.empty() ? fields.manual : fields.next > 0)
       throw_value_error(head.empty() ? "cannot switch from manual field specification to automatic field numbering"
                                      : "cannot switch from automatic field numbering to manual field specification");
@@ -431,6 +437,19 @@ Str Str::format_kw(const Dict<Str, Any>& kwargs, const A&... args) const {
   for (const auto& key : kwargs) all.kw.emplace_back(key, kwargs[key]);
   return format_args(all);
 }
+template <class M>
+Str Str::format_map(const M& mapping) const {
+  detail::FormatFields fields{nullptr, 0};
+  fields.mapping = &mapping;
+  fields.read = [](const void* m, const Str& name) -> Any {
+    M handle = *static_cast<const M*>(m);
+    if constexpr (requires { handle[name]; } && !std::same_as<M, Any>) return Any(handle[name]);
+    else return Any(handle).getitem(name);
+  };
+  std::string out;
+  detail::format_fields(out, need("format_map")->view(), fields, 0);
+  return out;
+}
 template <class It>
 Str Str::format_star(const It& args) const {
   Args all;
@@ -451,6 +470,13 @@ inline std::string percent_bytes(const Any& v) {
   return cast<Bytes>(made).get()->data;
 }
 // `format % args`.  mapping: the right side is a dict, so %(name)s works.  raw: a bytes format.
+// %d takes an IntEnum, and whatever else has __index__().
+inline Any plain_number(const Any& v) {
+  Int index;
+  Object* const object = v.object();
+  return object && object->py_index(index) ? Any(index) : v;
+}
+
 inline std::string percent_format(std::string_view s, const std::vector<FmtArg>& args, const Any* mapping, bool raw) {
   const std::string_view whole = s;
   std::string out;
@@ -502,7 +528,7 @@ inline std::string percent_format(std::string_view s, const std::vector<FmtArg>&
       if (peek() == '*') {
         s.remove_prefix(1);
         const FmtArg& a = take();
-        const Any v = a.box(a.value);
+        const Any v = plain_number(a.box(a.value));
         if (!is_integer(v)) throw_type_error("* wants int");
         return v.as_int().to_i64();
       }
@@ -565,7 +591,7 @@ inline std::string percent_format(std::string_view s, const std::vector<FmtArg>&
       format_text(out, text, f);
       continue;
     }
-    const Any v = arg.box(arg.value);
+    const Any v = plain_number(arg.box(arg.value));
     if (type == 'c') {
       f.fill = " ";
       f.align = left ? '<' : '>';
@@ -626,7 +652,9 @@ std::string percent_apply(std::string_view s, const T& x, bool raw) {
     return percent_format(s, args, nullptr, raw);
   } else {
     if constexpr (std::same_as<T, Any>)
-      if (x.template is<VTuple<Any>>()) return percent_apply(s, cast<VTuple<Any>>(x), raw);
+      if (x.template is<VTuple<Any>>()) return percent_apply(s, detail::tuple_items(x), raw);
+    if constexpr (requires { x->py_is_tuple(); })              // a named tuple
+      if (x.get() && x->py_is_tuple()) return percent_apply(s, Any(x), raw);
     if constexpr (is_dict<T> || std::same_as<T, Any>) {
       const Any boxed(x);
       const bool mapping = is_dict<T> || (boxed.is_object() && type_name_std(boxed) == "dict");

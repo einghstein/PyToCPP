@@ -177,6 +177,8 @@ class Str {
   template <class It>
   Str format_star(const It& args) const;
   Str format_args(const Args& args) const;
+  template <class M>
+  Str format_map(const M& mapping) const;  // looks names up in a dict, defaultdict or object
 
   template <class K, class V>
   Str translate(const Dict<K, V>& table) const;

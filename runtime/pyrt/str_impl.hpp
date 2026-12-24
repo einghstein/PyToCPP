@@ -841,7 +841,7 @@ Str Str::join(const It& iterable) const {
     if constexpr (std::same_as<T, Str>) {
       only = item;
     } else {
-      const Any boxed(item);
+      const Any boxed = detail::enum_plain(Any(item));         // a StrEnum member is a str
       if (boxed.is_str()) only = boxed.as_str();
       else only = None;
     }

@@ -70,7 +70,7 @@ template <class F, class... A>
 void put_items([[maybe_unused]] std::string_view sep, [[maybe_unused]] F&& put, const A&... args) {
   [[maybe_unused]] bool first = true;
   [[maybe_unused]] const auto item = [&](const auto& x) {
-    if (!std::exchange(first, false) && !sep.empty()) put(sep);
+    if (!std::exchange(first, false)) put(sep);
     put_str(x, put);
   };
   [[maybe_unused]] const auto arg = [&](const auto& x) {
@@ -97,7 +97,7 @@ void print_to(const PrintOpts& opts, const A&... args) {
   if (!opts.file.is_none()) {
     const auto put = [&](std::string_view s) { opts.file.call_method("write", Str(s)); };
     detail::put_items(sep, put, args...);
-    if (!end.empty()) put(end);
+    put(end);
     if (opts.flush) opts.file.call_method("flush");
   } else if (opts.err) {
     std::string all;

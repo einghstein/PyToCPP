@@ -69,6 +69,12 @@ class ExprMixin(OperatorMixin):
                 self.box(InstT(t.cls))
                 return ANY
             return as_func
+        if isinstance(t, ClassT) and t.cls.is_exception and next(
+                (c for c in t.cls.mro if "__init__" in c.methods), t.cls).name == "BaseException":
+            return ANY                                        # takes any number of arguments
+        if isinstance(t, StubRef) and t.unbound is None and len(t.funcs) == 1 \
+                and t.funcs[0].params and t.funcs[0].params[0].kind == "vararg":
+            return ANY                                        # math.gcd
         if isinstance(t, (StubRef, ClassT)) or isinstance(t, SpecialRef) and t.special.name == "print":
             return self.stub_as_value(node, t)
         if isinstance(t, ModuleT):
@@ -143,8 +149,8 @@ class ExprMixin(OperatorMixin):
         if isinstance(target, ClassInfo) and not target.is_protocol:
             return {info: InstT(target)}
         if isinstance(target, StubClass):
-            if target.name == "str":
-                return {info: STR}
+            if target.name == "str":                          # a StrEnum member stays what it is
+                return {} if self.program.has_value_enums("str") else {info: STR}
             if (target.is_ref or target.name in ("bytes", "bytearray")) \
                     and not target.is_object and not target.type_params:
                 return {info: Con(target)}
@@ -422,6 +428,10 @@ class ExprMixin(OperatorMixin):
                 if isinstance(n, ast.expr):
                     n.ty = NONE                               # type: ignore[attr-defined]
             return base
+        if isinstance(base, InstT) and base.cls.value_kind == "str" \
+                and member(base.cls, "__getitem__") is None:  # a StrEnum member is a str
+            node.value = ast.copy_location(ast.Attribute(node.value, "value", ast.Load()), node.value)
+            base = self.expr(node.value)
         return self.index(node, base, node.slice, self.expr(node.slice))
 
     def x_Slice(self, node: ast.Slice) -> Type:
@@ -468,11 +478,70 @@ class ExprMixin(OperatorMixin):
     def x_Attribute(self, node: ast.Attribute) -> Type:
         if self.is_super(node.value):
             return self.super_attribute(node)
+        self.name_the_object(node)
         base = self.ref(node.value)
         if isinstance(base, SpecialRef):
             raise self.fail(f"'{ast.unparse(node)}' is not supported", node)
         node.sym = None                                       # type: ignore[attr-defined]
+        if node.attr in _CLASS_NAMES and self._class_of_object(node.value) is not None:
+            self.access(node, "special", node.attr)           # type(x).__name__
+            return STR
+        other = self._other_side(node.value, base, node.attr)
+        if other is not None:
+            base = node.value.ty = other                      # type: ignore[attr-defined]
+        if isinstance(base, InstT) and base.cls.value_kind and self._value_method(base.cls, node.attr):
+            node.value = ast.copy_location(ast.Attribute(node.value, "value", ast.Load()), node.value)
+            base = self.expr(node.value)
         return self.attribute(node, base, node.attr)
+
+    def _value_method(self, cls: ClassInfo, name: str) -> bool:
+        """`member.upper()` in a StrEnum: a method of str that the enum class does not have."""
+        if member(cls, name) is not None or any(
+                find_stub_attr(s, name) or find_stub_method(s, name) for s in cls.stub_bases()):
+            return False
+        return bool(find_stub_method(self.registry.cls(cls.value_kind), name))   # type: ignore[arg-type]
+
+    def _other_side(self, node: ast.expr, base: Type, name: str) -> Optional[Type]:
+        """`if isinstance(x, Mixin): x.name`, where x was declared as another class that does
+        not have the attribute: only a class with both as bases gets here."""
+        sym = getattr(node, "sym", None) if isinstance(node, ast.Name) else None
+        known = self.narrow.get(sym) if isinstance(sym, VarInfo) else None
+        if not isinstance(known, InstT) or not isinstance(base, (InstT, Con)) or known is base \
+                or base.cls in known.cls.mro or known.cls in base.cls.mro:
+            return None
+        has = member(base.cls, name) is not None if isinstance(base, InstT) else False
+        stubs = base.cls.stub_bases() if isinstance(base, InstT) else [base.cls]
+        if has or any(find_stub_attr(s, name) or find_stub_method(s, name) for s in stubs) \
+                or not any(base.cls in c.mro and known.cls in c.mro for c in self.program.classes):
+            return None
+        return known if member(known.cls, name) is not None else None
+
+    @staticmethod
+    def _class_of_object(value: ast.expr) -> Optional[ast.expr]:
+        """x of `type(x)` or `x.__class__`."""
+        if isinstance(value, ast.Call) and len(value.args) == 1 and not value.keywords \
+                and getattr(getattr(value.func, "sym", None), "name", "") == "type":
+            return value.args[0]
+        if isinstance(value, ast.Attribute) and value.attr == "__class__":
+            return value.value
+        return None
+
+    def name_the_object(self, node: ast.Attribute) -> None:
+        """`type(x).name`, where x can be an object of a subclass: the object itself knows
+        which class attribute or class function that is.  The node becomes `x.name`, marked
+        ``of_class``."""
+        subject = self._class_of_object(node.value)
+        if not isinstance(subject, ast.Name) or node.attr in _CLASS_NAMES:
+            return
+        t = self.ref(subject)
+        if not isinstance(t, InstT) or t.cls.is_enum or not t.cls.all_subclasses():
+            return
+        found = None if t.cls.is_stub else next(
+            (c.class_attrs.get(node.attr) or c.methods.get(node.attr) for c in t.cls.mro
+             if not c.is_stub and (node.attr in c.class_attrs or node.attr in c.methods)), None)
+        if isinstance(found, VarInfo) or found is None and not isinstance(node.ctx, ast.Load) \
+                or found is not None and found.kind in ("staticmethod", "classmethod"):
+            node.value, node.of_class = subject, True         # type: ignore[attr-defined]
 
     def access(self, node: ast.expr, kind: str, sym: Any) -> None:
         node.access = kind                                    # type: ignore[attr-defined]
@@ -506,6 +575,8 @@ class ExprMixin(OperatorMixin):
             self.access(node, "special", name)
             return STR
         if base is ANY:
+            if getattr(node, "of_class", False):
+                raise self.fail(f"type(x).{name} needs an x whose class is known", node)
             return self.dynamic_attribute(node, base, name)
         if isinstance(base, InstT):
             return self._instance_attribute(node, base, name)
@@ -537,6 +608,9 @@ class ExprMixin(OperatorMixin):
             if method is not None:
                 self.access(node, "stubmethod", method[1])
                 static = method[1][0].is_static
+                if static and method[1][0].is_property:       # date.max
+                    self.access(node, "stubattr", method[1])
+                    return self.stub_attr_type(node, cls, (method[0], method[1][0].ret), None)
                 return StubRef(method[1], None if not static else base, None if static else cls)
             attr = find_stub_attr(cls, name)
             if attr is not None:
@@ -569,6 +643,9 @@ class ExprMixin(OperatorMixin):
                     func = self.cloner.for_class(self, func, cls)
                 self.access(node, "method", func)
                 return FuncRef(func, cls if func.kind == "method" else None)
+            if name == "__init__" and c.own_constructor() is not None:
+                self.access(node, "method", c.own_constructor())
+                return FuncRef(c.own_constructor(), cls)
             if name in c.class_attrs:
                 info = c.class_attrs[name]
                 if getattr(info, "is_enum_member", False):
@@ -590,6 +667,13 @@ class ExprMixin(OperatorMixin):
 
     def _instance_attribute(self, node: ast.expr, base: InstT, name: str) -> Type:
         cls = base.cls
+        if getattr(node, "of_class", False):
+            info = next((c.class_attrs[name] for c in cls.mro
+                         if not c.is_stub and name in c.class_attrs), None)
+            if info is not None:
+                self.program.class_reads.add(name)
+                self.access(node, "classattr", info)
+                return info.var.type
         if cls.is_enum and name in ("value", "name", "_value_", "_name_") \
                 and cls.lookup(name) is None:
             self.access(node, "stubattr", name)
@@ -717,6 +801,8 @@ class ExprMixin(OperatorMixin):
             if c.is_stub:
                 if name in c.methods and not (c.is_object and name == "__init__"):
                     return c.methods[name]
+            elif name == "__init__" and c.own_constructor() is not None:
+                return c.own_constructor()
             elif name in c.methods:
                 return c.methods[name]
             elif name in c.properties:

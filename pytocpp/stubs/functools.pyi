@@ -1,5 +1,5 @@
 # Handled by inference/codegen, not here: cache, lru_cache, wraps, total_ordering,
-# cached_property. The runtime side of @cache is py::functools::Memo; see the
+# cached_property, singledispatch (infer/dispatch.py). The runtime side of @cache is py::functools::Memo; see the
 # comment at the top of runtime/pyrt/mod_functools.hpp.
 from _pytocpp import cpp, pure, ref, prop
 

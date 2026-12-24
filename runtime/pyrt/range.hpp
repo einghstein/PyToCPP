@@ -137,6 +137,11 @@ class Range {
 };
 
 inline Range range(Int stop) { return Range(0, std::move(stop), 1); }
+inline Range range() { throw_type_error("range expected at least 1 argument, got 0"); }
+template <class... More>
+Range range(const Int&, const Int&, const Int&, const Int&, const More&...) {
+  throw_type_error("range expected at most 3 arguments, got " + std::to_string(4 + sizeof...(More)));
+}
 inline Range range(Int start, Int stop, Int step = 1) {
   return Range(std::move(start), std::move(stop), std::move(step));
 }
@@ -144,6 +149,14 @@ inline Range range(Int start, Int stop, Int step = 1) {
 inline bool eq(const Range& a, const Range& b) { return a == b; }
 inline Int len(const Range& r) { return r.size(); }
 inline bool truthy(const Range& r) { return !r.empty(); }
+template <class X>
+Range range_star(const X& xs) {     // range(*xs)
+  std::vector<Int> items;
+  for (const auto& x : xs) items.push_back(Int(x));
+  if (items.empty()) return range();
+  if (items.size() > 3) throw_type_error("range expected at most 3 arguments, got " + std::to_string(items.size()));
+  return items.size() == 1 ? range(items[0]) : range(items[0], items[1], items.size() == 3 ? items[2] : Int(1));
+}
 inline Str type_name(const Range&) { return Str("range"); }
 Str repr(const Range& r);
 Int hash(const Range& r);
@@ -160,6 +173,7 @@ class RangeObj final : public Object {
   const Range value;
 
   Str py_type_name() override;
+  Ref<Object> py_copy(CopyMemo*) override { return Ref<Object>(this); }  // it cannot change
   Str py_repr() override;
   bool py_bool() override;
   Int py_len() override;

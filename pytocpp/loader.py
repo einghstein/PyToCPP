@@ -21,13 +21,14 @@ from typing import Iterator, Optional, Union
 
 from .errors import TranslateError
 from .model import ModuleInfo, StubModule
-from .names import cpp_ident, namespace_ident
+from .names import namespace_ident
 from .stubs import StubRegistry
 
 AnyModule = Union[ModuleInfo, StubModule]
 
 C_EXTENSIONS = set("""numpy scipy pandas matplotlib torch tensorflow sklearn cv2 PIL jax numba
 cython lxml psycopg2 pygame h5py sympy networkx""".split())
+LIBRARY = Path(__file__).resolve().parent / "library"        # standard modules written in Python
 _NEVER_SHADOWED = {"sys", "time", "builtins", "typing", "abc"}
 
 
@@ -142,7 +143,8 @@ class Loader:
             return base.with_name(base.name + ".py"), False
         if base.is_dir() and any(base.glob("*.py")):
             return base, True                                # namespace package
-        return None
+        own = LIBRARY / f"{name}.py"
+        return (own, False) if own.is_file() else None
 
     def _user_module(self, name: str) -> Optional[ModuleInfo]:
         """Load module ``name`` (its parents must be loaded already)."""
@@ -221,8 +223,8 @@ class Loader:
             hint = "only pure Python modules next to the main file can be translated"
         elif top in sys.stdlib_module_names:
             text = f"standard library module '{name}' is not supported by the C++ runtime"
-            hint = "supported: " + ", ".join(sorted(
-                p.stem for p in self.registry.directory.glob("*.pyi") if p.stem != "builtins"))
+            known = [*self.registry.directory.glob("*.pyi"), *LIBRARY.glob("*.py")]
+            hint = "supported: " + ", ".join(sorted(p.stem for p in known if p.stem != "builtins"))
         else:
             text = f"no module named '{name}'"
             hint = f"looked in {self.root}; installed packages are not searched"

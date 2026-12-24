@@ -64,6 +64,7 @@ class Fraction final : public Object {
   }
 
   Str py_type_name() override { return "Fraction"; }
+  Ref<Object> py_copy(CopyMemo*) override { return Ref<Object>(this); }  // it cannot change
   std::string_view py_module() override { return "fractions"; }
   Str py_repr() override { return "Fraction(" + repr(n_).to_std() + ", " + repr(d_).to_std() + ")"; }
   Str py_str() override { return d_ == Int(1) ? repr(n_) : Str(repr(n_).to_std() + "/" + repr(d_).to_std()); }

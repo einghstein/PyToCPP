@@ -97,6 +97,8 @@ class _Effects:
                 self.impure |= self.boxed
             elif access == "classattr":
                 self.impure |= node.sym.assign_count > 1      # type: ignore[attr-defined]
+            elif access == "field":
+                self.impure |= node.sym.inherits              # type: ignore[attr-defined]
         elif isinstance(node, ast.Name):
             info = getattr(node, "sym", None)
             if isinstance(info, VarInfo) and info.owner is not self.func:

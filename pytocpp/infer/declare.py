@@ -404,14 +404,15 @@ class Declarer:
     def klass(self, node: ast.ClassDef, scope: Scope) -> ClassInfo:
         module = scope.module
         outer = scope.cls if scope.kind == "class" else None
+        name = getattr(node, "class_name", node.name)         # private: __Inner
         if outer:
-            cpp, qualname = f"{outer.cpp_name}_{node.name}", f"{outer.qualname}.{node.name}"
+            cpp, qualname = f"{outer.cpp_name}_{name}", f"{outer.qualname}.{name}"
         elif scope.func:
-            cpp = f"{scope.func.qualname}_{node.name}".replace(".<locals>.", "_").replace(".", "_")
-            qualname = f"{scope.func.qualname}.<locals>.{node.name}"
+            cpp = f"{scope.func.qualname}_{name}".replace(".<locals>.", "_").replace(".", "_")
+            qualname = f"{scope.func.qualname}.<locals>.{name}"
         else:
-            cpp, qualname = node.name, node.name
-        cls = ClassInfo(node.name, self.unique(module, cpp_ident(cpp)), node, module)
+            cpp, qualname = name, name
+        cls = ClassInfo(name, self.unique(module, cpp_ident(cpp)), node, module)
         cls.qualname, cls.parent_func, cls.parent_class = qualname, scope.func, outer
         node.cls = cls                                        # type: ignore[attr-defined]
         inner = Scope("class", scope, module, scope.func, cls)

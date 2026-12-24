@@ -58,7 +58,8 @@ namespace detail {
 // The index in x[i]; TypeError "list indices must be integers or slices, not str".
 inline Int sequence_index(const Any& key, const char* type) {
   if (key.is_int() || key.is_bool()) return key.as_int();
-  if (Object* o = key.object(); o && o->py_hasattr("__index__")) return to_index(key);
+  Int index;
+  if (Object* o = key.object(); o && o->py_index(index)) return index;
   throw_type_error(std::string(type) + " indices must be integers or slices, not " + type_name_std(key));
 }
 inline Slice* as_slice(const Any& key) { return object_cast<Slice>(key.object()); }

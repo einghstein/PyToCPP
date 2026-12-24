@@ -38,6 +38,7 @@ double real(const T& x) {
     if (value.is_float()) return value.as_float();
     if (value.is_int() || value.is_bool()) return to_double(value.as_int());
     Object* const object = value.object();
+    if (Int index; object && object->py_index(index)) return to_double(index);
     if (!object || !object->py_hasattr("__float__")) not_a_number(type_name_std(value));
     return object->py_float();
   }

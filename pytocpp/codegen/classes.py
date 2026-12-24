@@ -5,9 +5,9 @@ import ast
 from typing import Optional
 
 from ..model import ClassInfo, FuncInfo, ParamInfo, StubClass, VarInfo
-from ..types import ANY, NONE, type_of
+from ..types import ANY, INT, NONE, STR, type_of
 from .base import EmitterBase
-from .bridges import Bridge
+from .bridges import OWN_ATTRIBUTES, OWN_STR, Bridge
 from .comments import docstring_lines
 from .cpptypes import needs_init, slot
 from .literals import constant
@@ -50,6 +50,7 @@ class ClassMixin(EmitterBase):
             for func in self.class_functions(cls):
                 self._declare_method(cls, func, out)
             self._mro_forwarders(cls, out)
+            self._chosen_init(cls, out)
             self._super_declarations(cls, out)
             if len(out.lines) > before:
                 out.blank()
@@ -60,32 +61,63 @@ class ClassMixin(EmitterBase):
         out.line("};")
 
     def _check_roots(self, cls: ClassInfo) -> None:
-        """Runtime classes do not inherit virtually: only one of them can be a base."""
-        if not cls.virtual_bases and sum(not (b.is_stub and b.is_object) for b in cls.bases) < 2:
+        """What a class with several bases may inherit from the runtime."""
+        if not cls.several_bases:
             return
-        users = [c for c in cls.mro if not c.is_stub]
-        roots = {b.name for c in users for b in c.bases if b.is_stub and not b.is_object}
-        if any(all(b.is_stub and b.is_object for b in c.bases) for c in users):
-            roots.add("object")
-        if len(roots) > 1:
+        stubs = cls.stub_bases()
+        others = [b for b in stubs if not b.is_exception and b.name not in ("Thread", "Timer")]
+        roots = {(b.is_exception, b.name in ("Thread", "Timer")) for b in stubs}
+        if others or len(roots) > 1:
             raise self.error(f"class '{cls.name}' inherits from several runtime classes "
-                             f"({', '.join(sorted(roots))}), which is not supported", cls.node,
-                             "derive all classes of the hierarchy from the same runtime class")
+                             f"({', '.join(b.name for b in cls.stub_bases())}), which is not "
+                             "supported", cls.node)
+        layouts = [b for b in stubs if b.name in OWN_ATTRIBUTES]
+        if len(layouts) > 1:
+            raise self.error("multiple bases have instance lay-out conflict "
+                             f"({' and '.join(b.name for b in layouts)})", cls.node)
+        for base in cls.mro[1:]:
+            if not base.is_stub:
+                self._check_mixin(cls, base, stubs)
+
+    def _check_mixin(self, cls: ClassInfo, base: ClassInfo, stubs: list[StubClass]) -> None:
+        """``base`` was written for another runtime class than ``cls`` has: its super() calls
+        lead there."""
+        after = [b for b in stubs if b not in base.mro and cls.mro.index(b) > cls.mro.index(base)]
+        if any(b.name in ("Thread", "Timer") for b in after) and "run" in base.methods \
+                and cls.find_method("run") is base.methods["run"]:
+            raise self.error(f"the run() of this thread comes from '{base.name}', which is no "
+                             "Thread itself", cls.node, f"define run() in class {cls.name}")
+        for name, special in (("__init__", OWN_ATTRIBUTES), ("__str__", OWN_STR), ("run", ())):
+            func = base.methods.get(name)
+            changed = [b for b in after if b.name in special or not b.is_exception]
+            if func is None or not changed:
+                continue
+            for node in ast.walk(func.node):
+                call = getattr(node, "call", None)
+                if call is None or call.kind != "super_stub" or node.func.attr != name:
+                    continue
+                if name != "__init__" or changed[0].name in ("StopIteration", "SystemExit") \
+                        or len(node.args) > 1 or any(isinstance(a, ast.Starred) for a in node.args):
+                    raise self.error(f"super().{name}() in class '{base.name}' reaches "
+                                     f"{changed[0].name}.{name}() when it is part of class "
+                                     f"'{cls.name}', which is not supported", node,
+                                     f"call {changed[0].name}.{name}(self, ...) in class {cls.name}")
 
     def _enum_base(self, cls: ClassInfo) -> list[str]:
         """The C++ base of an enum class; see the top of enum.hpp."""
-        mixins = {b.name for b in cls.bases if b.is_stub}
         users = [b for b in cls.bases if not b.is_stub]
-        if mixins & {"int", "str"}:
-            base = "py::IntMixinEnum" if "int" in mixins else "py::StrMixinEnum"
-        elif users:
+        if users:
             base = self.class_ref(users[0])
         else:
             base = self.class_ref(next(b for b in cls.bases if not b.is_object))
-        if len(cls.bases) > 1 and not mixins & {"int", "str"}:
+        if len(cls.bases) > 1:
             raise self.error("enum classes with several bases are not supported", cls.node)
         if not cls.enum_members:
             return [base]
+        for stub, kind in (("_IntMixinEnum", INT), ("_StrMixinEnum", STR)):
+            if any(c.is_stub and c.name == stub for c in cls.mro) and cls.enum_value.type is not kind:
+                raise self.error(f"the values in class {cls.name}({kind.name}, Enum) must all be of "
+                                 f"type {kind.name}", cls.node)
         args = [cls.cpp_name, self.types.slot(cls.enum_value), *([base] if base != "py::Enum" else [])]
         return [f"py::EnumOf<{', '.join(args)}>"]
 
@@ -109,6 +141,10 @@ class ClassMixin(EmitterBase):
                 continue
             literal = literal_default(info.default)
             ty = self.types.slot(info.var)
+            if info.follows is not None:
+                start = f"{{&{self.class_ref(info.follows.owner)}::{info.follows.cpp_name}}}"
+                out.line(f"inline static py::Inherited<{ty}> {info.cpp_name}{start};")
+                continue
             start = needs_init(slot(info.var))
             if literal is not None and literal.code != "py::None":
                 start = f" = {self.types.convert(literal, info.var).code}"
@@ -118,6 +154,10 @@ class ClassMixin(EmitterBase):
             for text in above:
                 out.line(text)
             start = needs_init(slot(info.var))
+            if info.inherits:
+                out.line(f"py::Inherited<{self.types.slot(info.var)}> {info.cpp_name}"
+                         f"{{&{info.init_from_classattr.cpp_name}}};" + (f"  {note}" if note else ""))
+                continue
             if info.init_from_classattr is not None:
                 source = info.init_from_classattr
                 literal = literal_default(source.default)
@@ -127,6 +167,8 @@ class ClassMixin(EmitterBase):
                         f" = {self.types.convert(literal, info.var).code}"
             out.line(f"{self.types.slot(info.var)} {info.cpp_name}{start};"
                      + (f"  {note}" if note else ""))
+        if cls in self.gen.program.listed_classes and (cls.several_bases or all(b.is_stub for b in cls.bases)):
+            out.line("bool py_finished = false;  // __init__ has set every attribute that vars() lists")
         for prop in cls.properties.values():
             if prop.cached:
                 out.line(f"std::optional<{self.types.slot(prop.getter.ret)}> "
@@ -152,14 +194,38 @@ class ClassMixin(EmitterBase):
         for name, info in cls.class_attrs.items():
             bases = [b.class_attrs[name] for b in cls.mro[1:]
                      if not b.is_stub and name in b.class_attrs]
-            if not bases and not info.overridden or name in self._field_names(cls):
+            if name in self.gen.program.class_stores and not cls.is_enum:
+                self._class_setter(cls, info, out)
+            if not bases and not info.overridden or name in self._field_names(cls) \
+                    and name not in self.gen.program.class_reads:
                 continue
             ty = self.types.slot(info.var)
             if any(self.types.slot(b.var) != ty for b in bases):
                 raise self.error(f"class attribute '{name}' has another type in a base class",
                                  info.node or cls.node)
             head, tail = ("", " override") if bases else ("virtual ", "")
-            out.line(f"{head}{ty} {info.cpp_name}_value(){tail} {{ return {info.cpp_name}; }}")
+            out.line(f"{head}{ty} {info.cpp_name}_value(){tail} {{ return {self.shown(info)}; }}")
+
+        if sum(not b.is_stub for b in cls.bases) < 2:
+            return
+        for name in dict.fromkeys(n for c in cls.mro[1:] if not c.is_stub for n in c.class_attrs):
+            found = [c.class_attrs[name] for c in cls.mro[1:]         # C++ needs the choice made
+                     if not c.is_stub and name in c.class_attrs]
+            if len(found) > 1 and name not in cls.class_attrs | cls.fields \
+                    and (name not in self._field_names(cls)
+                         or name in self.gen.program.class_reads):
+                value = self.var_name(found[0]) + (".get()" if found[0].inherits else "")
+                out.line(f"{self.types.slot(found[0].var)} {found[0].cpp_name}_value() override "
+                         f"{{ return {value}; }}")
+
+    def _class_setter(self, cls: ClassInfo, info: VarInfo, out: Writer) -> None:
+        """What `type(x).NAME = value` calls."""
+        users = self.gen.program.class_stores[info.name]
+        if cls in users:
+            head, tail = ("", " override") if any(c in users for c in cls.mro[1:]) \
+                else ("virtual ", "")
+            out.line(f"{head}void {info.cpp_name}_set({self.types.slot(info.var)} value){tail} "
+                     f"{{ {'this->' if info.cpp_name == 'value' else ''}{info.cpp_name} = std::move(value); }}")
 
     @staticmethod
     def _field_names(cls: ClassInfo) -> set[str]:
@@ -236,14 +302,16 @@ class ClassMixin(EmitterBase):
         return "__init__" not in cls.methods and (
             cls.is_namedtuple or cls.is_dataclass and cls.dataclass_opts.get("init", True))
 
-    def _preset_fields(self, cls: ClassInfo) -> list[VarInfo]:
-        """Class attributes that change the first value of an inherited field."""
-        out = []
-        for name, info in cls.class_attrs.items():
+    def _preset_fields(self, cls: ClassInfo) -> list[tuple[VarInfo, VarInfo]]:
+        """(field, class attribute): class attributes that change the first value of an
+        inherited field."""
+        attrs = dict(cls.class_attrs)
+        if sum(not b.is_stub for b in cls.bases) > 1:         # the first in the MRO decides
             for base in cls.mro[1:]:
-                if not base.is_stub and name in base.fields:
-                    out.append(info)
-        return out
+                for name, info in ({} if base.is_stub else base.class_attrs).items():
+                    attrs.setdefault(name, info)
+        return [(base.fields[name], info) for name, info in attrs.items()
+                for base in cls.mro[1:] if not base.is_stub and name in base.fields]
 
     def _constructor_declarations(self, cls: ClassInfo, out: Writer) -> None:
         if self._preset_fields(cls):
@@ -288,8 +356,10 @@ class ClassMixin(EmitterBase):
         presets = self._preset_fields(cls)
         if presets:
             with out.block(f"{name}::{name}()"):
-                for info in presets:
-                    out.line(f"{info.name} = {info.cpp_name};")
+                for field, info in presets:
+                    source = info.cpp_name if info.owner is cls else self.var_name(info)
+                    out.line(f"{field.cpp_name}.follow(&{source});" if field.inherits
+                             else f"{field.cpp_name} = {source};")
             out.blank()
         for param in getattr(cls, "own_params", []):
             if self.needs_factory(param):
@@ -390,6 +460,12 @@ class ClassMixin(EmitterBase):
                                     self.declaration_params(func),
                                     f"{' override' if virtual else ''} {{ {code} }}"))
 
+    def _chosen_init(self, cls: ClassInfo, out: Writer) -> None:
+        """The runtime constructor for a class with several bases: the first in the MRO."""
+        if cls.several_bases and cls.stub_bases() and not any(
+                "__init__" in c.methods or self._generated_init(c) for c in cls.mro if not c.is_stub):
+            out.line(f"using {self.class_ref(cls.stub_bases()[0])}::__init__;")
+
     # -- cooperative super() -----------------------------------------------
     def _super_calls(self, cls: ClassInfo) -> list[tuple[str, FuncInfo]]:
         """super().name() calls in this class that follow the object's real MRO."""
@@ -405,6 +481,8 @@ class ClassMixin(EmitterBase):
 
     def _super_next(self, cls: ClassInfo, start: ClassInfo, name: str) -> Optional[FuncInfo]:
         rest = cls.mro[cls.mro.index(start) + 1:]
+        if name == "__init__":
+            return next((c.own_constructor() for c in rest if not c.is_stub and c.own_constructor()), None)
         return next((c.methods[name] for c in rest if not c.is_stub and name in c.methods), None)
 
     def _super_forwards(self, cls: ClassInfo) -> list[tuple[str, FuncInfo, Optional[FuncInfo], bool]]:

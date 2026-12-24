@@ -171,6 +171,7 @@ std::string bytes_from(const T& x, bool array, bool sizes = true) {
     return std::string(static_cast<std::size_t>(n.to_i64()), '\0');
   } else if constexpr (std::same_as<T, Any>) {
     if (is_integer(x)) return bytes_from(x.as_int(), array, sizes);
+    if (Int size; sizes && x.object() && x.object()->py_index(size)) return bytes_from(size, array, sizes);
     if (x.is_str()) return bytes_from(x.as_str(), array, sizes);
     if (!x.object()) cannot();
     if (Any made; x.object()->py_bytes(made)) return std::string(*ByteView(made, "__bytes__ returned non-bytes (type {})"));
@@ -182,6 +183,8 @@ std::string bytes_from(const T& x, bool array, bool sizes = true) {
   } else if constexpr (Iterable<const T> || requires { std::tuple_size<T>::value; }) {
     if constexpr (Nullable<T>)
       if (is_none(x)) cannot();
+    if constexpr (requires(Int& size) { x->py_index(size); })
+      if (Int size; sizes && x->py_index(size)) return bytes_from(size, array, sizes);
     std::string out;
     append_byte_values(out, x, range);
     return out;
@@ -624,7 +627,7 @@ bool any_byte_affix(const T& x, const char* method, F test) {
       return false;
     }
   } else if constexpr (std::same_as<T, Any>) {
-    if (x.template is<VTuple<Any>>()) return any_byte_affix(cast<VTuple<Any>>(x), method, test);
+    if (x.template is<VTuple<Any>>()) return any_byte_affix(detail::tuple_items(x), method, test);
   }
   wrong_bytes(std::string(method) + " first arg must be bytes or a tuple of bytes, not {}", x);
 }

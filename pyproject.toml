@@ -20,6 +20,7 @@ packages = [
     "pytocpp.infer",
     "pytocpp.codegen",
     "pytocpp.stubs",
+    "pytocpp.library",
     "pytocpp.runtime",
     "pytocpp.runtime.pyrt",
 ]
@@ -31,4 +32,5 @@ packages = [
 
 [tool.setuptools.package-data]
 "pytocpp.stubs" = ["*.pyi"]
+"pytocpp.library" = ["*.py"]
 "pytocpp.runtime.pyrt" = ["*.hpp"]

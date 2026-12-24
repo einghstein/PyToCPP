@@ -164,6 +164,10 @@ class StatementMixin(CallMixin):
         if value is not None:
             if isinstance(value, ast.Call) and getattr(info, "is_enum_member", False) \
                     and self._is_auto(value):
+                mixin = any(c.is_stub and c.name == "_StrMixinEnum" for c in cls.mro)
+                if mixin:
+                    raise self.fail(f"auto() in the class {cls.name}(str, Enum) is not supported", value,
+                                    "Python gives '1', '2', ... here; write the strings, or use StrEnum")
                 t: Type = STR if any(c.is_stub and c.name == "StrEnum" for c in cls.mro) else INT
                 self.ref(value.func)
                 value.func.ty = ANY                           # type: ignore[attr-defined]
@@ -249,6 +253,7 @@ class StatementMixin(CallMixin):
         elif isinstance(target, (ast.Tuple, ast.List)):
             self._unpack(target, t)
         elif isinstance(target, ast.Attribute):
+            self.name_the_object(target)
             base = self.ref(target.value)
             if isinstance(base, REFERENCES) and not isinstance(base, (ClassT, ModuleT)):
                 base = self.expr(target.value)
@@ -321,6 +326,12 @@ class StatementMixin(CallMixin):
         if base is ANY:
             self._store_dynamic(node, base, name, t)
             return
+        if isinstance(base, InstT) and getattr(node, "of_class", False):
+            for cls in [*base.cls.all_subclasses(), base.cls]:    # any of them can be meant
+                self._store_class_attribute(node, cls, name, t)
+                self.program.class_stores.setdefault(name, set()).add(cls)
+            self.program.class_reads.add(name)
+            return
         if isinstance(base, InstT):
             self._store_instance(node, base, name, t)
             return
@@ -347,21 +358,22 @@ class StatementMixin(CallMixin):
         if isinstance(t, (FuncT, FuncRef)):
             raise self.fail(f"attaching a function to class '{cls.name}' at run time is not supported",
                             node, "define it as a method of the class")
-        info = next((c.class_attrs[name] for c in cls.mro if not c.is_stub and name in c.class_attrs),
-                    None)
-        if info is None or info.owner is not cls:
-            if info is not None:
-                raise self.fail(f"assigning '{cls.name}.{name}' would create a new attribute that "
-                                f"hides '{info.owner.name}.{name}'", node,
-                                f"assign {info.owner.name}.{name}, or define it in class {cls.name}")
-            info = self.builder._attribute(cls, name, None, node)   # type: ignore[arg-type]
+        info = cls.class_attrs.get(name)
+        if info is None:
+            if any(p.name == name for c in cls.mro if not c.is_stub for p in c.dataclass_fields):
+                raise self.fail(f"assigning '{cls.name}.{name}', the default of a dataclass field, "
+                                "is not supported", node)
+            info = self.builder.late_attribute(cls, name, node)
+            self.prepare_attribute(cls, info)
+            for c in [*cls.mro, *cls.all_subclasses()]:
+                other = None if c.is_stub else c.class_attrs.get(name) or c.fields.get(name)
+                if other is not None:
+                    self.solver.unify(other.var, info.var)
             self.solver.changed = True
-        field = found[2] if found is not None and found[1] == "field" else None
-        if field is not None and field.init_from_classattr is info:
-            raise self.fail(f"'{name}' is assigned both on the class '{cls.name}' and on its "
-                            "instances", node, "use different names for the two")
-        info.assign_count += 1 if not self.memo(node, "counted", lambda: []) else 0
-        self.memo(node, "counted", lambda: []).append(1)
+        counted = self.memo(node, "counted", lambda: [])
+        if info not in counted:
+            counted.append(info)
+            info.assign_count += 1
         self.access(node, "classattr", info)
         self.flow(t, info.var)
 
@@ -383,7 +395,8 @@ class StatementMixin(CallMixin):
             else:
                 self.error(f"property '{name}' of '{cls.name}' object has no setter", node)
             return
-        if found is not None and found[0] == "field" and cls.dataclass_opts.get("frozen"):
+        if found is not None and found[0] == "field" and cls.dataclass_opts.get("frozen") \
+                and not getattr(node, "forced", False):
             if not self.in_try:
                 self.error(f"cannot assign to field '{name}' of a frozen dataclass", node)
             self.dynamic_attribute(node, base, name)
@@ -402,10 +415,6 @@ class StatementMixin(CallMixin):
         if not getattr(info, "prepared", False):
             self.prepare_attribute(info.owner, info)
             self.solver.changed = True
-        if info.init_from_classattr is not None \
-                and info.init_from_classattr.assign_count > 1:
-            raise self.fail(f"'{name}' is assigned both on the class and on its instances", node,
-                            "use different names for the two")
         self.access(node, "field", info)
         self.flow(t, info.var)
 
@@ -499,7 +508,10 @@ class StatementMixin(CallMixin):
             elif isinstance(t, REFERENCES):
                 self.error("exceptions must derive from BaseException", part)
             elif isinstance(t, (InstT, Con)) and not t.cls.is_exception:
-                self.error("exceptions must derive from BaseException", part)
+                if isinstance(t, InstT) and any(c.is_exception for c in t.cls.all_subclasses()):
+                    self.box(t)                               # a mixin: the object decides
+                else:
+                    self.error("exceptions must derive from BaseException", part)
 
     def st_Assert(self, node: ast.Assert) -> None:
         self.cond(node.test)
@@ -675,6 +687,8 @@ class StatementMixin(CallMixin):
         elif isinstance(cls, StubClass):
             prim = self.patterns._type(self.patterns.user(p.cls, self.module.scope))   # type: ignore
             narrowed = t if t is not ANY else prim if prim is not INT and prim is not BOTTOM else t
+            if self.program.has_value_enums(cls.name):        # `case str(x)`: x stays what it is
+                narrowed = t
             if cls.name in ("list", "dict", "set", "tuple", "frozenset") and t is ANY:
                 narrowed = self.memo(p, "narrowed", lambda: Con(
                     cls, tuple(Var(ANY) for _ in cls.type_params)))

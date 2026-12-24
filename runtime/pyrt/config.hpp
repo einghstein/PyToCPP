@@ -3,6 +3,8 @@
 // Generated code may define these before including pyrt.hpp:
 //   PYRT_BIGINT   py::Int has unlimited size (translate with --bigint)
 //   PYRT_THREADS  the program starts threads; a GIL is compiled in
+//   PYRT_SHARED_BASES  a class inherits from several exception classes, or from an exception
+//                 or Thread and something else: the runtime classes inherit virtually
 // Every translation unit of a program must use the same settings.
 #pragma once
 
@@ -35,6 +37,11 @@
 // path inlines well.
 #define PYRT_COLD [[gnu::cold, gnu::noinline]]
 #define PYRT_INLINE [[gnu::always_inline]] inline
+#ifdef PYRT_SHARED_BASES
+#define PYRT_BASE virtual
+#else
+#define PYRT_BASE
+#endif
 #define PYRT_LIKELY(x) __builtin_expect(static_cast<bool>(x), 1)
 
 #if defined(__SANITIZE_ADDRESS__)

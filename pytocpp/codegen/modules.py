@@ -14,20 +14,6 @@ from .emitter import Emitter
 from .support import support_code
 from .writer import Writer
 
-_NO_HEADER = {"builtins", "enum", "typing", "typing_extensions", "abc", "dataclasses",
-              "__future__", "contextlib", "collections.abc"}
-
-
-def header_of(module: str) -> Optional[str]:
-    """The runtime header of a Python standard module."""
-    if module in _NO_HEADER:
-        return None
-    return "mod_os.hpp" if module == "os.path" else f"mod_{module.replace('.', '_')}.hpp"
-
-
-# What needs mod_functools.hpp; wraps and total_ordering are resolved when translating.
-_FUNCTOOLS = {"reduce", "partial", "cmp_to_key", "singledispatch"}
-
 
 class ModuleWriter:
     """Writes the C++ of one Python module."""
@@ -227,16 +213,12 @@ def includes(gen: Generator) -> list[str]:
         lines.append("#define PYRT_FAST_FLOAT")
     if gen.program.uses_threads:
         lines.append("#define PYRT_THREADS")
+    # io.UnsupportedOperation is an OSError and a ValueError.
+    files = gen.opens_files and "ValueError" in gen.caught
+    if files or any(c.several_bases and c.stub_bases() for c in gen.program.classes):
+        lines.append("#define PYRT_SHARED_BASES")
     lines.append('#include "pyrt/pyrt.hpp"')
-    needed = set(gen.program.stub_modules) - {"functools"}
-    if gen.identifiers & _FUNCTOOLS:
-        needed.add("functools")
-    if any(f.cache for f in gen.program.functions):
-        needed.add("functools")
-    if not gen.identifiers & {"deque", "defaultdict", "Counter", "OrderedDict", "ChainMap"}:
-        needed.discard("collections")               # namedtuple needs no runtime support
-    headers = {header_of(m) for m in needed} - {None}
-    lines += [f'#include "pyrt/{h}"' for h in sorted(headers)]
+    lines += [f'#include "pyrt/{h}"' for h in gen.headers]
     return lines
 
 

@@ -13,6 +13,11 @@ struct ClassTag {
   bool (*is_exception)();
 };
 
+// isinstance(x, int) and isinstance(x, str) where x may be a member of an IntEnum or StrEnum.
+// Any::is<T>() leaves those out: it asks how the value is stored.
+template <class T>
+bool is_value(const Any& x);
+
 // isinstance(x, classes), type(x) is c and `except classes`, for classes in variables.
 bool is_instance(const Any& x, const Any& classes);
 bool type_is(const Any& x, const Any& c);
