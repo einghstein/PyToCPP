@@ -311,6 +311,7 @@ class Iter {
     if (!obj("throw").py_throw(std::make_exception_ptr(Raised(error)), out)) stop();
     return out;
   }
+  T throw_(const Any& error) const;  // an exception in a dynamic value
   void close() const { obj("close").py_close(); }
 
  private:
@@ -327,7 +328,11 @@ class Iter {
   Ref<IterObj<T>> p_;
 };
 
-// An Iter over any cursor.
+// An Iter over any cursor.  Over another Iter it can be a generator, which keeps its methods.
+template <class C>
+inline constexpr bool kIsIter = false;
+template <class T>
+inline constexpr bool kIsIter<Iter<T>> = true;
 template <class T, class C>
 class CursorIter final : public IterObj<T> {
  public:
@@ -337,14 +342,39 @@ class CursorIter final : public IterObj<T> {
     if constexpr (std::same_as<E, T>) {
       return cursor_.step(out);
     } else {
-      E e{};
-      if (!cursor_.step(e)) return false;
-      out = cast<T>(std::move(e));
-      return true;
+      return converted(out, [&](E& e) { return cursor_.step(e); });
     }
+  }
+  bool py_send(const Any& value, T& out) override {
+    if constexpr (kIsIter<C>) {
+      return converted(out, [&](auto& e) { return cursor_.get()->py_send(value, e); });
+    } else {
+      return IterObj<T>::py_send(value, out);
+    }
+  }
+  bool py_throw(std::exception_ptr error, T& out) override {
+    if constexpr (kIsIter<C>) {
+      return converted(out, [&](auto& e) { return cursor_.get()->py_throw(error, e); });
+    } else {
+      return IterObj<T>::py_throw(error, out);
+    }
+  }
+  void py_close() override {
+    if constexpr (kIsIter<C>) cursor_.get()->py_close();
+  }
+  Any py_return_value() override {
+    if constexpr (kIsIter<C>) return cursor_.get()->py_return_value();
+    return Any();
   }
 
  private:
+  template <class F>
+  static bool converted(T& out, F step) {
+    typename C::value_type e{};
+    if (!step(e)) return false;
+    out = cast<T>(std::move(e));
+    return true;
+  }
   C cursor_;
 };
 

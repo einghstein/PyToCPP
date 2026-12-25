@@ -255,6 +255,12 @@ Closing a generator destroys its frame. Only a `yield` inside `try` or `with` (e
 `co_yield py::in_try(x)`) gets GeneratorExit thrown into it, because C++ exceptions are slow.
 Functions never called keep annotation seeds, everything else ANY.
 
+**Statements with a `co_yield` or `co_await`.** g++ 14 gets three things wrong in them; clang++ does not.
+It computes the side of `?:`, `&&` or `||` that is not chosen, it runs the `co_yield` before earlier
+items of a braced list, and it crashes on a `co_yield` inside `?:`. So `steady()` puts such a condition
+into a lambda, `operands()` keeps earlier values in variables, and `_stepwise()` turns `a and (yield b)`
+into `if`. `tests/cases/mixed/yield_of_a_condition.py` has every form.
+
 `CallInfo.kind == 'special'` names: `print isinstance issubclass type super hasattr getattr
 setattr callable id zip map filter min max sum dict` and others that stubs
 cannot express. Prefer stubs with overloads wherever possible.

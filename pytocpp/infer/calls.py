@@ -610,6 +610,10 @@ class CallMixin(StubCallMixin):
     # -- builtins handled by name ---------------------------------------------------
     def call_special(self, node: ast.Call, full: str, name: str) -> Type:
         node.func.ty = ANY                                    # type: ignore[attr-defined]
+        if full in ("functools.lru_cache", "functools.cache"):      # not as a decorator
+            module = self.registry.module("functools")
+            assert module is not None
+            return self.call_stub_ref(node, StubRef(module.functions[f"_{name}"]))
         node.call = CallInfo("special", name)                 # type: ignore[attr-defined]
         handler = getattr(self, f"s_{name.strip('_')}", None)
         if handler is None:
@@ -877,13 +881,33 @@ class CallMixin(StubCallMixin):
             call.target, call.recv = "dataclass_replace", node.args[0]
         if self.pending(t):
             return BOTTOM
-        if not isinstance(t, InstT) or not (t.cls.is_dataclass or t.cls.is_namedtuple):
+        known = isinstance(t, InstT) and (t.cls.is_dataclass or t.cls.is_namedtuple)
+        if call.target == "dataclass_replace" and (t is ANY or known and any(k.arg is None for k in node.keywords)):
+            return self._replace_by_name(node, t)
+        if not known:
             return self.error("replace() needs a dataclass instance of a known class", node)
         self._changed_fields(node, t.cls)
         for cls in t.cls.all_subclasses():                    # the copy is one of these, too
             if cls.is_dataclass:
                 for p in cls.dataclass_fields:
                     self.box(p.info.var)
+        return t
+
+    def _replace_by_name(self, node: ast.Call, t: Type) -> Type:
+        """replace(x, **changes), or replace(x, a=1) with x of any class: the object does it itself."""
+        node.call.target = "dataclass_replace_by_name"        # type: ignore[attr-defined]
+        for k in node.keywords:
+            given = self.expr(k.value)
+            if k.arg is not None:
+                self.box(given)
+        related = self.program.classes if t is ANY else [t.cls, *t.cls.all_subclasses()]    # type: ignore
+        for cls in related:
+            if cls.is_dataclass and t is not ANY and "__init__" in cls.methods:
+                raise self.fail(f"replace() with ** is not supported for '{cls.name}', which has its own __init__", node)
+            if cls.is_dataclass:                              # the copy gets them from dynamic values
+                for p in cls.dataclass_fields:
+                    self.box(p.info.var)
+        self.box(t)
         return t
 
     def _as_container(self, node: ast.Call, kind: str) -> Type:

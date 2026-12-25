@@ -112,7 +112,9 @@ class FlowMixin(EmitterBase):
             done = self.names.fresh("completed")
             self.out.line(f"bool {done} = false;")
         stored = None
-        if any(contains_yield(h.body) for h in node.handlers):
+        # C++ allows no co_await in a handler: `yield`, and `return x` of a generator.
+        if any(contains_yield(h.body) or self.is_generator() and any(
+                isinstance(s, ast.Return) and s.value is not None for s in _own_level(h.body)) for h in node.handlers):
             stored = self.names.fresh("caught")
             self.out.line(f"std::optional<py::Raised> {stored};")
         self.out.line("try {")

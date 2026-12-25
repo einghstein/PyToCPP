@@ -98,9 +98,11 @@ class ClosureMixin(EmitterBase):
         """Run with the comprehension's variables visible."""
         names = [i.cpp_name for i in node.scope.values()]
         self.comp_names = self.comp_names + names
+        suspends, self.suspends = self.suspends, False
         try:
             run()
         finally:
+            self.suspends = suspends
             self.comp_names = self.comp_names[:len(self.comp_names) - len(names)]
 
     # -- comprehensions ----------------------------------------------------
@@ -189,7 +191,9 @@ class ClosureMixin(EmitterBase):
         args += more_args
 
         def body() -> None:
+            child.suspends = True
             child.out.line(f"co_yield {child.value(node.elt, elem).code};")
+            child.suspends = False
 
         child.comp_names = list(self.comp_names)
         child._scoped(node, lambda: child._comp_loops(

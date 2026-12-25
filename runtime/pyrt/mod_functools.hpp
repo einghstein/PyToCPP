@@ -229,6 +229,71 @@ Any partial_any(const Any& function, const Dict<Str, Any>& keywords, const A&...
   return partial_any_star(function, keywords, VTuple<Any>::make(Tuple<value_t<A>...>(args...)));
 }
 
+// ---- lru_cache(f), called while the program runs ----------------------------
+class CachedCall final : public Object {
+ public:
+  CachedCall(Any function, const OptInt& maxsize, bool typed) : function_(std::move(function)), typed_(typed), memo_(maxsize) {}
+  Str py_type_name() override { return "functools._lru_cache_wrapper"; }
+  Any py_call(const Args& args) override {
+    return memo_([&] { return function_.call_args(args); }, key(args));
+  }
+  Any py_getattr(std::string_view name) override {
+    if (name == "__wrapped__") return function_;
+    if (name == "__name__" || name == "__qualname__" || name == "__doc__") return function_.getattr(name);
+    return Object::py_getattr(name);
+  }
+  Any py_call_method(std::string_view name, const Args& args) override {
+    if (name == "cache_info") return BoundArgs(name, args, {}, 0), Any(memo_.cache_info());
+    if (name == "cache_clear") return BoundArgs(name, args, {}, 0), memo_.cache_clear(), Any();
+    return Object::py_call_method(name, args);
+  }
+
+ private:
+  struct KeywordMark final : Object {
+    Str py_type_name() override { return "object"; }
+  };
+  Any key(const Args& args) const {
+    if (!typed_ && args.kw.empty() && args.pos.size() == 1 && (args.pos[0].is_int() || args.pos[0].is_str())) return args.pos[0];
+    static const Any mark{make<KeywordMark>()};               // f(1, "a", 2) is not f(1, a=2)
+    auto parts = List<Any>::make();
+    for (const Any& x : args.pos) parts.append(x);
+    if (!args.kw.empty()) parts.append(mark);
+    for (const auto& [name, x] : args.kw) parts.append(Any(name)), parts.append(x);
+    if (typed_) {
+      for (const Any& x : args.pos) parts.append(Any(type_name(x)));
+      for (const auto& [name, x] : args.kw) parts.append(Any(type_name(x)));
+    }
+    return Any(VTuple<Any>::make(parts));
+  }
+
+  Any function_;
+  bool typed_;
+  Memo<Any(Any)> memo_;
+};
+class CacheMaker final : public Object {  // lru_cache(maxsize=10), which then takes the function
+ public:
+  CacheMaker(const OptInt& maxsize, bool typed) : maxsize_(maxsize), typed_(typed) {}
+  Str py_type_name() override { return "function"; }
+  Any py_call(const Args& args) override {
+    const BoundArgs a("decorating_function", args, {"user_function"}, 1);
+    return Any(make<CachedCall>(a[0], maxsize_, typed_));
+  }
+
+ private:
+  OptInt maxsize_;
+  bool typed_;
+};
+inline Any lru_cache(const Any& maxsize = Int(128), const Any& typed = false) {
+  if (callable(maxsize)) return Any(make<CachedCall>(maxsize, Int(128), bool_(typed)));
+  if (!is_none(maxsize) && !maxsize.is_int() && !maxsize.is_bool())
+    throw_type_error("Expected first argument to be an integer, a callable, or None");
+  return Any(make<CacheMaker>(is_none(maxsize) ? OptInt() : OptInt(cast<Int>(maxsize)), bool_(typed)));
+}
+inline Any cache(const Any& function) {
+  if (!callable(function)) throw_type_error("the first argument must be callable");
+  return Any(make<CachedCall>(function, OptInt(), false));
+}
+
 // ---- cmp_to_key ------------------------------------------------------------
 // A value ordered by an old-style comparison function.
 template <class T>

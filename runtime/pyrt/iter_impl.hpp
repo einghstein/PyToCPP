@@ -73,6 +73,15 @@ T enter_context(const Iter<T>& generator) {
   return value;
 }
 // Leaves the generator; true when it swallowed the exception.
+namespace detail {
+inline Ref<BaseException> as_exception(const Any& e);
+}
+template <class T>
+T Iter<T>::throw_(const Any& error) const {
+  if (!dynamic_cast<BaseException*>(error.object()) && !(error.object() && error.object()->py_class()))
+    throw_type_error("exceptions must be classes or instances deriving from BaseException, not " + type_name_std(error));
+  return throw_(detail::as_exception(error));
+}
 template <class T>
 bool exit_context(const Iter<T>& generator, const Any& exc) {
   if (is_none(exc)) {

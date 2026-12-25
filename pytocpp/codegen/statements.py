@@ -8,7 +8,7 @@ from typing import Optional
 from ..errors import TranslateError
 from ..model import ClassInfo, FuncInfo, ModuleInfo, StubClass, VarInfo
 from ..types import ANY, NONE, InstT, type_of
-from .analysis import FUNCTIONS, Placement, is_true
+from .analysis import FUNCTIONS, Placement, is_true, yields
 from .base import EmitterBase, Frame
 from .bridges import BINARY
 from .writer import P_OR, Ex, Writer
@@ -72,6 +72,14 @@ class StatementMixin(EmitterBase):
         return {n.target.sym for root in nodes for n in ast.walk(root)
                 if isinstance(n, ast.NamedExpr)}
 
+    def _suspends(self, node: ast.stmt) -> bool:
+        """Does the C++ of this statement, without those inside it, get a co_yield or co_await?"""
+        if not self.is_generator():
+            return False
+        return isinstance(node, ast.Return) or any(
+            self._suspends(n) if isinstance(node, ast.If) and isinstance(n, ast.If) and n in node.orelse
+            else not isinstance(n, ast.stmt) and yields(n) for n in ast.iter_child_nodes(node))
+
     def statement(self, node: ast.stmt) -> None:
         handler = getattr(self, "_s_" + type(node).__name__, None)
         if handler is None:
@@ -90,12 +98,14 @@ class StatementMixin(EmitterBase):
         self.declarable = self.placement.at.get(id(node), set())
         self.walrus = self._walrus_names(node)
         mark = len(self.out.lines)
+        suspends, self.suspends = self.suspends, self._suspends(node)
         try:
             handler(node)
         except TranslateError as error:
             if error.path is None:
                 error.path = self.module.path
             raise
+        self.suspends = suspends
         self.declarable, self.walrus, self.vars.declared = saved, walrus, declared
         self._trailing_comment(node, mark)
         self.last_line = max(self.last_line, node.end_lineno or 0)

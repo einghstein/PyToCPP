@@ -1,0 +1,70 @@
+[port]
+name = "Little Haven"
+trucks = 6
+length = "7 days"
+seed = 7
+
+[[quay]]
+name = "North"
+length = 300
+cranes = 3
+
+[[quay]]
+name = "South"
+length = 180
+cranes = 2
+
+[[block]]
+name = "A"
+kind = "dry"
+bays = 60
+height = 6
+
+[[block]]
+name = "R"
+kind = "reefer"
+bays = 45
+height = 4
+
+[[block]]
+name = "H"
+kind = "hazard"
+bays = 50
+height = 1
+
+[roads]
+ways = [["North", "K1", "K2", "A"], ["South", "K2", "R"], ["K1", "H"], ["R", "H"]]
+oneway = [["A", "K3", "North"]]
+
+[roads.places]
+North = [0, 0]
+South = [0, 400]
+K1 = [200, 50]
+K2 = [220, 380]
+K3 = [500, -40]
+A = [600, 300]
+R = [450, 500]
+H = [900, 60]
+
+[traffic]
+every = "1h 10min"
+cargo = [10, 40]
+express = 0.2
+names = ["Aurora", "Borealis", "Cygnus", "Dagny", "Eos"]
+
+[traffic.mix]
+dry = 8
+reefer = 2
+hazard = 0.5
+
+[tariff]
+berth_hour = "420.50 EUR"
+move = 88
+
+[[storm]]
+at = "2 days 6h"
+lasts = "5h"
+
+[[storm]]
+at = "5 days"
+lasts = "90 min"

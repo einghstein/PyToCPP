@@ -92,6 +92,12 @@ inline py::Any record_dict(const py::Any& x) {
     return x.getattr("__asdict__");
 }"""
 
+_REPLACED = """// replace(x, ...) when the object itself has to make the copy.
+inline py::Any replaced(const py::Any& x, const py::Args& changes) {
+    if (!x.hasattr("__replace__")) py::throw_type_error("replace() should be called on dataclass instances");
+    return x.call_method_args("__replace__", changes);
+}"""
+
 _INTERN = """// A name for FuncMeta that is only known at run time (functools.wraps).
 inline const char* intern(const py::Str& name) {
     static std::set<std::string> names;
@@ -100,7 +106,7 @@ inline const char* intern(const py::Str& name) {
 
 NAMESPACE = "pygen"
 HELPERS = {"type_of": _CLASS_VALUE, "unpack_star": _UNPACK_STAR,
-           "as_plain": _AS_PLAIN, "record_dict": _RECORD_DICT,
+           "as_plain": _AS_PLAIN, "record_dict": _RECORD_DICT, "replaced": _REPLACED,
            "intern": _INTERN}
 
 

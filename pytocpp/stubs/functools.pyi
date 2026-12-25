@@ -40,6 +40,12 @@ def partial(func: Callable[[A, B, C, D], R], a: A, b: B, c: C) -> Callable[[D], 
 @cpp("py::functools::partial_any")
 def partial(func: Any, *args: Any, **kwargs: Any) -> Any: ...
 
+# lru_cache and cache called as functions: self.find = lru_cache(maxsize=None)(self._find)
+@cpp("py::functools::lru_cache")
+def _lru_cache(maxsize: Any = 128, typed: Any = False) -> Any: ...
+@cpp("py::functools::cache")
+def _cache(user_function: Any) -> Any: ...
+
 # The type of f.cache_info() for a function decorated with @cache / @lru_cache.
 @ref
 class CacheInfo:

@@ -132,7 +132,7 @@ Each module offers its commonly used functions, not everything in it.
 | Data | `collections` `copy` `dataclasses` `enum` `heapq` `bisect` `queue` |
 | Functions | `functools` `itertools` `operator` `contextlib` (only `contextmanager`) |
 | Maths | `math` `random` `statistics` `fractions` |
-| Text | `re` `string` `textwrap` `json` `csv` `html` (only `escape`) `xml.sax.saxutils` (`escape`, `unescape`, `quoteattr`) |
+| Text | `re` `string` `textwrap` `json` `csv` `tomllib` `html` (only `escape`) `xml.sax.saxutils` (`escape`, `unescape`, `quoteattr`) |
 | Programs | `argparse` `logging` |
 | Binary data | `struct` `io` `base64` `binascii` `hashlib` `hmac` `zlib` (only `crc32` and `adler32`) |
 | Files and system | `os` `os.path` `pathlib` `shutil` `tempfile` `sys` |
@@ -143,7 +143,7 @@ Each module offers its commonly used functions, not everything in it.
 | Hints and classes | `typing` `abc` `collections.abc` `types` (only `SimpleNamespace`) |
 
 The exact list of functions is in `pytocpp/stubs/<module>.pyi`; `argparse`, `html`, `logging`,
-`shutil`, `tempfile`, `textwrap`, `urllib.parse` and `xml.sax.saxutils` are Python files in `pytocpp/library/`, which are
+`shutil`, `tempfile`, `textwrap`, `tomllib`, `urllib.parse` and `xml.sax.saxutils` are Python files in `pytocpp/library/`, which are
 translated with your program, so they make compiling slower. Using something that is
 missing gives an error with the line number. A seeded `random` gives the same numbers as
 Python. `datetime` knows `timezone` and UTC offsets, but not `zoneinfo`, `fold` or `time` objects

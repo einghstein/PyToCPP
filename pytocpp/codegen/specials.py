@@ -301,6 +301,8 @@ class SpecialMixin(EmitterBase):
     def _attribute_name(self, node: ast.Call) -> Ex:
         """The name as the string_view the runtime takes."""
         name = self.value(node.args[1], STR)
+        if not isinstance(node.args[1], (ast.Constant, ast.Name)):
+            name = self.temp(name)                            # the view must not outlive it
         return name if name.raw else Ex(f"{name.paren(P_PRIMARY)}.view()", STR)
 
     def _special_hasattr(self, node: ast.Call, call: CallInfo) -> Ex:
@@ -318,8 +320,8 @@ class SpecialMixin(EmitterBase):
         target, name, default = self.operands(parts)
         if not isinstance(node.args[0], ast.Name):
             target = self.temp(target)
-        if not isinstance(node.args[1], (ast.Constant, ast.Name)):
-            name = Ex(f"{self.temp(self.value(node.args[1], STR)).code}.view()", STR)
+        if not isinstance(node.args[2], (ast.Constant, ast.Name)):
+            default = self.temp(default)                      # Python evaluates it in any case
         return Ex(f"{target.code}.hasattr({name.code}) ? {target.code}.getattr({name.code}) : "
                   f"{default.code}", ANY, P_ASSIGN)
 
@@ -467,6 +469,13 @@ class SpecialMixin(EmitterBase):
         return Ex(f"py::make<{self.class_ref(cls)}>({', '.join(a.code for a in args)})", InstT(cls))
 
     _special_namedtuple_replace = _special_dataclass_replace
+
+    def _special_dataclass_replace_by_name(self, node: ast.Call, call: CallInfo) -> Ex:
+        """replace(x, **changes), or with an x whose class only the running program knows"""
+        target = self.boxed(call.recv)
+        named = ast.copy_location(ast.Call(node.func, [], node.keywords), node)
+        copy = Ex(f"{self.support('replaced')}({target.code}, {self.args_object(named).code})", ANY)
+        return self.types.convert(copy, self.ty(node))
 
     def _special_namedtuple_asdict(self, node: ast.Call, call: CallInfo) -> Ex:
         ty = self.ty(node)

@@ -101,6 +101,10 @@ pages, with its own template language, TOML reader, plugins and a cache. Its tem
 attributes by name, so most of it stays dynamic. Try
 `./py2cpp examples/quill/main.py --run -- build examples/quill/site -o /tmp/quill-site`.
 
+`examples/harbor/` simulates a container port (16 files, 2,000 lines): ships, cranes and trucks are
+generators that wait for events, and it compares planning rules on several threads. Try
+`./py2cpp examples/harbor/main.py --run -- run examples/harbor/scenarios/small.toml`.
+
 ## What works
 
 - **Language:** functions, closures, decorators (on functions, methods and classes), generators, comprehensions, `match`,
@@ -121,7 +125,7 @@ attributes by name, so most of it stays dynamic. Try
   Text files are in UTF-8 (with or without a byte order mark), ASCII or Latin-1
 - **Library:** `argparse base64 binascii bisect collections copy csv datetime enum fractions
   functools hashlib heapq hmac io itertools json logging math operator os pathlib queue random
-  re shutil socket statistics string struct sys tempfile textwrap threading time`,
+  re shutil socket statistics string struct sys tempfile textwrap threading time tomllib`,
   `concurrent.futures` and `urllib.parse`, each with its commonly used functions, and
   `types.SimpleNamespace`, `html.escape`, `xml.sax.saxutils.escape`, `zlib.crc32` and
   `zlib.adler32`. Seeded `random` gives the same numbers as

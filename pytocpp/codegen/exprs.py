@@ -13,7 +13,7 @@ from ..types import (ANY, BOOL, FLOAT, INT, NONE, STR, ClassT, Con, FuncT, InstT
 from .analysis import yields
 from .base import EmitterBase
 from .context import class_has_member
-from .cpptypes import slot
+from .cpptypes import needs_init, slot
 from .literals import constant, string_literal
 from .writer import (P_ADD, P_AND, P_ASSIGN, P_COND, P_EQ, P_MUL, P_OR, P_PRIMARY, P_REL,
                      P_UNARY, Ex, join_code)
@@ -51,7 +51,7 @@ class ExpressionMixin(EmitterBase):
         handler: Optional[Callable] = getattr(self, "_x_" + type(node).__name__, None)
         if handler is None:
             raise self.error(f"{type(node).__name__} expressions are not supported", node)
-        ex = handler(node, slot(want) if want is not None else None)
+        ex = self.steady(handler(node, slot(want) if want is not None else None))
         # A variable narrowed by isinstance() or `is not None` has a wider slot.
         if isinstance(node, (ast.Name, ast.Attribute, ast.Subscript)) and not ex.raw:
             ty = self.ty(node)
@@ -190,15 +190,35 @@ class ExpressionMixin(EmitterBase):
             return Ex("true" if const else "false", BOOL)
         if isinstance(node, ast.BoolOp):
             is_or = isinstance(node.op, ast.Or)
+            if yields(node):
+                return self._stepwise(BOOL, [lambda v=v: self.truth(v) for v in node.values],
+                                      lambda so_far: self.negate(so_far) if is_or else so_far)
             prec, sign = (P_OR, "||") if is_or else (P_AND, "&&")
             parts = [self.truth(node.values[0])]
             parts += [self.isolated(lambda v=v: self.truth(v), v) for v in node.values[1:]]
             # `a && b` inside `||` gets parentheses: g++ asks for them.
             codes = [p.paren(P_EQ if is_or and p.prec == P_AND else prec) for p in parts]
-            return Ex(f" {sign} ".join(codes), BOOL, prec)
+            return self.steady(Ex(f" {sign} ".join(codes), BOOL, prec))
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
             return self.negate(self.truth(node.operand))
         return self.truthy(self.expr(node))
+
+    def _stepwise(self, ty: Type, steps: list[Callable[[], Ex]], go_on: Callable[[Ex], Ex]) -> Ex:
+        """`a and (yield b)`: each step in an `if` of its own, for C++ has no co_yield in `?:`
+        that every compiler gets right."""
+        result = Ex(self.names.fresh("tmp"), ty)
+        self.out.line(f"{self.types.slot(ty)} {result.code} = {self.types.convert(steps[0](), ty).code};")
+
+        def rest(i: int) -> None:
+            if i < len(steps):
+                self.out.line(f"if ({go_on(result).code}) {{")
+                with self.out.indent():
+                    self.out.line(f"{result.code} = {self.types.convert(steps[i](), ty).code};")
+                    rest(i + 1)
+                self.out.line("}")
+
+        rest(1)
+        return result
 
     def negate(self, ex: Ex) -> Ex:
         for plus, minus in ((" == ", " != "), (" != ", " == ")):
@@ -236,6 +256,9 @@ class ExpressionMixin(EmitterBase):
             return self.truth(node)
         ty = slot(ty)
         is_or = isinstance(node.op, ast.Or)
+        if yields(node):
+            return self._stepwise(ty, [lambda v=v: self.value(v, ty, explicit=True) for v in node.values],
+                                  lambda so_far: self.negate(self.truthy(so_far)) if is_or else self.truthy(so_far))
 
         def chain(values: list[ast.expr]) -> Ex:
             head, rest = values[0], values[1:]
@@ -259,6 +282,15 @@ class ExpressionMixin(EmitterBase):
             return self.expr(node.body if const else node.orelse, want)
         ty = slot(self.ty(node))
         test = self.truth(node.test)
+        if yields(node):                    # an ordinary `if`, see _stepwise()
+            result = Ex(self.names.fresh("tmp"), ty)
+            self.out.line(f"{self.types.slot(ty)} {result.code}{needs_init(ty)};")
+            for head, part in ((f"if ({test.code}) {{", node.body), ("} else {", node.orelse)):
+                self.out.line(head)
+                with self.out.indent():
+                    self.out.line(f"{result.code} = {self.value(part, ty).code};")
+            self.out.line("}")
+            return result
 
         def branch(part: ast.expr) -> Ex:
             return self.isolated(lambda: self.expr(part, ty), part)
@@ -375,6 +407,14 @@ class ExpressionMixin(EmitterBase):
             return self.compare(node.ops[0], node.left, node.comparators[0], calls[0], node)
         # a < b < c: middle operands are evaluated once, later ones only if needed.
         operands = [node.left, *node.comparators]
+        if yields(node):
+            done = [self.temp(self.own(node.left))]
+
+            def link(i: int) -> Ex:
+                done.append(self.temp(self.own(operands[i + 1])))
+                return self.compare(node.ops[i], operands[i], operands[i + 1], calls[i], node, (done[i], done[i + 1]))
+
+            return self._stepwise(BOOL, [lambda i=i: link(i) for i in range(len(node.ops))], lambda so_far: so_far)
         done = [self.expr(node.left) if self._simple(node.left)
                 else self.temp(self.own(node.left))]
 

@@ -525,7 +525,9 @@ class BridgeMixin(EmitterBase):
             body = [f'if (name == "{n}") return {code};' for n, code in reads]
             out.append(Bridge("py::Any", "py_getattr", "std::string_view name",
                               [*body, f"return {base}::py_getattr(name);"]))
-        known = [n for n, _ in reads] + ["__call__"] * ("__call__" in own_methods)      # for callable(x)
+        by_name = "dataclass_replace_by_name" in self.gen.record_calls
+        copies = cls.is_dataclass and (by_name or "dataclass_replace" in self.gen.record_calls and self.has_relatives(cls))
+        known = ["__replace__"] * copies + [n for n, _ in reads] + ["__call__"] * ("__call__" in own_methods)      # for callable(x)
         known += [n for n in sorted(own_methods) if n in attrs and n.startswith("__") and n not in known]
         if known:
             test = " || ".join(f'name == "{n}"' for n in known)
@@ -540,8 +542,17 @@ class BridgeMixin(EmitterBase):
         calls += not_callable
         if cls.is_namedtuple:
             calls += self._namedtuple_calls(cls, methods)
-        if cls.is_dataclass and "dataclass_replace" in self.gen.record_calls and self.has_relatives(cls):
-            calls += self._replace_call(cls, "__replace__", "replace")
+        if copies:
+            fixed = " || ".join(f'n == "{p.name}"' for p in cls.dataclass_fields if not p.init)
+            if fixed:
+                calls.append(f'if (name == "__replace__") for (const auto& [n, x] : args.kw) if ({fixed}) '
+                             'py::throw_error<py::TypeError>("field " + n.to_std() + " is declared with init=False, '
+                             'it cannot be specified with replace()");')
+            if "__init__" in cls.methods:
+                calls.append(f'if (name == "__replace__") py::throw_type_error("replace() is not supported for '
+                             f"'{cls.name}', which has its own __init__\");")
+            else:
+                calls += self._replace_call(cls, "__replace__", f"{cls.name}.__init__")
         if calls:
             out.append(Bridge("py::Any", "py_call_method",
                               "std::string_view name, const py::Args& args",

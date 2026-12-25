@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import re
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Callable, Iterator, Optional
@@ -17,6 +18,24 @@ from .support import NAMESPACE
 from .writer import Ex, Writer, join_code
 
 _KEEP = "py::keep("                         # see BaseMixin.kept()
+_TEXT = re.compile(r'"(?:\\.|[^"\\])*"')
+_BRACES = re.compile(r"\{([^{}]*)\}")
+_HARMLESS = re.compile(r"\bpy::(?:Any|Str|truthy|is_none|len)\(")
+_SUSPENDS = re.compile(r"\bco_(?:yield|await)\b")
+_CHOICE = re.compile(r" \? | && | \|\| ")
+_WORK = re.compile(r"[\w>\])]\(|[\[*/%^~{]|->|<<|>>| [+-] ")
+
+
+def _risky_choice(code: str) -> bool:
+    """Does C++ code outside of lambdas compute something only under a condition?"""
+    if not _CHOICE.search(code):
+        return False
+    code = _TEXT.sub("0", code)
+    while "{" in code:
+        code, count = _BRACES.subn(lambda m: "" if ";" in m[1] else f"<{m[1]}>(0)", code)
+        if not count:
+            break
+    return bool(_CHOICE.search(code) and _WORK.search(_HARMLESS.sub("(", code)))
 
 
 @dataclass
@@ -54,6 +73,7 @@ class EmitterBase:
         self.vars = Bindings()
         self.forward: set[FuncInfo] = set()     # nested functions declared as py::Func
         self.comp_names: list[str] = []         # comprehension variables in scope
+        self.suspends = False                   # the C++ statement has a co_yield, see steady()
 
     # -- errors ------------------------------------------------------------
     def error(self, message: str, node: Optional[ast.AST],
@@ -87,6 +107,18 @@ class EmitterBase:
         return Ex(join_code("[&] {", [*buffer.lines, *last.split("\n")], "}()"), ex.ty,
                   raw=ex.raw, void=ex.void)
 
+    def steady(self, ex: Ex) -> Ex:
+        """A condition in the same C++ statement as a co_yield or co_await.
+
+        g++ (14 and others) moves the temporaries of such a statement in front of it, also
+        those of the side of `?:`, `&&` or `||` that is not chosen: `yield f(x) if c else 0`
+        called f() every time.  Inside a lambda it does not."""
+        if not self.suspends or _SUSPENDS.search(ex.code) or not _risky_choice(ex.code):
+            return ex
+        if ex.raw:
+            return Ex(f"[&]() -> {self.types.slot(ex.ty)} {{ return {ex.code}; }}()", ex.ty)
+        return Ex(f"[&] {{ return {ex.code}; }}()", ex.ty, void=ex.void)
+
     def temp(self, ex: Ex, base: str = "tmp") -> Ex:
         """Evaluate now, use later."""
         if ex.void:
@@ -114,6 +146,8 @@ class EmitterBase:
         but only gets references, which are read at the end (`(self.x, self.change())`).
         ``inside`` is what the called function does while it still has such references.
         """
+        if self.suspends and any(node is not None and yields(node) for node, _ in parts[1:]):
+            ordered = receiver = False                        # not in g++, once there is a co_yield
         done: list[tuple[Effects, Ex, list[str]]] = []
         for node, emit in parts:
             with self.capture() as buffer:

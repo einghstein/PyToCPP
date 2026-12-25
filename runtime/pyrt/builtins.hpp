@@ -397,6 +397,30 @@ auto select_or_default(const X& iterable, F& key, const D& fallback) {
   if (select<Order>(cursor(iterable), key, best)) return to_value<R>(std::move(best));
   return to_value<R>(value_t<D>(fallback));
 }
+template <class R, class C>
+struct Converting {  // the items of a cursor as values of type R
+  using value_type = R;
+  C items;
+  bool step(R& out) {
+    typename C::value_type item{};
+    if (!items.step(item)) return false;
+    out = to_value<R>(std::move(item));
+    return true;
+  }
+};
+// The result type is known: (1, 2) may have to become a tuple that can also be None.
+template <class Order, class R, class X, class F, class D>
+R select_or(const X& iterable, F& key, const D& fallback) {
+  auto items = cursor(iterable);
+  R best{};
+  bool found;
+  if constexpr (std::same_as<elem_t<X>, R>) {
+    found = select<Order>(std::move(items), key, best);
+  } else {
+    found = select<Order>(Converting<R, decltype(items)>{std::move(items)}, key, best);
+  }
+  return found ? best : to_value<R>(value_t<D>(fallback));
+}
 template <class Order, class A>
 A select_value(A a) {
   return a;
@@ -434,6 +458,10 @@ auto select_value_by(const A& a, const B& b, F& key, const Rest&... rest) {
     requires KeyFor<F, X>                                                                      \
   auto name(const X& iterable, F key, const D& fallback) {                                     \
     return detail::select_or_default<detail::Order>(iterable, key, fallback);                  \
+  }                                                                                            \
+  template <class R, class X, class F, class D>                                                \
+  R name##_or(const X& iterable, F key, const D& fallback) {                                   \
+    return detail::select_or<detail::Order, R>(iterable, key, fallback);                       \
   }                                                                                            \
   template <class A, class B, class... Rest>                                                   \
     requires(!KeyFor<B, A>)                                                                    \

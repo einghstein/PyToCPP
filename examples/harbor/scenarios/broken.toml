@@ -1,0 +1,25 @@
+[port]
+trucks = "many"
+policy = "lazy"
+length = "a week"
+
+[[quay]]
+name = "East"
+length = -5
+
+[[block]]
+name = "A"
+kind = "wet"
+bays = 3
+
+[roads]
+ways = [["East", "Nowhere", "Elsewhere"]]
+places = { East = [0, 0] }
+
+[traffic]
+cargo = [9, 3]
+mix = { dry = 1, liquid = 2 }
+
+[tariff]
+move = "12.345"
+tip = 5
