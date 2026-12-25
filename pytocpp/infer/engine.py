@@ -306,7 +306,7 @@ class EngineBase:
                         self.cloner.for_class(self, func, cls)
         for cls in self.program.classes:
             attrs = self.program.attrs_of(cls)
-            for name in self.program.dynamic_methods | attrs:
+            for name in sorted(self.program.dynamic_methods | attrs):
                 if name in cls.methods:
                     self.make_dynamic(cls.methods[name])
                 if name in cls.properties:

@@ -4,6 +4,7 @@ from __future__ import annotations
 import ast
 import importlib
 import os
+import warnings
 from pathlib import Path
 from typing import Any, Optional
 
@@ -167,7 +168,9 @@ class ClassBuilder:
                 continue
             os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
             try:
-                real = getattr(importlib.import_module(base.module.name), base.name, None)
+                with warnings.catch_warnings():      # what pygame says about itself is not about this program
+                    warnings.simplefilter("ignore")
+                    real = getattr(importlib.import_module(base.module.name), base.name, None)
             except ImportError:                      # pygame need not be installed
                 return
             for name, method in cls.methods.items():

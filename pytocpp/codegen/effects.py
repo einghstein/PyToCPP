@@ -93,7 +93,7 @@ CHANGES = Effects(reads=True, writes=True)
 
 class EffectAnalysis:
     def __init__(self, program: Optional[Program] = None) -> None:
-        self._memo: dict[int, Effects] = {}
+        self._memo: dict[int, tuple[ast.AST, Effects]] = {}    # with the node: a freed one gives its id away
         self._quiet_memo: dict[FuncInfo, bool] = {}
         self._program = program
         self._loud: Optional[set[str]] = None   # see _hidden_calls()
@@ -107,8 +107,8 @@ class EffectAnalysis:
             self._find_loud()
         found = self._memo.get(id(node))
         if found is None:
-            found = self._memo[id(node)] = self._compute(node)
-        return found
+            found = self._memo[id(node)] = (node, self._compute(node))
+        return found[1]
 
     def lent(self, node: ast.AST) -> Effects:
         """``of(node)`` if the C++ expression is a reference to a variable or an element.

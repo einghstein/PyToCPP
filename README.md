@@ -234,4 +234,5 @@ dynamic instead of being converted.
 
 `python3 tests/run.py [filter] [-j N]` runs the programs in `tests/cases` with Python
 and as C++ and compares output and exit code. The pygame programs run without a window and are skipped
-where pygame or SDL2 is missing. `python3 tests/bench.py` measures speed.
+where pygame or SDL2 is missing. `python3 tests/bench.py` measures speed, and
+`python3 tests/same_twice.py [filter] [-j N]` checks that translating a program again gives the same C++.

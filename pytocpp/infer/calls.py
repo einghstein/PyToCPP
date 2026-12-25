@@ -785,7 +785,7 @@ class CallMixin(StubCallMixin):
                 known |= names
                 self.solver.changed = True
             if value is not None and not self.pending(value):
-                for name in names:
+                for name in sorted(names):
                     if name in cls.class_attrs:
                         self.own_field(cls, name)
                     for table in (cls.fields, cls.class_attrs):

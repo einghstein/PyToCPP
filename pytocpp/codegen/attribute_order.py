@@ -209,8 +209,9 @@ class _Walk:
 
     # -- what may happen on the way ----------------------------------------------
     def _pending(self, names: Iterable[str], why: str) -> None:
-        for name in names:
-            if name in self.fields and name not in self.known:
+        names = set(names)
+        for name in self.fields:                              # not in the order of a set, which varies
+            if name in names and name not in self.known:
                 self.fail(name, why)
 
     def _check(self, tree: ast.AST, func: FuncInfo) -> None:

@@ -89,7 +89,7 @@ class Refs:
     """Which variables a subtree mentions (nested functions included)."""
 
     def __init__(self) -> None:
-        self._memo: dict[int, frozenset] = {}
+        self._memo: dict[int, tuple[ast.AST, frozenset]] = {}  # with the node: a freed one gives its id away
         self.in_defs: set[VarInfo] = set()      # used inside a nested `def`
 
     def of(self, node: ast.AST) -> frozenset:
@@ -104,8 +104,8 @@ class Refs:
             if isinstance(node, ast.FunctionDef):
                 for stmt in node.body:
                     self.in_defs |= self.of(stmt)
-            found = self._memo[id(node)] = frozenset(out)
-        return found
+            found = self._memo[id(node)] = (node, frozenset(out))
+        return found[1]
 
     def of_all(self, nodes: Iterable[Optional[ast.AST]]) -> frozenset:
         out: frozenset = frozenset()

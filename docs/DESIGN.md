@@ -490,5 +490,9 @@ under CPython and as compiled C++; stdout, exit code, and the last stderr line m
 Header comments: `# flags: --bigint`, `# stdin: text\n`, `# expect-error: regex` (translation must
 fail with it), `# expect-stderr: skip`. Run: `python3 tests/run.py [filter] [-j N]`.
 
+Translating a program twice must give the same C++, whatever the hash seed and the memory addresses:
+`python3 tests/same_twice.py` checks it for every case. So sort a set before its order can matter, and
+keep the node next to anything remembered under its `id()`, because a freed node gives its id away.
+
 The group `pygame` runs with SDL's "dummy" drivers, so no window opens and nothing is heard. It compares
 with the installed pygame, so another version of SDL or pygame may show differences that are not mistakes here.
