@@ -46,7 +46,8 @@ class CallMixin(EmitterBase):
         handler = getattr(self, f"_call_{call.kind}", None)
         if handler is None:
             raise self.error(f"internal: unknown call kind '{call.kind}'", node)
-        return handler(node, call)
+        ex = handler(node, call)
+        return Ex(f"py::context_manager({ex.code})", ANY) if getattr(node, "manager", False) else ex
 
     # -- arguments ---------------------------------------------------------
     def user_parts(self, func: Optional[FuncInfo], args: list[BoundArg],
@@ -106,6 +107,7 @@ class CallMixin(EmitterBase):
         """A default argument written out."""
         ty = slot(param.info.var)
         if param.static_default and func is not None and func.kind != "lambda":
+            func = func.cloned_from or func
             name = self.static_default_name(func, param)
             if func.cls is not None and func.cls is not self.cls:
                 name = f"{self.class_ref(func.cls)}::{name}"
@@ -177,17 +179,20 @@ class CallMixin(EmitterBase):
         func = call.target
         if call.recv is None:
             raise self.error("calling a method through its class needs an instance", node)
-        parts: list[Part] = [(call.recv, lambda: Ex(self.receiver(call.recv), ANY))]
-        recv, *args = self.operands(parts + self.user_parts(func, call.args, node), ordered=False)
+        parts: list[Part] = [(call.recv, lambda: self.method_receiver(call.recv, func))]
+        recv, *args = self.operands(parts + self.user_parts(func, call.args, node), receiver=True)
         name = f"{self.class_ref(func.cls)}::{func.cpp_name}"
-        code = f"{recv.code}->{name}" if not self.is_self(call.recv) else name
-        return self.call_result(f"{code}({', '.join(a.code for a in args)})", func)
+        return self.call_result(f"{recv.code}{name}({', '.join(a.code for a in args)})", func)
 
     def method_receiver(self, recv: ast.expr, func: FuncInfo) -> Ex:
         """``recv->`` ready to be followed by the method name; empty for self."""
         if self.is_self(recv):
             return Ex("this->" if self._hidden(func.cpp_name) else "", ANY)
-        return Ex(self.receiver(recv) + "->", ANY)
+        target = Ex(self.receiver(recv) + "->", ANY)
+        effects = self.gen.effects
+        if effects.frees(func) and effects.lent(recv).reads and not effects.holds_itself(func):
+            return self.kept(target)
+        return target
 
     def _call_method(self, node: ast.Call, call: CallInfo) -> Ex:
         func: FuncInfo = call.target
@@ -195,14 +200,7 @@ class CallMixin(EmitterBase):
             return self._call_func(node, call)
         parts: list[Part] = [(call.recv, lambda: self.method_receiver(call.recv, func))]
         parts += self.user_parts(func, call.args, node)
-        # The receiver is evaluated before the arguments, but those are unordered.
-        with self.capture() as buffer:
-            recv = self.method_receiver(call.recv, func)
-        args = self.operands(parts[1:])
-        writes = any(self.gen.effects.of(call.recv).conflicts(self.gen.effects.of(p))
-                     for p, _ in parts[1:] if p is not None)
-        if buffer.lines or writes:
-            recv, *args = self.operands(parts, ordered=True)
+        recv, *args = self.operands(parts, receiver=True)
         return self.call_result(f"{recv.code}{func.cpp_name}({', '.join(a.code for a in args)})",
                                 func)
 
@@ -213,6 +211,26 @@ class CallMixin(EmitterBase):
             return self.invoke(self.super_name(self.cls, func), parts, func)
         prefix = "" if self.self_expr == "this" else f"{self.self_expr}->"
         return self.invoke(f"{prefix}{self.class_ref(func.cls)}::{func.cpp_name}", parts, func)
+
+    def _call_matched(self, node: ast.Call, call: CallInfo) -> Ex:
+        """super().f(*args, **options) and Base.f(self, **options)"""
+        func: FuncInfo = call.target
+        name, before = f"{self.class_ref(func.cls)}::{func.cpp_name}", ""
+        if getattr(node.func, "access", None) == "super":
+            if self.cls is not None and self.cls.virtual_bases and call.targets:
+                name = self.super_name(self.cls, func)
+            elif self.self_expr != "this":
+                name = f"{self.self_expr}->{name}"
+        else:                                                 # Base.f(x, ...): x is not an argument
+            node = ast.copy_location(ast.Call(node.func, node.args[1:], node.keywords), node)
+            if not self.is_self(call.recv):
+                if any(self.gen.effects.of(a).writes for a in [*node.args, *(k.value for k in node.keywords)]):
+                    raise self.error("the arguments of this call must not change anything", node,
+                                     "compute them on a line of their own")
+                before = self.temp(self.own(call.recv)).code
+                name = f"{before}->{name}"
+        code = self.bound_call(func, name, self.args_object(node).code)
+        return Ex(code, ANY, void=func.name == "__init__")
 
     @staticmethod
     def super_name(cls: ClassInfo, func: FuncInfo) -> str:
@@ -371,7 +389,14 @@ class CallMixin(EmitterBase):
                              "move it into a function")
         return ex.code.replace("[&]", "[]")
 
+    def _kept_for_arguments(self, target: Ex, source: ast.expr, node: ast.Call) -> Ex:
+        """What is called, saved first if the arguments could change it."""
+        of = self.gen.effects.of
+        values = [*node.args, *(k.value for k in node.keywords)]
+        return self.temp(target) if any(of(source).conflicts(of(a)) for a in values) else target
+
     def _dynamic_call(self, target: Ex, node: ast.Call) -> Ex:
+        target = self._kept_for_arguments(target, node.func, node)
         if self._needs_args(node):
             return Ex(f"{target.paren(P_PRIMARY)}.call_args({self.args_object(node).code})", ANY)
         args = self.operands([(a, lambda a=a: self.value(a, ANY)) for a in node.args])
@@ -420,13 +445,16 @@ class CallMixin(EmitterBase):
 
     def _call_dynamic_method(self, node: ast.Call, call: CallInfo) -> Ex:
         recv = self.types.convert(self.expr(call.recv), ANY, explicit=True)
+        of = self.gen.effects.of
+        if call.target in self.gen.field_names and any(
+                of(a).writes for a in [*node.args, *(k.value for k in node.keywords)]):
+            found = self.temp(Ex(f"{recv.paren(P_PRIMARY)}.getattr({string_literal(call.target)})", ANY))
+            return self._dynamic_call(found, node)            # maybe a variable: read it first
+        recv = self._kept_for_arguments(recv, call.recv, node)
         name = string_literal(call.target)
         if self._needs_args(node):
             return Ex(f"{recv.paren(P_PRIMARY)}.call_method_args({name}, "
                       f"{self.args_object(node).code})", ANY)
-        if any(self.gen.effects.of(call.recv).conflicts(self.gen.effects.of(a))
-               for a in node.args):
-            recv = self.temp(recv)
         args = self.operands([(a, lambda a=a: self.value(a, ANY)) for a in node.args])
         return Ex(f"{recv.paren(P_PRIMARY)}.call_method({', '.join([name, *(a.code for a in args)])})",
                   ANY)
@@ -440,7 +468,8 @@ class CallMixin(EmitterBase):
         items = [i for a in by_kind["vararg"] for i in a.items or []]
         named = [k for a in by_kind["kwarg"] for k in a.kw_items or []]
         fixed = by_kind["pos"] + by_kind["kwonly"]
-        while fixed and not items and fixed[-1].is_default:
+        keywords = stub.name != "format" and any(p.kind == "kwarg" for p in stub.params)
+        while fixed and not items and not keywords and fixed[-1].is_default:
             fixed.pop()
         parts = [self._stub_part(stub, call, arg) for arg in fixed]
         if call.star:
@@ -449,7 +478,7 @@ class CallMixin(EmitterBase):
             target = next((a.target for a in by_kind["vararg"]), None)
             ann = next((a.param.ann for a in by_kind["vararg"]), None)
             parts += [(i, lambda i=i: self.stub_value_arg(i, ann, target, stub)) for i in items]
-        if stub.name != "format" and any(p.kind == "kwarg" for p in stub.params):
+        if keywords:
             parts.insert(len(fixed), self._keyword_dict(named, node))
         elif named:
             raise self.error("keyword arguments are not supported here", node)
@@ -459,15 +488,25 @@ class CallMixin(EmitterBase):
         """**kwargs of a runtime function: one dict in front of the *args items."""
         name = "py::Dict<py::Str, py::Any>"
         if any(key is None for key, _ in named):
-            if len(named) > 1:
-                raise self.error("** next to other keyword arguments is not supported here", node)
-            return named[0][1], lambda: Ex(f"{name}::make({self.own(named[0][1]).code})", ANY)
+            return node, lambda: self._spread_keywords(named, name, node)
 
         def build() -> Ex:
             done = self.operands([(v, lambda v=v: self.value(v, ANY)) for _, v in named])
             pairs = ", ".join(f'{{"{k}", {v.code}}}' for (k, _), v in zip(named, done))
             return Ex(f"{name}{{{pairs}}}" if pairs else f"{name}::make()", ANY)
         return node if named else None, build
+
+    def _spread_keywords(self, named: list, name: str, node: ast.AST) -> Ex:
+        out = self.names.fresh("named")
+        with self.capture() as buffer:
+            self.out.line(f"auto {out} = {name}::make();")
+            for key, value in named:
+                if key is None:
+                    self.out.line(f"py::add_keywords({out}, {self.own(value).code});")
+                else:
+                    self.out.line(f'{out}.set("{key}", {self.value(value, ANY).code});')
+        self._no_yield(node)
+        return Ex(join_code("[&] {", [*buffer.lines, f"return {out};"], "}()"), ANY)
 
     def _star_items(self, items: list[ast.expr], node: ast.AST) -> Part:
         if len(items) == 1 and isinstance(items[0], ast.Starred):
@@ -510,8 +549,11 @@ class CallMixin(EmitterBase):
         wanted = type_of(target) if target is not None else None
         if name == "Callable" or isinstance(wanted, FuncT):
             ex = self.expr(node, wanted)
-            if not self._takes_callable(ann) and ".type" in (ex.meta or ""):
-                return self.types.convert(ex, ex.ty, explicit=True)     # {Cat: 1}.get(Cat)
+            if not self._takes_callable(ann) and ex.raw and isinstance(ex.ty, FuncT):
+                made = self.types.convert(ex, ex.ty, explicit=True)     # {Cat: 1}.get(Cat), listeners.index(f)
+                if isinstance(wanted, FuncT) and len(wanted.params) != len(ex.ty.params):
+                    made = Ex(f"py::cast<{self.types.cpp(wanted)}>({made.code})", wanted)
+                return made
             if isinstance(ex.ty, FuncT):
                 return self._with_defaults(ex, wanted)
             return ex if isinstance(ex.ty, ClassT) else self._callable_from(ex, wanted)
@@ -522,13 +564,32 @@ class CallMixin(EmitterBase):
             kind = ex.ty.cls.value_kind if isinstance(ex.ty, InstT) and not ex.ty.cls.is_stub else None
             if kind and any(isinstance(n, ast.Name) and n.id == kind for n in ast.walk(ann)):
                 return self.types.convert(ex, _PRIM_ANN[kind])          # `int | None`: an IntEnum member
+            if ex.ty is ANY and ann is not None and ast.unparse(ann) == "str | None":
+                return self.types.convert(ex, STR)            # a null str is None
             return ex
         if wanted is None:
-            return self.own(node)
+            ex = self.own(node)
+            cls = self._handle_class(ann, stub) if ex.ty is ANY else None
+            return Ex(self._from_any(ex.code, ann, stub), Con(cls)) if cls is not None else ex
         ex = self.expr(node, wanted)
         if ex.void or not self.types.same(ex.ty, wanted):
             return self.types.convert(ex, wanted, explicit=not ex.raw)
         return ex
+
+    def _from_any(self, code: str, ann: Optional[ast.expr], stub: StubFunc) -> str:
+        """A py::Any as the parameter type of a runtime function."""
+        kind = _PRIM_ANN.get(ann_name(ann))
+        cls = self._handle_class(ann, stub)
+        if cls is not None:
+            return f"py::cast<py::Ref<{cls.cpp}>>({code})"
+        return self.types.convert(Ex(code, ANY), kind).code if kind not in (None, ANY) else code
+
+    @staticmethod
+    def _handle_class(ann: Optional[ast.expr], stub: StubFunc) -> Optional[StubClass]:
+        """The class a parameter of a runtime function names, if its objects are py::Ref."""
+        found = stub.module.scope.get(ann.id) if isinstance(ann, ast.Name) else None   # type: ignore
+        plain = isinstance(found, StubClass) and found.is_ref and not found.type_params
+        return found if plain and not found.is_object and not found.is_exception else None
 
     @staticmethod
     def _takes_callable(ann: Optional[ast.expr]) -> bool:
@@ -589,7 +650,7 @@ class CallMixin(EmitterBase):
         quick = self._generator_shortcut(node, stub)
         if quick is not None:
             return quick
-        args = self.operands(self.stub_parts(stub, call, node))
+        args = self.operands(self.stub_parts(stub, call, node), inside=self.gen.effects.inside(node))
         return self.stub_result(
             f"{self.stub_name(stub, call)}({', '.join(a.code for a in args)})", node)
 
@@ -641,7 +702,8 @@ class CallMixin(EmitterBase):
             return Ex(self.receiver(call.recv) + arrow, ANY)
 
         effects = self.gen.effects.of(call.recv)
-        moved = any(effects.conflicts(self.gen.effects.of(n)) for n, _ in parts if n is not None)
+        moved = any(effects.conflicts(self.gen.effects.of(n)) for n, _ in parts if n is not None) \
+            or effects.reads and any(self.gen.effects.runs_user_code(n) for n, _ in parts if n is not None)
         if moved and not self.is_self(call.recv):
             recv = Ex(self.temp(self.own(call.recv)).code + arrow, ANY)
         else:
@@ -658,7 +720,7 @@ class CallMixin(EmitterBase):
         parts = [recv, *((a, lambda a=a: self.own(a)) for a in node.args)]
         parts += [(k.value, lambda k=k: self.value(k.value, ANY) if k.arg else self.own(k.value))
                   for k in node.keywords]
-        done = [d.code for d in self.operands(parts, ordered=True)]
+        done = [d.code for d in self.operands(parts)]
         count = 1 + len(node.args)
         names = done[count]
         if node.keywords[0].arg is not None:
@@ -693,7 +755,7 @@ class CallMixin(EmitterBase):
         order = self.meta_order(func)
         odd = [p for p in func.params if p.kind == "kwarg"
                and slot(slot(p.info.var).args[0]) is not STR]
-        if order != func.params or odd:     # the runtime wants *args, **kwargs last
+        if order != func.params or odd or func.is_contextmanager:   # the runtime wants *args, **kwargs last
             params, args = [], {}
             for p in order:
                 name, ty = p.info.cpp_name, self.types.slot(p.info.var)
@@ -703,8 +765,11 @@ class CallMixin(EmitterBase):
                 params.append(f"{ty} {name}")
             plain = re.fullmatch(r"[\w:]+", code) is not None and func.parent is None
             back = "" if self.return_type(func) == "void" else "return "
-            code = (f"[{'' if plain else 'f = ' + code}]({', '.join(params)}) {{ {back}"
-                    f"{code if plain else 'f'}({', '.join(args[p.name] for p in func.params)}); }}")
+            same = f", .same = reinterpret_cast<const void*>(&{code})" if plain else \
+                f", .same = {code}.identity()" if self.needs_identity(func) and code == func.cpp_name else ""
+            result = self.as_value(func, f"{code if plain else 'f'}({', '.join(args[p.name] for p in func.params)})")
+            code = f"[{'' if plain else 'f = ' + code}]({', '.join(params)}) {{ {back}{result}; }}"
+            return Ex(code, self._func_type(func), raw=True, meta=self.func_meta(func)[:-1] + same + "}")
         return Ex(code, self._func_type(func), raw=True, meta=self.func_meta(func))
 
     @staticmethod
@@ -720,7 +785,12 @@ class CallMixin(EmitterBase):
             if param.kind == "kwarg" and slot(slot(var).args[0]) is not STR:
                 var = Var(Con(slot(var).cls, (Var(STR), slot(var).args[1])))
             params.append(var)
-        return FuncT(tuple(params), func.ret)
+        return FuncT(tuple(params), Var(ANY) if func.is_contextmanager else func.ret)
+
+    @staticmethod
+    def as_value(func: FuncInfo, call: str) -> str:
+        """The result of ``call`` where the called function was a value."""
+        return f"py::context_manager({call})" if func.is_contextmanager else call
 
     def _meta_name(self, func: FuncInfo) -> str:
         if func.wraps is None or not self.gen.function_names:
@@ -831,7 +901,8 @@ class CallMixin(EmitterBase):
 
     def _stub_class_value(self, cls: StubClass, node: ast.expr, want: Optional[Type]) -> Ex:
         converters = {"int": "py::int_", "float": "py::float_", "bool": "py::bool_",
-                      "str": "py::str", "bytes": "py::bytes_", "bytearray": "py::bytearray_"}
+                      "str": "py::str", "bytes": "py::bytes_", "bytearray": "py::bytearray_",
+                      "memoryview": "py::memoryview_"}
         ty = want if isinstance(want, FuncT) else self.ty(node)
         result = type_of(ty.ret) if isinstance(ty, FuncT) else None
         count = len(ty.params) if isinstance(ty, FuncT) else 1
@@ -890,6 +961,14 @@ class CallMixin(EmitterBase):
         if isinstance(ty, FuncT):
             names = ["x"] if len(ty.params) == 1 else [f"x{i + 1}" for i in range(len(ty.params))]
             head = ", ".join(f"{self.types.slot(p)} {n}" for p, n in zip(ty.params, names))
+            if len(stubs) == 1 and stubs[0].module.name.startswith("pygame"):
+                taken = [p for p in stubs[0].params if p.kind == "pos"]
+                names = [self._from_any(n, param.ann, stubs[0]) if slot(p) is ANY else n
+                         for n, p, param in zip(names, ty.params, taken)] + names[len(taken):]
+            elif len(stubs) == 1 and stubs[0].is_static:      # date.fromisoformat takes a str, not Any
+                kinds = [_PRIM_ANN.get(ann_name(p.ann)) for p in stubs[0].params if p.kind == "pos"]
+                names = [self.types.convert(Ex(n, ANY), kind).code if kind in (STR, INT) and slot(p) is ANY else n
+                         for n, p, kind in zip(names, ty.params, [*kinds, *[None] * len(names)])]
             body = f"{name}({', '.join(names)})"
             back = "" if type_of(ty.ret) is NONE else "return "
             if len(stubs) == 1:
@@ -920,12 +999,19 @@ class CallMixin(EmitterBase):
         recv = self.names.fresh("self" if self.is_self(node.value) else "obj")
         if isinstance(getattr(node.value, "sym", None), ClassInfo):
             return self._unbound_method(node, func, recv)
-        call = f"{recv}->{func.cpp_name}({', '.join(p.info.cpp_name for p in func.params)})"
+        call = self.as_value(func, f"{recv}->{func.cpp_name}({', '.join(p.info.cpp_name for p in func.params)})")
         back = "" if func.ret.type is NONE else "return "
         meta = self.func_meta(func)[:-1] + ", .method = true}"
         head = ", ".join(f"{t} {n}" for t, n in params)
-        return Ex(f"[{recv} = {self.own(node.value).code}]({head}) {{ {back}{call}; }}", ty,
-                  raw=True, meta=meta)
+        return self._bound(recv, self.own(node.value).code, head, back + call, ty, meta)
+
+    def _bound(self, recv: str, obj: str, head: str, body: str, ty: Type, meta: str) -> Ex:
+        """A method of the object ``obj``, which ``body`` calls ``recv``."""
+        bound = ""
+        if isinstance(ty, FuncT):
+            first = f"const auto& {recv}{', ' if head else ''}"
+            bound = f"py::bound<{self.types.signature(ty)}>({obj}, []({first}{head}) {{ {body}; }}, {meta})"
+        return Ex(f"[{recv} = {obj}]({head}) {{ {body}; }}", ty, raw=True, meta=meta, bound=bound)
 
     def _unbound_method(self, node: ast.Attribute, func: FuncInfo, recv: str) -> Ex:
         """Class.method: a function that takes the object first."""
@@ -945,7 +1031,7 @@ class CallMixin(EmitterBase):
             params.append(f"{ty} {name}")
         # Python takes the method of this very class, also for an object of a subclass.
         owner = f"{self.class_ref(func.cls)}::" if func.is_overridden and not func.is_abstract else ""
-        call = f"{obj}->{owner}{func.cpp_name}({', '.join(args[p.name] for p in func.params)})"
+        call = self.as_value(func, f"{obj}->{owner}{func.cpp_name}({', '.join(args[p.name] for p in func.params)})")
         back = "" if self.types.ret(func.ret) == "void" else "return "
         first = (func.node.args.posonlyargs + func.node.args.args)[0].arg
         meta = self.func_meta(func)
@@ -995,9 +1081,8 @@ class CallMixin(EmitterBase):
         code = source.code
         if source.raw and source.ty is STR:                    # `"abc".index`
             code = f"py::Str({code})"
-        return Ex(f"[{recv} = {code}]({head}) "
-                  f"{{ {back}{recv}{arrow}{stub.cpp}({args}); }}", ty, raw=True,
-                  meta=f'{{.name = "{stub.name}"}}')
+        return self._bound(recv, code, head, f"{back}{recv}{arrow}{stub.cpp}({args})", ty,
+                           f'{{.name = "{stub.name}"}}')
 
 
 def _any_var():

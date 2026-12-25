@@ -157,14 +157,41 @@ def uses_threads(sources: Iterable[str]) -> bool:
     return any("PYRT_THREADS" in d for d in runtime_defines(sources))
 
 
+_SDL = ("sdl2", "SDL2_image", "SDL2_ttf", "SDL2_mixer")
+_SDL_HINT = ("programs with pygame are compiled with SDL2; on Debian/Ubuntu: "
+             "sudo apt install libsdl2-dev libsdl2-image-dev libsdl2-ttf-dev libsdl2-mixer-dev")
+
+
+def uses_sdl(sources: Iterable[str]) -> bool:
+    """Does the program use pygame?"""
+    return any("PYRT_SDL" in d for d in runtime_defines(sources))
+
+
+@lru_cache(maxsize=None)
+def sdl_flags(check: bool = True) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """(flags for compiling, libraries for linking) of SDL2, for pygame."""
+    if shutil.which("pkg-config") is not None:
+        def ask(*args: str) -> subprocess.CompletedProcess:
+            return subprocess.run(["pkg-config", *args], capture_output=True, text=True)
+        missing = [p for p in _SDL if ask("--exists", p).returncode != 0]
+        if not missing:
+            flags = [f for f in ask("--cflags", *_SDL).stdout.split() if "SDL" in f or f.startswith("-D")]
+            return tuple(flags), tuple(ask("--libs", *_SDL).stdout.split())
+        if check:
+            raise BuildError(f"{', '.join(missing)} not found: {_SDL_HINT}")
+    return (), ("-lSDL2", "-lSDL2_image", "-lSDL2_ttf", "-lSDL2_mixer")
+
+
 def shell_command(
-    cpp_files: Iterable[str], exe: str, config: Config, include: Optional[str], threads: bool
+    cpp_files: Iterable[str], exe: str, config: Config, include: Optional[str], threads: bool,
+    sdl: bool = False,
 ) -> str:
     """The command a person can paste to compile the output themselves."""
     cmd = [config.compiler.path, *config.flags(threads)]
+    more, libraries = sdl_flags(check=False) if sdl else ((), ())
     if include:
         cmd += ["-I", include]
-    return shlex.join([*cmd, *cpp_files, "-o", exe])
+    return shlex.join([*cmd, *more, *cpp_files, "-o", exe, *libraries])
 
 
 # --------------------------------------------------------------------------
@@ -351,13 +378,17 @@ def build(
     runtime = runtime or snapshot_runtime()
     defines = runtime_defines(texts)
     flags = config.flags(any("PYRT_THREADS" in d for d in defines))
+    libraries: tuple[str, ...] = ()
+    if any("PYRT_SDL" in d for d in defines):
+        more, libraries = sdl_flags()
+        flags += more
     base = [config.compiler.path, *flags]
     includes = [x for p in [runtime.include, *include] for x in ("-I", str(p))]
     if config.pch and any(RUNTIME_HEADER in t for t in texts):
         header = _precompiled_header(config, runtime, defines, flags)
         includes += ["-include", str(header)]
     if len(cpp_files) == 1:
-        _run_compiler([*base, *includes, str(cpp_files[0]), "-o", str(exe)], config)
+        _run_compiler([*base, *includes, str(cpp_files[0]), "-o", str(exe), *libraries], config)
         return
     with tempfile.TemporaryDirectory(prefix="obj-", dir=exe.parent) as tmp:
         objects = [os.path.join(tmp, f.stem + ".o") for f in cpp_files]
@@ -378,7 +409,7 @@ def build(
                 failures[0].command, "\n".join(e.output for e in failures),
                 failures[0].returncode,
             )
-        _run_compiler([*base, *objects, "-o", str(exe)], config)
+        _run_compiler([*base, *objects, "-o", str(exe), *libraries], config)
 
 
 def build_cached(

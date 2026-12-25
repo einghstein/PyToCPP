@@ -19,6 +19,7 @@ import warnings
 from pathlib import Path
 from typing import Iterator, Optional, Union
 
+from .abcs import add_mixins
 from .errors import TranslateError
 from .model import ModuleInfo, StubModule
 from .names import namespace_ident
@@ -112,6 +113,7 @@ class Loader:
                             source=source, is_package=is_package)
         module.submodules = {}                               # type: ignore[attr-defined]
         self._settle_optional_imports(tree)
+        add_mixins(tree)
         _mark_conditions(tree, is_main)
         return module
 
@@ -143,8 +145,10 @@ class Loader:
             return base.with_name(base.name + ".py"), False
         if base.is_dir() and any(base.glob("*.py")):
             return base, True                                # namespace package
-        own = LIBRARY / f"{name}.py"
-        return (own, False) if own.is_file() else None
+        own = LIBRARY.joinpath(*name.split("."))
+        if (own / "__init__.py").is_file():
+            return own / "__init__.py", True
+        return (own.with_name(own.name + ".py"), False) if own.with_name(own.name + ".py").is_file() else None
 
     def _user_module(self, name: str) -> Optional[ModuleInfo]:
         """Load module ``name`` (its parents must be loaded already)."""
@@ -167,8 +171,11 @@ class Loader:
             module = self._read(name, path, is_package=is_package)
         self.modules[name] = module
         parent, _, last = name.rpartition(".")
-        if parent:
+        if parent in self.modules:
             self.modules[parent].submodules[last] = module   # type: ignore[attr-defined]
+        elif parent:                                         # pygame.sprite: Python in a C++ package
+            stub = self.registry.module(parent)
+            stub.__dict__.setdefault("submodules", {})[last] = module
         self._imports(module)
         self.order.append(module)
         return module
@@ -206,6 +213,10 @@ class Loader:
             if found is None:
                 break
             inits.append(found)
+        if found is None and not inits and len(parts) > 1 and self.registry.module(parts[0]):
+            found = self._user_module(name)                  # pygame.sprite
+            if found is not None:
+                inits.append(found)
         if found is not None:
             return found
         stub = None if inits else self.registry.module(name)
@@ -217,14 +228,19 @@ class Loader:
 
     def _missing(self, name: str, node: ast.AST, module: ModuleInfo) -> TranslateError:
         top = name.split(".")[0]
-        if top in C_EXTENSIONS:
+        if top != name and self.registry.module(top) is not None:
+            text = f"module '{name}' is not supported by the C++ runtime"
+            hint = f"see the README for the parts of '{top}' that are"
+        elif top in C_EXTENSIONS:
             text = (f"module '{name}' is built on compiled C/C++/Fortran extensions, "
                     "which cannot be translated from Python source")
             hint = "only pure Python modules next to the main file can be translated"
         elif top in sys.stdlib_module_names:
             text = f"standard library module '{name}' is not supported by the C++ runtime"
-            known = [*self.registry.directory.glob("*.pyi"), *LIBRARY.glob("*.py")]
-            hint = "supported: " + ", ".join(sorted(p.stem for p in known if p.stem != "builtins"))
+            known = [p.stem for p in self.registry.directory.glob("*.pyi")]
+            known += [".".join(p.relative_to(LIBRARY).with_suffix("").parts) for p in LIBRARY.rglob("*.py")
+                      if p.name != "__init__.py"]
+            hint = "supported: " + ", ".join(sorted(n for n in known if n != "builtins" and n[0] != "_"))
         else:
             text = f"no module named '{name}'"
             hint = f"looked in {self.root}; installed packages are not searched"
@@ -241,11 +257,23 @@ class Loader:
                     continue
                 raise
             node.init_modules += inits                       # type: ignore[attr-defined]
+            if isinstance(target, StubModule):
+                node.init_modules += self._python_parts(alias.asname or alias.name, target, module)
             if alias.asname:
                 bindings.append((alias.asname, target))
             else:
                 bindings.append((alias.name.split(".")[0], self._top(alias.name, target)))
         node.bindings = bindings                             # type: ignore[attr-defined]
+
+    def _python_parts(self, name: str, stub: StubModule, module: ModuleInfo) -> list[ModuleInfo]:
+        """`import pygame` makes pygame.sprite reachable, which is written in Python."""
+        folder = LIBRARY.joinpath(*stub.name.split("."))
+        if not folder.is_dir():
+            return []
+        used = {n.attr for n in ast.walk(module.tree) if isinstance(n, ast.Attribute)
+                and isinstance(n.value, ast.Name) and n.value.id == name}
+        found = [self._user_module(f"{stub.name}.{p.stem}") for p in sorted(folder.glob("*.py")) if p.stem in used]
+        return [m for m in found if m is not None]
 
     def _top(self, name: str, target: AnyModule) -> AnyModule:
         """`import a.b` binds `a`, through which `a.b` is reachable."""
@@ -287,6 +315,11 @@ class Loader:
                 if sub_stub is not None:
                     node.submodules[alias.name] = sub_stub   # type: ignore[attr-defined]
                     self.stub_modules.add(sub_stub.name)
+                elif (LIBRARY.joinpath(*name.split(".")) / f"{alias.name}.py").is_file():
+                    sub = self._user_module(f"{name}.{alias.name}")
+                    if sub is not None:
+                        node.submodules[alias.name] = sub    # type: ignore[attr-defined]
+                        inits.append(sub)
         node.init_modules = inits                            # type: ignore[attr-defined]
 
     def _absolute(self, node: ast.ImportFrom, module: ModuleInfo) -> str:

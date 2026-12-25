@@ -92,6 +92,8 @@ class FunctionMixin(EmitterBase):
             return
         params, prologue = self.param_list(func, defaults=defaults)
         lines = [*prologue, *self._body_lines(func)]
+        if self.gen.effects.holds_itself(func):
+            lines.insert(0, f"const auto {self.names.fresh('alive')} = py::self(this);")
         if self.gen.program.uses_threads and self._calls_itself(func) and not func.is_generator:
             lines.insert(0, "py::gil_check();")
         head = f"{self.return_type(func)} {owner}{func.cpp_name}"

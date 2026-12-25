@@ -1,0 +1,4 @@
+{% extends "base.html" %}
+{% block content %}<ul>
+{% for term, pages in terms %}<li><a href="{{ url(term.url) }}">{{ term.name }}</a> ({{ pages|length }})</li>
+{% endfor %}</ul>{% endblock %}

@@ -1158,15 +1158,14 @@ class Match : public Object {
   Any py_getattr(std::string_view name) override;
   [[gnu::cold]] Any py_call_method(std::string_view name, const Args& args) override {
     if (name == "expand") return expand(BoundArgs(name, args, {"template"}, 1).get<Str>(0));
+    if (name == "groups") return Any(groups(BoundArgs(name, args, {"default"}, 0).get<Str>(0, None)));
+    if (name == "groupdict") return Any(groupdict(BoundArgs(name, args, {"default"}, 0).get<Str>(0, None)));
     if (args.kw.empty() && args.pos.size() <= 1) {
       const Any g = args.pos.empty() ? Any(Int(0)) : args.pos[0];
       if (name == "group") return group(g);
       if (name == "start") return start(g);
       if (name == "end") return end(g);
       if (name == "span") return Any(span(g));
-      const Str fallback = args.pos.empty() || g.is_none() ? Str() : cast<Str>(g);
-      if (name == "groups") return Any(groups(fallback));
-      if (name == "groupdict") return Any(groupdict(fallback));
     }
     return Object::py_call_method(name, args);
   }

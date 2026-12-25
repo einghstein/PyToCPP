@@ -152,7 +152,7 @@ inline bool truthy(const Range& r) { return !r.empty(); }
 template <class X>
 Range range_star(const X& xs) {     // range(*xs)
   std::vector<Int> items;
-  for (const auto& x : xs) items.push_back(Int(x));
+  for (const auto& x : xs) items.push_back(to_index(x));
   if (items.empty()) return range();
   if (items.size() > 3) throw_type_error("range expected at most 3 arguments, got " + std::to_string(items.size()));
   return items.size() == 1 ? range(items[0]) : range(items[0], items[1], items.size() == 3 ? items[2] : Int(1));

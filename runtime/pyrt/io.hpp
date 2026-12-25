@@ -13,12 +13,15 @@ class StdOut {
   void put(char c);
   void flush();
   void flush_in_signal_handler() noexcept;
+  void close();  // writing raises ValueError from now on
+  bool closed() const noexcept { return limit_ == 0; }
 
  private:
   static constexpr std::size_t kSize = 1 << 16;
   void put_line_end();
   char buffer_[kSize];
   std::size_t used_ = 0;
+  std::size_t limit_ = kSize;  // 0 when closed
   int tty_ = -1;  // unknown until first used
 };
 inline StdOut out;
@@ -29,6 +32,7 @@ bool read_line(std::string& line);         // from stdin, with its newline; fals
 struct StdInBuffer {
   char data[1 << 16];
   std::size_t at = 0, end = 0;
+  bool closed = false;
   bool fill();  // when it is empty; false at the end
 };
 inline StdInBuffer stdin_buffer;

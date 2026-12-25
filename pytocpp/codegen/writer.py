@@ -33,6 +33,8 @@ class Ex:
     C++ would deduce the type.  ``void`` marks calls that return nothing.
     ``meta`` describes a raw C++ callable to dynamic callers (py::FuncMeta).
     ``boxed`` is a class with all its optional arguments, for dynamic callers.
+    ``bound`` is a method of an object as a py::Func that knows both.
+    ``held`` is the ``x`` of a receiver ``py::keep(x)->``.
     """
 
     code: str
@@ -42,6 +44,8 @@ class Ex:
     void: bool = False
     meta: str = ""
     boxed: str = ""         # the code to use inside a py::Any, when it differs
+    bound: str = ""
+    held: str = ""
 
     def paren(self, minimum: int) -> str:
         """The code, parenthesised when it binds looser than ``minimum``."""

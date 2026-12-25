@@ -28,7 +28,7 @@ SPECIAL_MEMBERS: dict[str, str] = {
         Iterator KeysView Mapping MappingView MutableMapping MutableSequence MutableSet Reversible
         Sequence Set Sized ValuesView""",
     "abc": "ABC ABCMeta abstractmethod",
-    "dataclasses": "dataclass field replace asdict astuple KW_ONLY",
+    "dataclasses": "dataclass field fields replace asdict astuple KW_ONLY",
     "__future__": "annotations division print_function",
     "contextlib": "contextmanager",
     "functools": "cache lru_cache wraps total_ordering cached_property singledispatch",
@@ -161,6 +161,10 @@ class _StubParser:
             if node.module == "_pytocpp" or node.module in SPECIAL_MEMBERS:
                 return
             other = self.registry.module(node.module or "")
+            if other and node.names[0].name == "*":           # pygame has the names of pygame.locals
+                self.module.values.update(other.values)
+                self.module.classes.update(other.classes)
+                self.scope.update(other.classes)
             for alias in node.names:
                 if other and alias.name in other.classes:
                     self.scope[alias.asname or alias.name] = other.classes[alias.name]
@@ -227,6 +231,7 @@ class _StubParser:
             shown=_first(deco.get("shown")) or node.name,
             expands=_first(deco.get("expands")), expands_items=_first(deco.get("expands_items")),
             spreads=tuple(spreads) if isinstance(spreads, list) else None,
+            settable="settable" in deco,
         )
 
     def klass(self, node: ast.ClassDef) -> None:
@@ -268,6 +273,7 @@ class _StubParser:
         cls.is_exception = any(c.name == "BaseException" for c in cls.mro)
         cls.is_ref = "ref" in deco or cls.is_exception
         cls.subclassable = "subclassable" in deco or cls.is_exception
+        cls.is_open = "open" in deco
         self.scope[name] = cls
         self.module.classes[name] = cls
         for item in node.body:

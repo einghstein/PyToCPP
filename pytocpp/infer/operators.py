@@ -313,6 +313,9 @@ class OperatorMixin(EngineBase):
         if container is ANY:
             self.box(item)
             return None, BOOL
+        cls = self.stub_class_of(container) if isinstance(container, Con) else None
+        if cls is not None and cls.is_open and find_stub_method(cls, "__contains__"):
+            return None, BOOL                                 # "x" in args
         if not isinstance(container, (ClassT, *REFERENCES)) and not self.pending(container):
             elem = self.elem_of(container, node, "contains")
             for t, other in ((elem, item), (item, elem)):
@@ -444,7 +447,7 @@ class OperatorMixin(EngineBase):
         if isinstance(base, Con):
             if self.is_con(base, "list", "tuple") and is_slice:
                 return base
-            if base.cls.name in ("range", "bytes", "bytearray") and is_slice:
+            if base.cls.name in ("range", "bytes", "bytearray", "memoryview") and is_slice:
                 return base
             if self.is_con(base, "list", "tuple"):
                 return base.args[0].type
@@ -523,7 +526,7 @@ class OperatorMixin(EngineBase):
                     value = self.elem_of(value, node, "slice value")
                 self.flow(value, base.args[0])
                 return
-            if base.cls.name == "bytearray" and is_slice:
+            if base.cls.name in ("bytearray", "memoryview") and is_slice:
                 return
             args = base.cls.base_args(base, self.dict_cls) if self.is_con(base, "dict") else None
             if args is not None:

@@ -1,0 +1,41 @@
+# The settings of the example site.
+title = "Notes from the \"Workshop\""
+base_url = "https://example.org/notes"
+language = "en"
+author = "Ada Quill"
+description = 'Small things, written down & kept'
+paginate = 2
+summary_words = 12
+taxonomies = ["tags", "series"]
+plugins = [
+    "shortcodes",
+    "external-links",   # opens them in a new tab
+    "wordcloud",
+]
+
+[[menu]]
+title = "Home"
+url = "/"
+weight = -1
+
+[[menu]]
+title = "Guides"
+url = "/guides/"
+weight = 20
+
+[[menu]]
+title = "Posts"
+url = "/posts/"
+weight = 10
+
+[params]
+founded = 2019-05-04
+ratio = 1.25
+big = 1_000_000
+colours = { main = "#334455", accent = "#cc7700" }
+
+[params.external-links]
+target = "_new"
+
+[params.wordcloud]
+skip = ["this", "are", "you", "can", "from"]

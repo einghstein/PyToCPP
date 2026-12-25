@@ -44,40 +44,18 @@ auto unpack_star(const X& iterable) {
     }(std::make_index_sequence<Before>(), std::make_index_sequence<After>());
 }"""
 
-_EXIT_CONTEXT = """// Leaves a @contextmanager generator; true when it swallowed the exception.
-template <class T>
-bool exit_context(const py::Iter<T>& generator, const py::Any& exc) {
-    if (py::is_none(exc)) {
-        bool stopped = false;
-        try {
-            py::next(generator);
-        } catch (const py::Raised& error) {
-            if (!error.is<py::StopIteration>()) throw;
-            stopped = true;
-        }
-        if (!stopped) py::throw_error<py::RuntimeError>("generator didn't stop");
-        return false;
-    }
-    try {
-        generator.throw_(py::cast<py::Ref<py::BaseException>>(exc));
-    } catch (const py::Raised& error) {
-        if (error.is<py::StopIteration>()) return true;
-        if (error.exc().get() == exc.object()) return false;
-        throw;
-    }
-    py::throw_error<py::RuntimeError>("generator didn't stop after throw()");
-}"""
-
 _AS_PLAIN = """// dataclasses.asdict() for a field: copies containers, turns dataclasses into dicts.
 inline py::Any as_plain(const py::Any& x);
 template <class T> py::Any as_plain(const py::List<T>& x);
 template <class K, class V> py::Any as_plain(const py::Dict<K, V>& x);
 template <class T> py::Any as_plain(const py::List<T>& x) {
+    if (py::is_none(x)) return py::None;
     auto items = py::List<py::Any>::make();
     for (const auto& item : x) items.append(as_plain(item));
     return items;
 }
 template <class K, class V> py::Any as_plain(const py::Dict<K, V>& x) {
+    if (py::is_none(x)) return py::None;
     auto items = py::Dict<py::Any, py::Any>::make();
     for (const auto& key : x) items.set(as_plain(py::Any(key)), as_plain(x[key]));
     return items;
@@ -108,6 +86,12 @@ inline py::Any as_plain(const py::Any& x) {
     return x.hasattr("__asdict__") ? x.getattr("__asdict__") : x;
 }"""
 
+_RECORD_DICT = """// asdict(x) when only the running program knows the class of x.
+inline py::Any record_dict(const py::Any& x) {
+    if (!x.hasattr("__asdict__")) py::throw_type_error("asdict() should be called on dataclass instances");
+    return x.getattr("__asdict__");
+}"""
+
 _INTERN = """// A name for FuncMeta that is only known at run time (functools.wraps).
 inline const char* intern(const py::Str& name) {
     static std::set<std::string> names;
@@ -116,7 +100,7 @@ inline const char* intern(const py::Str& name) {
 
 NAMESPACE = "pygen"
 HELPERS = {"type_of": _CLASS_VALUE, "unpack_star": _UNPACK_STAR,
-           "exit_context": _EXIT_CONTEXT, "as_plain": _AS_PLAIN,
+           "as_plain": _AS_PLAIN, "record_dict": _RECORD_DICT,
            "intern": _INTERN}
 
 

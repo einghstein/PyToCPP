@@ -16,7 +16,8 @@ class BaseException : public PYRT_BASE Object {
   Ref<BaseException> __cause__;       // raise ... from X
   Ref<BaseException> __context__;     // what was being handled when this was raised
   bool __suppress_context__ = false;  // set by `from`
-  std::vector<Str> notes;             // add_note()
+  bool py_raised = false;             // it has a traceback
+  List<Any> __notes__;                // made by add_note()
   bool py_var(std::size_t, Str&, Any&) override { return false; }
 
   template <class... A>
@@ -33,7 +34,10 @@ class BaseException : public PYRT_BASE Object {
   bool py_hasattr(std::string_view name) override;
   Any py_call_method(std::string_view name, const Args& call) override;
 
-  void add_note(const Str& note) { notes.push_back(note); }
+  void add_note(const Str& note) {
+    if (is_none(__notes__)) __notes__ = List<Any>::make();
+    __notes__.append(note);
+  }
   Ref<BaseException> with_traceback(const Any&) { return self(this); }
 
  private:
@@ -128,7 +132,7 @@ class SystemExit : public PYRT_BASE BaseException {
 
 class OSError : public PYRT_BASE Exception {
  public:
-  Any errno_, strerror, filename;
+  Any errno_, strerror, filename, filename2;
   template <class... A>
   void __init__(const A&... a) {
     BaseException::__init__(a...);
@@ -136,6 +140,7 @@ class OSError : public PYRT_BASE Exception {
       errno_ = args[0];
       strerror = args[1];
       if constexpr (sizeof...(A) >= 3) filename = args[2];
+      if constexpr (sizeof...(A) >= 5) filename2 = args[4];  // the fourth is for Windows
       args = VTuple<Any>::from(std::vector<Any>{errno_, strerror});
     }
   }
@@ -169,9 +174,11 @@ inline Any BaseException::py_getattr(std::string_view name) {
   if (name == "__context__") return __context__;
   if (name == "__suppress_context__") return __suppress_context__;
   if (name == "__traceback__") return None;
+  if (name == "__notes__" && !is_none(__notes__)) return __notes__;
   return Object::py_getattr(name);
 }
 inline bool BaseException::py_hasattr(std::string_view name) {
+  if (name == "__notes__") return !is_none(__notes__);
   return name == "args" || name == "__cause__" || name == "__context__" || name == "__traceback__" ||
          Object::py_hasattr(name);
 }
@@ -199,6 +206,7 @@ inline Str OSError::py_str() {
   if (!filename.is_none()) {
     out += ": ";
     append_repr(out, filename);
+    if (!filename2.is_none()) append_repr(out += " -> ", filename2);
   }
   return out;
 }
@@ -245,6 +253,7 @@ inline Any OSError::py_getattr(std::string_view name) {
   if (name == "errno") return errno_;
   if (name == "strerror") return strerror;
   if (name == "filename") return filename;
+  if (name == "filename2") return filename2;
   return BaseException::py_getattr(name);
 }
 
@@ -313,6 +322,7 @@ PYRT_COLD inline Ref<BaseException> handled_exception() {
 }
 
 PYRT_COLD inline void link_context(const Ref<BaseException>& e) {
+  e->py_raised = true;
   auto context = handled_exception();
   // Never link an exception to itself, however indirectly.
   for (auto* x = context.get(); x; x = x->__context__.get())

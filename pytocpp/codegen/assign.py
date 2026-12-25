@@ -8,6 +8,7 @@ from ..model import ClassInfo, FuncInfo, PropertyInfo, StubFunc, VarInfo
 from ..names import cpp_ident
 from ..types import (ANY, BOOL, FLOAT, INT, NONE, STR, Con, InstT, TupleT, Type, TypeLike, Var,
                      type_of)
+from ..stubs import find_stub_method
 from .analysis import target_names
 from .base import EmitterBase
 from .cpptypes import needs_init, slot
@@ -17,7 +18,14 @@ from .writer import P_PRIMARY, Ex
 
 Fresh = Callable[[VarInfo], bool]
 _IN_PLACE = {ast.Add: "+=", ast.Sub: "-=", ast.Mult: "*=", ast.BitOr: "|=", ast.BitAnd: "&=",
-             ast.BitXor: "^=", ast.Mod: "%="}
+             ast.BitXor: "^=", ast.Mod: "%=", ast.Div: "/="}
+# The methods of runtime classes, such as pygame's Vector2, that change the object itself.
+_CHANGES = {ast.Add: "__iadd__", ast.Sub: "__isub__", ast.Mult: "__imul__", ast.Div: "__itruediv__",
+            ast.FloorDiv: "__ifloordiv__"}
+_BINOPS = {ast.Add: "Add", ast.Sub: "Sub", ast.Mult: "Mul", ast.Div: "TrueDiv", ast.FloorDiv: "FloorDiv"}
+# C++ has no such operators, or they mean something else there.
+_IN_PLACE_CALLS = {ast.Div: "TrueDiv", ast.FloorDiv: "FloorDiv", ast.Pow: "Pow", ast.LShift: "LShift",
+                   ast.RShift: "RShift", ast.MatMult: "MatMul"}
 
 
 class AssignMixin(EmitterBase):
@@ -133,6 +141,9 @@ class AssignMixin(EmitterBase):
                 return
             place = self.attribute_place(node)
             self.out.line(f"{place.code} = {self.types.convert(ex, sym.var).code};")
+        elif access == "stubset":
+            ex = self.types.convert(ex, ex.ty, explicit=ex.raw)
+            self.out.line(f"{self.receiver(node.value)}->set_{sym.cpp}({ex.code});")
         elif access == "stubattr" and not isinstance(sym, (list, StubFunc)):
             place = self._x_Attribute(node, None)
             self.out.line(f"{place.code} = {self.types.convert(ex, self.ty(node)).code};")
@@ -156,14 +167,14 @@ class AssignMixin(EmitterBase):
             key_ty, value_ty = (p.info.var for p in func.params[:2])
             recv, key = self.operands([
                 (node.value, lambda: self.method_receiver(node.value, func)),
-                (node.slice, lambda: self.value(node.slice, key_ty))], ordered=True)
+                (node.slice, lambda: self.value(node.slice, key_ty))], receiver=True)
             self.out.line(f"{recv.code}{func.cpp_name}({key.code}, "
                           f"{self.types.convert(ex, value_ty).code});")
             return
         if isinstance(base, TupleT) or base is STR:
             raise self.error(f"'{'str' if base is STR else 'tuple'}' object does not support item "
                              "assignment", node)
-        target = Ex(self.receiver(node.value), base)
+        target = Ex(self._container(node), base)
         if isinstance(node.slice, ast.Slice):
             bounds = self.slice_args(node.slice)
             bounds += ["py::None"] * (3 - len(bounds))
@@ -173,7 +184,10 @@ class AssignMixin(EmitterBase):
         if base is ANY:
             self.out.line(f"{target.code}.setitem({self.own(node.slice).code}, "
                           f"{self.types.convert(ex, ANY).code});")
-        elif base.cls.name == "bytearray":              # checks the value itself
+        elif base.cls.is_ref:                                 # pygame's Vector2, Color, Rect
+            ex = self.types.convert(ex, ex.ty, explicit=ex.raw)
+            self.out.line(f"{target.code}->set({self._index(node.slice, base).code}, {ex.code});")
+        elif base.cls.name in ("bytearray", "memoryview"):  # checks the value itself
             self.out.line(f"{target.code}.set({self._index(node.slice, base).code}, {ex.code});")
         elif self._is_dict(base):
             key = self.value(node.slice, base.args[0])
@@ -184,6 +198,13 @@ class AssignMixin(EmitterBase):
         else:
             key = self._index(node.slice, base)
             self.out.line(f"{target.code}[{key.code}] = {self.types.convert(ex, elem).code};")
+
+    def _container(self, node: ast.Subscript) -> str:
+        """``x`` of `x[key] = v` or `del x[key]`, saved first if the key could change it."""
+        of = self.gen.effects.of
+        if of(node.value).conflicts(of(node.slice)):
+            return self.temp(self.own(node.value)).code
+        return self.receiver(node.value)
 
     @staticmethod
     def _is_dict(t: Type) -> bool:
@@ -198,7 +219,7 @@ class AssignMixin(EmitterBase):
             first = slot(ty.elems[0]) if ty.elems else ANY
             return first if all(self.types.same(slot(e), first) for e in ty.elems) else ANY
         if isinstance(ty, Con):
-            if ty.cls.name in ("range", "bytes", "bytearray"):
+            if ty.cls.name in ("range", "bytes", "bytearray", "memoryview"):
                 return INT
             if ty.args:
                 return slot(ty.args[0])
@@ -394,11 +415,15 @@ class AssignMixin(EmitterBase):
         else:
             self._augment_item(node, target, call)
 
-    def _stable(self, node: ast.expr) -> ast.expr:
-        """A version of ``node`` that can be evaluated twice."""
-        if isinstance(node, (ast.Constant, ast.Name)) or getattr(node, "is_self", False) or (
-                isinstance(node, ast.Attribute) and self._stable(node.value) is node.value
-                and node.access == "field"):
+    def _is_plain(self, node: ast.expr) -> bool:
+        """A constant, a variable or a field: free to read again."""
+        return isinstance(node, (ast.Constant, ast.Name)) or getattr(node, "is_self", False) or \
+            isinstance(node, ast.Attribute) and node.access == "field" and self._is_plain(node.value)
+
+    def _stable(self, node: ast.expr, *between: ast.AST) -> ast.expr:
+        """A version of ``node`` that can be evaluated twice, also after ``between``."""
+        of = self.gen.effects.of
+        if self._is_plain(node) and not any(of(node).disturbed_by(of(b)) for b in between):
             return node
         ex = self.temp(self.own(node))
         info = VarInfo(ex.code, ex.code, "local", Var(ex.ty), self.func or self.module,
@@ -408,15 +433,45 @@ class AssignMixin(EmitterBase):
         name.sym, name.ty, name.is_self = info, ex.ty, False
         return name
 
+    def _updated(self, node: ast.AugAssign, old: Ex, target: ast.expr, call) -> Ex:
+        """The value to store for ``old OP= value``; a list and the like is changed in place."""
+        of = self.gen.effects.of
+        sign = "" if call is not None else self._in_place_sign(node.op, old.ty, self.ty(node.value))
+        if sign and (old.ty is ANY or isinstance(old.ty, Con)):
+            old = self.temp(old)
+            self._change(node, old, sign)
+            return old
+        if of(node.target).conflicts(of(node.value)):         # read before the right side
+            old = self.temp(old)
+        return self._combined(node, old, target, call)
+
+    def _change(self, node: ast.AugAssign, place: Ex, sign: str) -> None:
+        value = self._increment(node, place.ty).code
+        if sign.startswith("py::"):
+            self.out.line(f"{sign}{place.code}, {value});")
+        else:
+            self.out.line(f"{place.paren(P_PRIMARY)} {sign} {value};")
+
+    def _increment(self, node: ast.AugAssign, place: Type) -> Ex:
+        """The right side of a C++ ``place += value``."""
+        value = self.own(node.value)
+        if place in (FLOAT, INT, ANY):
+            return self.types.convert(value, place)
+        if self.ty(node.value) is STR and isinstance(node.value, ast.Constant):
+            return Ex(f"py::Str({value.code})", STR)          # `items += "ab"`
+        return value
+
     def _augment_attribute(self, node: ast.AugAssign, target: ast.Attribute, call) -> None:
+        of = self.gen.effects.of
         if target.access == "field" and self._is_frozen(target) or target.access in (
-                "property", "dynamic") or call is not None or getattr(target, "of_class", False):
-            target = ast.copy_location(ast.Attribute(self._stable(target.value), target.attr,
+                "property", "dynamic", "stubset") or call is not None or getattr(target, "of_class", False) \
+                or of(target.value).writes or of(target).conflicts(of(node.value)):
+            target = ast.copy_location(ast.Attribute(self._stable(target.value, node.value), target.attr,
                                                      target.ctx), target)
             for name in ("access", "sym", "ty", "of_class"):
                 setattr(target, name, getattr(node.target, name, None))
-            old = self.expr(target)
-            self.assign_to(target, self._combined(node, old, target, call), source=node.value)
+            self.assign_to(target, self._updated(node, self.expr(target), target, call),
+                           source=node.value)
             return
         self._augment(node, self.attribute_place(target, change=True), target, None)
 
@@ -424,12 +479,13 @@ class AssignMixin(EmitterBase):
         base = self.ty(target.value)
         user = getattr(target, "op_call", None) or getattr(target, "load_call", None)
         plain = isinstance(base, Con) and user is None and not isinstance(target.slice, ast.Slice) \
-            and base.cls.name != "bytearray"            # its items are no places in memory
+            and base.cls.name not in ("bytearray", "memoryview") \
+            and not base.cls.is_ref                           # its items are no places in memory
         elem = self._element_type(base, ANY) if plain else ANY
         value_ty = self.ty(node.value)
         of = self.gen.effects.of
-        early = not isinstance(elem, Con) and of(target).conflicts(of(node.value)) \
-            or of(target.slice).writes
+        early = of(target).conflicts(of(node.value)) \
+            or of(target.slice).writes or of(target.value).disturbed_by(of(node.value))
         if plain and call is None and not early and self._in_place_sign(node.op, elem, value_ty):
             place = self._x_Subscript(target, None)
             if self._may_count(base) and place.code.endswith("]"):
@@ -437,12 +493,12 @@ class AssignMixin(EmitterBase):
                 place = Ex(f"{self.receiver(target.value)}.ref({key.code})", elem)
             self._augment(node, place, target, None)
             return
-        stable = ast.copy_location(ast.Subscript(self._stable(target.value),
-                                                 self._stable(target.slice), target.ctx), target)
+        base_node = self._stable(target.value, target.slice, node.value)
+        stable = ast.copy_location(ast.Subscript(base_node, self._stable(target.slice, node.value),
+                                                 target.ctx), target)
         stable.op_call = getattr(target, "load_call", None)
         stable.ty = getattr(target, "ty", elem)
-        old = self._x_Subscript(stable, None)
-        value = self._combined(node, old, target, call)
+        value = self._updated(node, self._x_Subscript(stable, None), target, call)
         stable.op_call = getattr(target, "op_call", None)
         self.assign_to(stable, value, source=node.value)
 
@@ -454,9 +510,13 @@ class AssignMixin(EmitterBase):
             and "Counter" in self.gen.identifiers and slot(base.args[1]) is INT
 
     def _in_place_sign(self, op: ast.operator, place: Type, value: Type) -> str:
-        """The C++ compound operator that does the same, or ''."""
+        """The C++ compound operator that does the same (or the start of a call), or ''."""
         sign = _IN_PLACE.get(type(op), "")
         kind = type(op)
+        if place is ANY and kind in _IN_PLACE_CALLS:
+            return f"py::inplace_binop(py::BinOp::{_IN_PLACE_CALLS[kind]}, "
+        if kind is ast.Div and not (isinstance(place, Con) and place.cls.is_ref):
+            return ""                                         # 7 /= 2 makes an int a float
         if place is INT:
             return sign if kind in (ast.Add, ast.Sub, ast.Mult) and value in (INT, BOOL) else ""
         if place is FLOAT:
@@ -474,26 +534,21 @@ class AssignMixin(EmitterBase):
                 return sign if kind is ast.Add else ""
             if name in ("set", "dict", "defaultdict", "Counter", "OrderedDict"):
                 return sign
+            if find_stub_method(place.cls, _CHANGES.get(kind, "")) is not None:
+                if value is ANY:
+                    return f"py::inplace_object(py::BinOp::{_BINOPS[kind]}, "
+                return "py::ifloordiv(" if kind is ast.FloorDiv else sign
         return ""
 
     def _augment(self, node: ast.AugAssign, place: Ex, target: ast.expr, call) -> None:
         value_ty = self.ty(node.value)
         sign = "" if call is not None else self._in_place_sign(node.op, place.ty, value_ty)
         of = self.gen.effects.of
-        mutable = isinstance(place.ty, Con)
-        reads_early = not mutable and of(target).conflicts(of(node.value))
+        reads_early = of(target).conflicts(of(node.value))
         if sign and not reads_early:
-            value = self.own(node.value)
-            if place.ty is FLOAT or place.ty is INT:
-                value = self.types.convert(value, place.ty)
-            elif place.ty is ANY:
-                value = self.types.convert(value, ANY)
-            elif value_ty is STR and isinstance(node.value, ast.Constant):
-                value = Ex(f"py::Str({value.code})", STR)     # `items += "ab"`
-            self.out.line(f"{place.paren(P_PRIMARY)} {sign} {value.code};")
+            self._change(node, place, sign)
             return
-        old = self.temp(place) if reads_early else place
-        combined = self._combined(node, old, target, call)
+        combined = self._updated(node, place, target, call)
         self.out.line(f"{place.code} = {self.types.convert(combined, place.ty).code};")
 
     def _combined(self, node: ast.AugAssign, old: Ex, target: ast.expr, call) -> Ex:
@@ -559,7 +614,7 @@ class AssignMixin(EmitterBase):
         if call is not None:
             self.out.line(f"{self.dunder(call.func, target.value, [target.slice], target).code};")
             return
-        recv = self.receiver(target.value)
+        recv = self._container(target)
         if isinstance(target.slice, ast.Slice):
             self.out.line(f"{recv}.del_slice({', '.join(self.slice_args(target.slice))});")
         elif base is ANY:

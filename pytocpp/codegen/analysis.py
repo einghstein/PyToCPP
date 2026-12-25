@@ -422,6 +422,9 @@ class Placement:
                 self._self_contained(info, s) for s in users):
             for stmt in users:
                 self._push(info, stmt, elif_head or stmt)
+            heads = [s for s in users if info in self.before.get(id(elif_head or s), [])]
+            for stmt in heads[1:]:                            # `if m := a(): ...` twice in one block
+                self.before[id(stmt)].remove(info)
             return
         first = users[0]
         if self._assigns(info, first):

@@ -10,8 +10,9 @@ from ..types import (ANY, BOOL, FLOAT, INT, NONE, STR, ClassT, Con, FuncT, InstT
 from .attribute_order import Unordered, attribute_order
 from .base import EmitterBase
 from .cpptypes import slot
+from ..abcs import BUILTIN, TESTS, class_abcs
 from .literals import string_literal
-from .writer import P_ASSIGN, P_OR, P_PRIMARY, Ex, join_code
+from .writer import P_AND, P_ASSIGN, P_OR, P_PRIMARY, Ex, join_code
 
 
 class SpecialMixin(EmitterBase):
@@ -74,7 +75,7 @@ class SpecialMixin(EmitterBase):
                 target = {"sep": STR, "end": STR, "file": ANY, "flush": BOOL}[key]
                 values.append((value, (lambda v=value: self.truth(v)) if target is BOOL else
                                (lambda v=value, t=target: self.value(v, t))))
-        done = self.operands(parts + values)
+        done = self.operands(parts + values, inside=self.gen.effects.inside(node))
         args = [d.code for d in done[:len(parts)]]
         if not fields:
             return Ex(f"py::print({', '.join(args)})", NONE, void=True)
@@ -116,8 +117,7 @@ class SpecialMixin(EmitterBase):
         sym = self._class_named(spec)
         if isinstance(sym, (ClassInfo, StubClass)):
             return [sym]
-        if isinstance(sym, Special) and sym.name in ("Callable", "Iterable", "Sequence", "Mapping",
-                                                     "Hashable", "Sized", "Number"):
+        if isinstance(sym, Special):
             return [sym]
         return [spec]                       # a variable that holds a class or several
 
@@ -134,6 +134,10 @@ class SpecialMixin(EmitterBase):
             return Ex(f"py::is_none({subject.code})", BOOL)
         if isinstance(cls, Special):
             return self._protocol_test(subject, cls, node)
+        if not cls.is_stub and cls.is_protocol:
+            boxed = self.types.convert(subject, ANY, explicit=True).paren(P_PRIMARY)
+            tests = [f'{boxed}.hasattr("{n}")' for n in cls.protocol_members()] or ["true"]
+            return Ex(" && ".join(tests), BOOL, P_AND if len(tests) > 1 else P_PRIMARY)
         if cls.is_stub and cls.is_object:
             return Ex("true", BOOL)
         valued = cls.is_stub and cls.module == "builtins" and self.gen.program.has_value_enums(cls.name)
@@ -186,7 +190,25 @@ class SpecialMixin(EmitterBase):
             return Ex(f"!py::is_none({subject.code})", BOOL, 15)
         if sym.name == "Callable" and ty is ANY:
             return Ex(f"py::callable({subject.code})", BOOL)
+        if sym.name in TESTS and sym.full != "typing.Set":
+            return self._abc_test(subject, sym.name)
         raise self.error(f"isinstance() with {sym.name} is not supported", node)
+
+    def _abc_test(self, subject: Ex, name: str) -> Ex:
+        """isinstance(subject, collections.abc.Mapping) and so on"""
+        ty = subject.ty
+        asked = Ex(f'py::is_a({subject.code if ty is ANY else f"py::Any({subject.code})"}, "{name}")', BOOL)
+        if name == "Hashable" and ty is not ANY and ty not in (INT, FLOAT, BOOL, NONE):
+            return asked                                      # None is, too
+        not_none = Ex(f"!py::is_none({subject.code})", BOOL, 15)
+        if isinstance(ty, InstT):
+            answers = {name in class_abcs(c) for c in (ty.cls, *ty.cls.all_subclasses())}
+            return asked if len(answers) > 1 else not_none if True in answers else Ex("false", BOOL)
+        if ty in (INT, FLOAT, BOOL, NONE) or isinstance(ty, FuncT):
+            return Ex(str(name == "Hashable").lower(), BOOL)
+        kind = "str" if ty is STR else "tuple" if isinstance(ty, TupleT) else \
+            ty.cls.name if isinstance(ty, Con) else ""
+        return asked if kind not in BUILTIN else not_none if name in BUILTIN[kind].split() else Ex("false", BOOL)
 
     def boxed_type(self, cls: StubClass, node: ast.AST) -> Type:
         """The type an instance of a runtime class has inside a py::Any."""
@@ -273,8 +295,7 @@ class SpecialMixin(EmitterBase):
         return Ex(f"{sides[0]} {sign} {sides[1]}", BOOL, 8)
 
     def _special_type(self, node: ast.Call, call: CallInfo) -> Ex:
-        raise self.error("type(x) is only supported in comparisons, as type(x).__name__ and to "
-                         "create instances", node)
+        raise self.error("type(x) is only supported in comparisons and as type(x).__name__", node)
 
     # -- attributes by name ------------------------------------------------
     def _attribute_name(self, node: ast.Call) -> Ex:
@@ -298,7 +319,7 @@ class SpecialMixin(EmitterBase):
         if not isinstance(node.args[0], ast.Name):
             target = self.temp(target)
         if not isinstance(node.args[1], (ast.Constant, ast.Name)):
-            name = Ex(f"{self.temp(self.own(node.args[1])).code}.view()", STR)
+            name = Ex(f"{self.temp(self.value(node.args[1], STR)).code}.view()", STR)
         return Ex(f"{target.code}.hasattr({name.code}) ? {target.code}.getattr({name.code}) : "
                   f"{default.code}", ANY, P_ASSIGN)
 
@@ -344,7 +365,7 @@ class SpecialMixin(EmitterBase):
         name = self.types.cpp(ty)
         if not node.args and all(k.arg is not None for k in node.keywords):
             done = self.operands([(k.value, lambda k=k: self.item(k.value, value_ty))
-                                  for k in node.keywords], ordered=True)
+                                  for k in node.keywords], ordered=True, lent=True)
             pairs = [f'{{"{k.arg}", {v.code}}}' for k, v in zip(node.keywords, done)]
             return Ex(f"{name}{{{', '.join(pairs)}}}" if pairs else f"{name}::make()", ty)
         out = self.names.fresh("items")
@@ -421,8 +442,20 @@ class SpecialMixin(EmitterBase):
 
     def _special_dataclass_replace(self, node: ast.Call, call: CallInfo) -> Ex:
         """dataclasses.replace(obj, x=1) and point._replace(x=1)"""
-        cls, record = self._record(node, call)
         given = {a.param.name: a.expr for a in call.args}
+        cls = self.user_class(self.ty(call.recv))
+        if cls is not None and cls.is_dataclass and cls.all_subclasses():
+            for c in cls.all_subclasses():
+                if "__init__" in c.methods or not c.is_dataclass:
+                    raise self.error(f"replace() is not supported here: the object may be a '{c.name}', "
+                                     "which is not a plain dataclass", node)
+            target, *values = self.operands(
+                [(call.recv, lambda: self.boxed(call.recv))]
+                + [(e, lambda e=e: self.value(e, ANY)) for e in given.values()])
+            named = ", ".join(f'{{"{name}", {v.code}}}' for name, v in zip(given, values))
+            return self.types.convert(Ex(f'{target.paren(P_PRIMARY)}.call_method_args("__replace__", '
+                                         f"py::Args{{{{}}, {{{named}}}}})", ANY), InstT(cls))
+        cls, record = self._record(node, call)
         parts = []
         for param, old in zip(cls.dataclass_fields, self._fields_of(cls, record)):
             if not param.init:
@@ -436,9 +469,15 @@ class SpecialMixin(EmitterBase):
     _special_namedtuple_replace = _special_dataclass_replace
 
     def _special_namedtuple_asdict(self, node: ast.Call, call: CallInfo) -> Ex:
-        cls, record = self._record(node, call)
         ty = self.ty(node)
         name = self.types.cpp(ty)
+        if self.ty(call.recv) is ANY:
+            found = Ex(f"{self.support('record_dict')}({self.boxed(call.recv).code})", ANY)
+            return self.types.convert(found, ty)
+        cls = self.user_class(self.ty(call.recv))
+        if "dataclass" in str(call.target) and cls is not None and cls.subclasses_add_fields():
+            return self.types.convert(Ex(f'{self.boxed(call.recv).paren(P_PRIMARY)}.getattr("__asdict__")', ANY), ty)
+        cls, record = self._record(node, call)
         if "dataclass" in str(call.target):
             return Ex(self.record_dict(cls, record, name, slot(ty.args[1])), ty)
         pairs = [f'{{"{p.name}", {self.types.convert(f, ty.args[1]).code}}}'
@@ -456,6 +495,33 @@ class SpecialMixin(EmitterBase):
 
     _special_dataclass_asdict = _special_namedtuple_asdict
 
+    def has_relatives(self, cls: ClassInfo) -> bool:
+        """Is a dataclass above or below this one?  Then an object may be of another class."""
+        return bool(cls.all_subclasses()) or any(c is not cls and not c.is_stub and c.is_dataclass for c in cls.mro)
+
+    def field_list(self, cls: ClassInfo) -> str:
+        """fields(cls)"""
+        items = []
+        for p in cls.stored_fields:
+            tree = p.module.tree                              # its annotations: text or classes?
+            text = any(isinstance(s, ast.ImportFrom) and s.module == "__future__"
+                       and any(a.name == "annotations" for a in s.names) for s in tree.body)
+            kind = string_literal(ast.unparse(p.annotation)) if text else "py::None"
+            flags = ", ".join(str(bool(f)).lower() for f in (p.init, p.repr, p.compare, p.kind == "kwonly"))
+            items.append(f"py::make<py::dataclasses::Field>({string_literal(p.name)}, {kind}, {flags})")
+        return f"py::VTuple<py::Ref<py::dataclasses::Field>>{{{', '.join(items)}}}"
+
+    def _special_dataclass_fields(self, node: ast.Call, call: CallInfo) -> Ex:
+        ty = self.ty(call.recv)
+        if not isinstance(ty, InstT):
+            return Ex(self.field_list(self._class_named(call.recv)), self.ty(node))
+        if ty.cls.subclasses_add_fields():
+            return self.types.convert(Ex(f'{self.boxed(call.recv).paren(P_PRIMARY)}.getattr("__fields__")', ANY),
+                                      self.ty(node))
+        if not isinstance(call.recv, ast.Name):
+            self.temp(self.own(call.recv))
+        return Ex(self.field_list(ty.cls), self.ty(node))
+
     def _holds_records(self, ty: Type) -> bool:
         """asdict() and astuple() would convert values inside this one."""
         cls = self.user_class(ty)
@@ -467,6 +533,8 @@ class SpecialMixin(EmitterBase):
     def _special_dataclass_astuple(self, node: ast.Call, call: CallInfo) -> Ex:
         cls, record = self._record(node, call)
         fields = self._fields_of(cls, record, cls.stored_fields)
+        if cls.subclasses_add_fields():
+            raise self.error(f"astuple() of a '{cls.name}' is not supported: its subclasses have more fields", node)
         if any(self._holds_records(f.ty) for f in fields):
             raise self.error("astuple() with nested dataclasses is not supported", node)
         return Ex(f"{self.types.cpp(self.ty(node))}{{{', '.join(f.code for f in fields)}}}",

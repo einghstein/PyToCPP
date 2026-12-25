@@ -52,7 +52,6 @@ UNSUPPORTED_BUILTINS = {
     "locals": "the C++ program has no dictionary of its variables",
     "dir": "C++ objects do not list their attributes",
     "__import__": "modules are resolved before the program runs",
-    "memoryview": "the C++ runtime has no views of a buffer; slice the bytes instead",
     "complex": "complex numbers are not supported by the C++ runtime",
     "breakpoint": "there is no Python debugger in the C++ program",
     "help": "there is no Python help in the C++ program",

@@ -52,7 +52,7 @@ from ..stubs import StubRegistry
 from .check import check_program
 from .classes import ClassBuilder, classify_function, clone_ast
 from .declare import Declarer, settle_aliases
-from .decorators import rewrite_decorated_methods
+from .decorators import rewrite_decorated_classes, rewrite_decorated_methods
 from .dispatch import rewrite_dispatchers
 from .instance_dict import rewrite_instance_dicts
 from .private_names import rewrite_private_names
@@ -113,6 +113,7 @@ class Cloner:
         for f in new:
             engine.prepare_function(f)
         for mine, theirs in zip(clone.params, source.params):
+            mine.default = theirs.default                     # one value, made where `def` stands
             engine.solver.unify(theirs.info.var, mine.info.var)
         engine.solver.changed = True
         return clone
@@ -160,9 +161,12 @@ def infer_program(path: str, options: Optional[Options] = None) -> Program:
     main = loader.load()
     program = Program(main, loader.order, options, stub_modules=loader.stub_modules)
     program.uses_threads = bool(program.stub_modules & THREAD_MODULES)
+    if any(m.split(".")[0] == "pygame" for m in program.stub_modules):
+        program.dynamic_attrs.add("rect")                     # an object with a rect can stand for it
 
     for module in program.modules:
         rewrite_private_names(module.tree)
+    rewrite_decorated_classes(program.modules)
     rewrite_decorated_methods(program.modules)
     for module in program.modules:
         rewrite_dispatchers(module)

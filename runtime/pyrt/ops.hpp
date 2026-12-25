@@ -119,6 +119,7 @@ Tuple<Int, Int> float_as_integer_ratio(double x);
 
 Ref<Object> object();  // object(): a unique featureless value
 template <class T> bool callable(const T& x);
+bool is_a(const Any& x, std::string_view abc);  // isinstance(x, collections.abc.Mapping) and so on
 
 // ---- == != < <= > >= on every Python value ------------------------------------
 // Pairs of plain numbers are left to Int's own and the built-in operators.

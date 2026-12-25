@@ -1,6 +1,5 @@
-// Python's pathlib: Path, a Ref<Path>, with PosixPath's behaviour.  PurePath(...)
-// makes the same class marked "pure": it prints as PurePosixPath and refuses to
-// touch the file system.  Binary I/O and Windows paths are not supported.
+// Python's pathlib: PurePosixPath (PurePath is another name for it) works on the text of a
+// path, Path (PosixPath) adds the file system.  Windows paths are not supported.
 #pragma once
 
 #include <algorithm>
@@ -15,7 +14,9 @@
 namespace py {
 namespace pathlib {
 
+class PurePosixPath;
 class Path;
+using Pure = Ref<PurePosixPath>;
 using P = Ref<Path>;
 
 // os.stat_result, the fields programs use.
@@ -210,29 +211,24 @@ inline std::string realpath(const std::string& path) {
 }
 }  // namespace detail
 
+template <class C>
 class Parents;
 
-class Path final : public Object {
+// The class of a.parent, a / b, ...: that of the path itself.
+class PurePosixPath : public Object {
  public:
-  // Path(), Path("a", "b/c", other_path)
+  // PurePath(), PurePath("a", "b/c", other_path)
   template <class... A>
-  explicit Path(const A&... segments) {
+  explicit PurePosixPath(const A&... segments) {
     std::string raw;
     (detail::add(raw, os::detail::c_path(FsPath(segments))), ...);
     assign(detail::parse(raw));
   }
-  static P from(const std::string& text, bool pure) {
-    P out(new Path(Str(text)));
-    out->pure_ = pure;
+  Pure build(detail::Parsed parsed) const {
+    Pure out = empty();
+    out->assign(std::move(parsed));
     return out;
   }
-  P build(const std::string& root, detail::Parts tail) const {
-    P out(new Path());
-    out->pure_ = pure_;
-    out->assign({root, std::move(tail)});
-    return out;
-  }
-  void make_pure() { pure_ = true; }
 
   // -- the pure part ---------------------------------------------------------
   Str __fspath__() const { return str_; }
@@ -268,34 +264,34 @@ class Path final : public Object {
     for (const std::string& part : p_.tail) out.append(Str(part));
     return VTuple<Str>::from(out);
   }
-  P parent() const {
+  Pure parent() const {
     detail::Parts tail = p_.tail;
     if (!tail.empty()) tail.pop_back();
-    return build(p_.root, std::move(tail));
+    return build({p_.root, std::move(tail)});
   }
-  Ref<Parents> parents();
+  Ref<Parents<PurePosixPath>> parents();
   bool is_absolute() const { return !p_.root.empty(); }
   template <class... A>
-  P joinpath(const A&... segments) const {
+  Pure joinpath(const A&... segments) const {
     std::string raw = text_;
     (detail::add(raw, os::detail::c_path(FsPath(segments))), ...);
-    return from(raw, pure_);
+    return build(detail::parse(raw));
   }
-  P with_name(const Str& name) const {
+  Pure with_name(const Str& name) const {
     const std::string n = os::detail::c_path(name);
     if (n.empty() || n.find('/') != n.npos || n == ".") throw_value_error(("Invalid name " + repr(name).to_std()).c_str());
     if (p_.tail.empty()) throw_value_error((repr_().to_std() + " has an empty name").c_str());
     detail::Parts tail = p_.tail;
     tail.back() = n;
-    return build(p_.root, std::move(tail));
+    return build({p_.root, std::move(tail)});
   }
-  P with_stem(const Str& stem) const {
+  Pure with_stem(const Str& stem) const {
     const std::string suffix = name_().substr(suffix_at());
     if (suffix.empty()) return with_name(stem);
     if (!truthy(stem)) throw_value_error((repr_().to_std() + " has a non-empty suffix").c_str());
     return with_name(Str(stem.to_std() + suffix));
   }
-  P with_suffix(const Str& suffix) const {
+  Pure with_suffix(const Str& suffix) const {
     const std::string stem = name_().substr(0, suffix_at()), s = os::detail::c_path(suffix);
     if (stem.empty()) throw_value_error((repr_().to_std() + " has an empty name").c_str());
     if (!s.empty() && !(s.starts_with('.') && s.size() > 1)) throw_value_error(("Invalid suffix " + repr(suffix).to_std()).c_str());
@@ -311,12 +307,12 @@ class Path final : public Object {
     return under(detail::parse(os::detail::c_path(FsPath(other))));
   }
   template <class O>
-  P relative_to(const O& other) const {
+  Pure relative_to(const O& other) const {
     const std::string text = os::detail::c_path(FsPath(other));
     const detail::Parsed base = detail::parse(text);
     if (!under(base))
       throw_value_error((repr(str_).to_std() + " is not in the subpath of " + repr(Str(detail::join(base.root, base.tail))).to_std()).c_str());
-    return build("", detail::Parts(p_.tail.begin() + static_cast<std::ptrdiff_t>(base.tail.size()), p_.tail.end()));
+    return build({"", detail::Parts(p_.tail.begin() + static_cast<std::ptrdiff_t>(base.tail.size()), p_.tail.end())});
   }
   template <class O>
   bool match(const O& pattern) const {
@@ -337,179 +333,29 @@ class Path final : public Object {
     return true;
   }
 
-  // -- the file system -------------------------------------------------------
-  void need_io(const char* method) const {
-    if (pure_)
-      throw_error<AttributeError>("'PurePosixPath' object has no attribute '" + std::string(method) + "'");
-  }
-  bool exists() const { return need_io("exists"), os_path::exists(str_); }
-  bool is_file() const { return need_io("is_file"), os_path::isfile(str_); }
-  bool is_dir() const { return need_io("is_dir"), os_path::isdir(str_); }
-  bool is_symlink() const {
-    need_io("is_symlink");
-    struct ::stat s{};
-    return ::lstat(text_.c_str(), &s) == 0 && S_ISLNK(s.st_mode);
-  }
-  Ref<StatResult> stat() const {
-    need_io("stat");
-    struct ::stat s{};
-    if (::stat(text_.c_str(), &s) != 0) throw_os_error(str_);
-    return Ref<StatResult>(new StatResult(s));
-  }
-  void mkdir(const Int& mode = 0777, bool parents = false, bool exist_ok = false) const {
-    need_io("mkdir");
-    if (::mkdir(text_.c_str(), static_cast<mode_t>(mode.to_i64())) == 0) return;
-    const int error = errno;
-    if (error == ENOENT) {
-      if (parents && !p_.tail.empty()) {
-        parent()->mkdir(0777, true, true);
-        return mkdir(mode, false, exist_ok);
-      }
-    } else if (exist_ok && os_path::isdir(str_)) {
-      return;
-    }
-    errno = error;
-    throw_os_error(str_);
-  }
-  void rmdir() const { need_io("rmdir"), os::rmdir(str_); }
-  void unlink(bool missing_ok = false) const {
-    need_io("unlink");
-    if (::unlink(text_.c_str()) != 0 && !(missing_ok && errno == ENOENT)) throw_os_error(str_);
-  }
-  template <class T>
-  P rename(const T& target) const {
-    need_io("rename");
-    const FsPath to(target);
-    os::rename(str_, to);
-    return from(to.to_std(), false);
-  }
-  template <class T>
-  P replace(const T& target) const {
-    return rename(target);
-  }
-  void touch(const Int& mode = 0666, bool exist_ok = true) const {
-    need_io("touch");
-    if (exist_ok && ::utime(text_.c_str(), nullptr) == 0) return;
-    const int fd = ::open(text_.c_str(), O_CREAT | O_WRONLY | O_CLOEXEC | (exist_ok ? 0 : O_EXCL),
-                          static_cast<mode_t>(mode.to_i64()));
-    if (fd < 0) throw_os_error(str_);
-    ::close(fd);
-  }
-  Iter<P> iterdir() const {
-    need_io("iterdir");
-    std::vector<P> found;
-    for (const Str& name : os::listdir(str_)) found.push_back(from(detail::child(text_, name.to_std()), false));
-    return each_of(std::move(found));
-  }
-  template <class T>
-  Iter<P> glob(const T& pattern) const {
-    need_io("glob");
-    const std::string raw = os::detail::c_path(FsPath(pattern));
-    const detail::Parsed want = detail::parse(raw);
-    if (!want.root.empty()) throw_error<NotImplementedError>("Non-relative patterns are unsupported");
-    if (want.tail.empty()) throw_value_error("Unacceptable pattern: PosixPath('.')");
-    return run_glob(want.tail, raw.ends_with('/'));
-  }
-  template <class T>
-  Iter<P> rglob(const T& pattern) const {
-    need_io("rglob");
-    std::string raw = "**";
-    const std::string rest = os::detail::c_path(FsPath(pattern));
-    if (rest.starts_with('/')) throw_error<NotImplementedError>("Non-relative patterns are unsupported");
-    detail::add(raw, rest);
-    return glob(Str(raw));
-  }
-  Ref<TextFile> open(const Str& mode = "r", const Int& buffering = -1, const Str& encoding = None,
-                     const Str& errors = None, const Str& newline = None) const {
-    need_io("open");
-    return py::open(str_, mode, buffering, encoding, errors, newline);
-  }
-  Ref<BinaryFile> open_binary(const Str& mode, const Int& buffering = -1, const Str& encoding = None,
-                              const Str& errors = None, const Str& newline = None) const {
-    need_io("open");
-    return py::open_binary(str_, mode, buffering, encoding, errors, newline);
-  }
-  Any open_any(const Str& mode, const Int& buffering = -1, const Str& encoding = None, const Str& errors = None,
-               const Str& newline = None) const {
-    need_io("open");
-    return py::open_any(str_, mode, buffering, encoding, errors, newline);
-  }
-  Bytes read_bytes() const {
-    need_io("read_bytes");
-    return py::open_binary(str_, "rb")->read();
-  }
-  template <class T>
-  Int write_bytes(const T& data) const {
-    need_io("write_bytes");
-    const py::detail::ByteView bytes(data, "memoryview: a bytes-like object is required, not '{}'");
-    const Ref<BinaryFile> file = py::open_binary(str_, "wb");
-    const Int written = file->write(data);
-    file->close();
-    return written;
-  }
-  Str read_text(const Str& encoding = None, const Str& errors = None, const Str& newline = None) const {
-    need_io("read_text");
-    const Ref<TextFile> file = py::open(str_, "r", None, encoding, errors, newline);
-    return file->read();
-  }
-  Int write_text(const Str& data, const Str& encoding = None, const Str& errors = None, const Str& newline = None) const {
-    need_io("write_text");
-    if (data.is_none()) throw_type_error("data must be str, not NoneType");
-    const Ref<TextFile> file = py::open(str_, "w", None, encoding, errors, newline);
-    const Int written = file->write(data);
-    file->close();
-    return written;
-  }
-  P absolute() const {
-    need_io("absolute");
-    if (is_absolute()) return build(p_.root, p_.tail);
-    detail::Parts tail = detail::parse(os::getcwd().to_std()).tail;
-    tail.insert(tail.end(), p_.tail.begin(), p_.tail.end());
-    return build("/", std::move(tail));
-  }
-  P resolve() const {
-    need_io("resolve");
-    return from(detail::realpath(absolute()->text()), false);
-  }
-  P expanduser() const {
-    need_io("expanduser");
-    if (!p_.root.empty() || p_.tail.empty() || !p_.tail[0].starts_with('~')) return build(p_.root, p_.tail);
-    const std::string user = p_.tail[0].substr(1);
-    const char* home = user.empty() ? std::getenv("HOME") : nullptr;
-    if (!home) {
-      const passwd* entry = user.empty() ? ::getpwuid(::getuid()) : ::getpwnam(user.c_str());
-      if (!entry) throw_error<RuntimeError>("Could not determine home directory.");
-      home = entry->pw_dir;
-    }
-    detail::Parsed out = detail::parse(home);
-    out.tail.insert(out.tail.end(), p_.tail.begin() + 1, p_.tail.end());
-    return build(out.root, std::move(out.tail));
-  }
-  static P cwd() { return from(os::getcwd().to_std(), false); }
-  static P home() { return from("~", false)->expanduser(); }
-
   // -- the dynamic protocol --------------------------------------------------
-  Str repr_() const { return Str((pure_ ? "PurePosixPath(" : "PosixPath(") + repr(str_).to_std() + ")"); }
-  Str py_type_name() override { return pure_ ? "PurePosixPath" : "PosixPath"; }
+  virtual const char* class_name() const { return "PurePosixPath"; }
+  Str repr_() const { return Str(class_name() + ("(" + repr(str_).to_std() + ")")); }
+  Str py_type_name() override { return class_name(); }
   Ref<Object> py_copy(CopyMemo*) override { return Ref<Object>(this); }  // it cannot change
   std::string_view py_module() override { return "pathlib._local"; }
   Str py_str() override { return str_; }
   Str py_repr() override { return repr_(); }
   Int py_hash() override { return py::hash(str_); }
   bool py_eq(const Any& other) override {
-    const auto* path = dynamic_cast<Path*>(other.object());
+    const auto* path = dynamic_cast<PurePosixPath*>(other.object());
     return path && path->text_ == text_;
   }
-  bool py_lt(const Any& other) override { return dynamic_cast<Path*>(other.object()) ? compare(other) < 0 : Object::py_lt(other); }
-  bool py_le(const Any& other) override { return dynamic_cast<Path*>(other.object()) ? compare(other) <= 0 : Object::py_le(other); }
-  bool py_gt(const Any& other) override { return dynamic_cast<Path*>(other.object()) ? compare(other) > 0 : Object::py_gt(other); }
-  bool py_ge(const Any& other) override { return dynamic_cast<Path*>(other.object()) ? compare(other) >= 0 : Object::py_ge(other); }
+  bool py_lt(const Any& other) override { return dynamic_cast<PurePosixPath*>(other.object()) ? compare(other) < 0 : Object::py_lt(other); }
+  bool py_le(const Any& other) override { return dynamic_cast<PurePosixPath*>(other.object()) ? compare(other) <= 0 : Object::py_le(other); }
+  bool py_gt(const Any& other) override { return dynamic_cast<PurePosixPath*>(other.object()) ? compare(other) > 0 : Object::py_gt(other); }
+  bool py_ge(const Any& other) override { return dynamic_cast<PurePosixPath*>(other.object()) ? compare(other) >= 0 : Object::py_ge(other); }
   [[gnu::cold]] bool py_binop(BinOp op, const Any& other, bool reflected, Any& result) override {
-    if (op != BinOp::TrueDiv || !(other.is_str() || dynamic_cast<Path*>(other.object()))) return false;
+    if (op != BinOp::TrueDiv || !(other.is_str() || dynamic_cast<PurePosixPath*>(other.object()))) return false;
     const std::string that = os::detail::c_path(FsPath(other));
     std::string raw = reflected ? that : text_;
     detail::add(raw, reflected ? text_ : that);
-    result = Any(from(raw, pure_));
+    result = Any(build(detail::parse(raw)));
     return true;
   }
   Any py_getattr(std::string_view attribute) override {
@@ -521,8 +367,10 @@ class Path final : public Object {
     if (attribute == "parent") return Any(parent());
     if (attribute == "anchor" || attribute == "root") return anchor();
     if (attribute == "drive") return drive();
+    if (attribute == "parents") return all_parents();
     return Object::py_getattr(attribute);
   }
+  virtual Any all_parents();
   [[gnu::cold]] Any py_call_method(std::string_view method, const Args& args) override {
     const auto one = [&](const char* parameter) { return BoundArgs(method, args, {parameter}, 1).get<Any>(0); };
     if (method == "with_name") return Any(with_name(cast<Str>(one("name"))));
@@ -532,48 +380,20 @@ class Path final : public Object {
     if (method == "is_relative_to") return is_relative_to(one("other"));
     if (method == "match") return match(one("path_pattern"));
     if (method == "joinpath") {
-      P out = build(p_.root, p_.tail);
+      Pure out = build(p_);
       for (const Any& segment : args.pos) out = out->joinpath(segment);
       return Any(out);
     }
-    if (method == "rename") return Any(rename(one("target")));
-    if (method == "replace") return Any(replace(one("target")));
-    if (method == "glob") return Any(glob(one("pattern")));
-    if (method == "rglob") return Any(rglob(one("pattern")));
-    if (method == "write_text") return write_text(cast<Str>(one("data")));
-    if (method == "mkdir") {
-      const BoundArgs a(method, args, {"mode", "parents", "exist_ok"}, 0);
-      mkdir(a.get<Int>(0, 0777), a.get<bool>(1, false), a.get<bool>(2, false));
-      return Any();
+    if (method == "is_absolute" || method == "as_posix" || method == "__fspath__") {
+      BoundArgs(method, args, {}, 0);
+      return method == "is_absolute" ? Any(is_absolute()) : Any(str_);
     }
-    if (method == "unlink") return unlink(BoundArgs(method, args, {"missing_ok"}, 0).get<bool>(0, false)), Any();
-    if (method == "open") {
-      need_io("open");
-      return py::open_any(str_, BoundArgs(method, args, {"mode"}, 0).get<Str>(0, "r"));
-    }
-    if (method == "write_bytes") return write_bytes(one("data"));
-    BoundArgs(method, args, {}, 0);  // no arguments from here on
-    if (method == "exists") return exists();
-    if (method == "is_file") return is_file();
-    if (method == "is_dir") return is_dir();
-    if (method == "is_symlink") return is_symlink();
-    if (method == "is_absolute") return is_absolute();
-    if (method == "as_posix") return as_posix();
-    if (method == "__fspath__") return str_;
-    if (method == "stat") return Any(stat());
-    if (method == "rmdir") return rmdir(), Any();
-    if (method == "touch") return touch(), Any();
-    if (method == "iterdir") return Any(iterdir());
-    if (method == "read_text") return read_text();
-    if (method == "read_bytes") return read_bytes();
-    if (method == "resolve") return Any(resolve());
-    if (method == "absolute") return Any(absolute());
-    if (method == "expanduser") return Any(expanduser());
     return Object::py_call_method(method, args);
   }
   bool py_hasattr(std::string_view name) override { return name == "__fspath__" || Object::py_hasattr(name); }
 
- private:
+ protected:
+  virtual Pure empty() const { return Pure(new PurePosixPath()); }
   void assign(detail::Parsed parsed) {
     p_ = std::move(parsed);
     text_ = detail::join(p_.root, p_.tail);
@@ -590,9 +410,212 @@ class Path final : public Object {
       }
       return out;
     };
-    const auto a = split(text_), b = split(static_cast<Path*>(other.object())->text_);
+    const auto a = split(text_), b = split(dynamic_cast<PurePosixPath*>(other.object())->text_);
     return a < b ? -1 : b < a ? 1 : 0;
   }
+  detail::Parsed p_;
+  std::string text_;  // str(self)
+  Str str_;
+};
+
+class Path final : public PurePosixPath {
+ public:
+  using PurePosixPath::PurePosixPath;
+  static P from(const std::string& text) { return P(new Path(Str(text))); }
+
+  // -- the pure part gives this class ----------------------------------------
+  P parent() const { return mine(PurePosixPath::parent()); }
+  Ref<Parents<Path>> parents();
+  template <class... A>
+  P joinpath(const A&... segments) const { return mine(PurePosixPath::joinpath(segments...)); }
+  P with_name(const Str& name) const { return mine(PurePosixPath::with_name(name)); }
+  P with_stem(const Str& stem) const { return mine(PurePosixPath::with_stem(stem)); }
+  P with_suffix(const Str& suffix) const { return mine(PurePosixPath::with_suffix(suffix)); }
+  template <class O>
+  P relative_to(const O& other) const { return mine(PurePosixPath::relative_to(other)); }
+
+  // -- the file system -------------------------------------------------------
+  bool exists() const { return os_path::exists(str_); }
+  bool is_file() const { return os_path::isfile(str_); }
+  bool is_dir() const { return os_path::isdir(str_); }
+  bool is_symlink() const {
+    struct ::stat s{};
+    return ::lstat(text_.c_str(), &s) == 0 && S_ISLNK(s.st_mode);
+  }
+  Ref<StatResult> stat() const {
+    struct ::stat s{};
+    if (::stat(text_.c_str(), &s) != 0) throw_os_error(str_);
+    return Ref<StatResult>(new StatResult(s));
+  }
+  void mkdir(const Int& mode = 0777, bool parents = false, bool exist_ok = false) const {
+    if (::mkdir(text_.c_str(), static_cast<mode_t>(mode.to_i64())) == 0) return;
+    const int error = errno;
+    if (error == ENOENT) {
+      if (parents && !p_.tail.empty()) {
+        parent()->mkdir(0777, true, true);
+        return mkdir(mode, false, exist_ok);
+      }
+    } else if (exist_ok && os_path::isdir(str_)) {
+      return;
+    }
+    errno = error;
+    throw_os_error(str_);
+  }
+  void rmdir() const { os::rmdir(str_); }
+  void unlink(bool missing_ok = false) const {
+    if (::unlink(text_.c_str()) != 0 && !(missing_ok && errno == ENOENT)) throw_os_error(str_);
+  }
+  template <class T>
+  P rename(const T& target) const {
+    const FsPath to(target);
+    os::rename(str_, to);
+    return from(to.to_std());
+  }
+  template <class T>
+  P replace(const T& target) const {
+    return rename(target);
+  }
+  void touch(const Int& mode = 0666, bool exist_ok = true) const {
+    if (exist_ok && ::utime(text_.c_str(), nullptr) == 0) return;
+    const int fd = ::open(text_.c_str(), O_CREAT | O_WRONLY | O_CLOEXEC | (exist_ok ? 0 : O_EXCL),
+                          static_cast<mode_t>(mode.to_i64()));
+    if (fd < 0) throw_os_error(str_);
+    ::close(fd);
+  }
+  Iter<P> iterdir() const {
+    std::vector<P> found;
+    for (const Str& name : os::listdir(str_)) found.push_back(from(detail::child(text_, name.to_std())));
+    return each_of(std::move(found));
+  }
+  template <class T>
+  Iter<P> glob(const T& pattern) const {
+    const std::string raw = os::detail::c_path(FsPath(pattern));
+    const detail::Parsed want = detail::parse(raw);
+    if (!want.root.empty()) throw_error<NotImplementedError>("Non-relative patterns are unsupported");
+    if (want.tail.empty()) throw_value_error("Unacceptable pattern: PosixPath('.')");
+    return run_glob(want.tail, raw.ends_with('/'));
+  }
+  template <class T>
+  Iter<P> rglob(const T& pattern) const {
+    std::string raw = "**";
+    const std::string rest = os::detail::c_path(FsPath(pattern));
+    if (rest.starts_with('/')) throw_error<NotImplementedError>("Non-relative patterns are unsupported");
+    detail::add(raw, rest);
+    return glob(Str(raw));
+  }
+  Ref<TextFile> open(const Str& mode = "r", const Int& buffering = -1, const Str& encoding = None,
+                     const Str& errors = None, const Str& newline = None) const {
+    return py::open(str_, mode, buffering, encoding, errors, newline);
+  }
+  Ref<BinaryFile> open_binary(const Str& mode, const Int& buffering = -1, const Str& encoding = None,
+                              const Str& errors = None, const Str& newline = None) const {
+    return py::open_binary(str_, mode, buffering, encoding, errors, newline);
+  }
+  Any open_any(const Str& mode, const Int& buffering = -1, const Str& encoding = None, const Str& errors = None,
+               const Str& newline = None) const {
+    return py::open_any(str_, mode, buffering, encoding, errors, newline);
+  }
+  Bytes read_bytes() const {
+    return py::open_binary(str_, "rb")->read();
+  }
+  template <class T>
+  Int write_bytes(const T& data) const {
+    const py::detail::ByteView bytes(data, "memoryview: a bytes-like object is required, not '{}'");
+    const Ref<BinaryFile> file = py::open_binary(str_, "wb");
+    const Int written = file->write(data);
+    file->close();
+    return written;
+  }
+  Str read_text(const Str& encoding = None, const Str& errors = None, const Str& newline = None) const {
+    const Ref<TextFile> file = py::open(str_, "r", None, encoding, errors, newline);
+    return file->read();
+  }
+  Int write_text(const Str& data, const Str& encoding = None, const Str& errors = None, const Str& newline = None) const {
+    if (data.is_none()) throw_type_error("data must be str, not NoneType");
+    const Ref<TextFile> file = py::open(str_, "w", None, encoding, errors, newline);
+    const Int written = file->write(data);
+    file->close();
+    return written;
+  }
+  P absolute() const {
+    if (is_absolute()) return mine(build(p_));
+    detail::Parts tail = detail::parse(os::getcwd().to_std()).tail;
+    tail.insert(tail.end(), p_.tail.begin(), p_.tail.end());
+    return mine(build({"/", std::move(tail)}));
+  }
+  P resolve() const {
+    return from(detail::realpath(absolute()->text()));
+  }
+  P expanduser() const {
+    if (!p_.root.empty() || p_.tail.empty() || !p_.tail[0].starts_with('~')) return mine(build(p_));
+    const std::string user = p_.tail[0].substr(1);
+    const char* home = user.empty() ? std::getenv("HOME") : nullptr;
+    if (!home) {
+      const passwd* entry = user.empty() ? ::getpwuid(::getuid()) : ::getpwnam(user.c_str());
+      if (!entry) throw_error<RuntimeError>("Could not determine home directory.");
+      home = entry->pw_dir;
+    }
+    detail::Parsed out = detail::parse(home);
+    out.tail.insert(out.tail.end(), p_.tail.begin() + 1, p_.tail.end());
+    return mine(build(std::move(out)));
+  }
+  static P cwd() { return from(os::getcwd().to_std()); }
+  static P home() { return from("~")->expanduser(); }
+
+  // -- the dynamic protocol --------------------------------------------------
+  const char* class_name() const override { return "PosixPath"; }
+  [[gnu::cold]] Any py_call_method(std::string_view method, const Args& args) override {
+    const auto one = [&](const char* parameter) { return BoundArgs(method, args, {parameter}, 1).get<Any>(0); };
+    if (method == "rename") return Any(rename(one("target")));
+    if (method == "replace") return Any(replace(one("target")));
+    if (method == "glob") return Any(glob(one("pattern")));
+    if (method == "rglob") return Any(rglob(one("pattern")));
+    if (method == "write_text") {
+      const BoundArgs a(method, args, {"data", "encoding", "errors", "newline"}, 1);
+      return write_text(a.get<Str>(0), a.get<Str>(1, None), a.get<Str>(2, None), a.get<Str>(3, None));
+    }
+    if (method == "read_text") {
+      const BoundArgs a(method, args, {"encoding", "errors", "newline"}, 0);
+      return read_text(a.get<Str>(0, None), a.get<Str>(1, None), a.get<Str>(2, None));
+    }
+    if (method == "touch") {
+      const BoundArgs a(method, args, {"mode", "exist_ok"}, 0);
+      return touch(a.get<Int>(0, 0666), a.get<bool>(1, true)), Any();
+    }
+    if (method == "mkdir") {
+      const BoundArgs a(method, args, {"mode", "parents", "exist_ok"}, 0);
+      mkdir(a.get<Int>(0, 0777), a.get<bool>(1, false), a.get<bool>(2, false));
+      return Any();
+    }
+    if (method == "unlink") return unlink(BoundArgs(method, args, {"missing_ok"}, 0).get<bool>(0, false)), Any();
+    if (method == "open") {
+      const BoundArgs a(method, args, {"mode", "buffering", "encoding", "errors", "newline"}, 0);
+      return open_any(a.get<Str>(0, "r"), a.get<Int>(1, -1), a.get<Str>(2, None), a.get<Str>(3, None), a.get<Str>(4, None));
+    }
+    if (method == "write_bytes") return write_bytes(one("data"));
+    static constexpr std::string_view plain[] = {"exists", "is_file", "is_dir", "is_symlink", "stat", "rmdir", "iterdir", "read_bytes", "resolve", "absolute", "expanduser"};
+    if (std::ranges::find(plain, method) == std::end(plain)) return PurePosixPath::py_call_method(method, args);
+    BoundArgs(method, args, {}, 0);
+    if (method == "exists") return exists();
+    if (method == "is_file") return is_file();
+    if (method == "is_dir") return is_dir();
+    if (method == "is_symlink") return is_symlink();
+    if (method == "stat") return Any(stat());
+    if (method == "rmdir") return rmdir(), Any();
+    if (method == "iterdir") return Any(iterdir());
+    if (method == "read_bytes") return read_bytes();
+    if (method == "resolve") return Any(resolve());
+    if (method == "absolute") return Any(absolute());
+    if (method == "expanduser") return Any(expanduser());
+    return Any();
+  }
+
+ protected:
+  Pure empty() const override { return Pure(new Path()); }
+  Any all_parents() override;
+
+ private:
+  static P mine(const Pure& path) { return P(static_cast<Path*>(path.get())); }
   static Iter<P> each_of(std::vector<P> paths) {
     for (P& path : paths) co_yield std::move(path);
   }
@@ -600,19 +623,16 @@ class Path final : public Object {
     detail::Parts results;
     detail::select(text_, pattern, 0, dirs_only, results);
     std::vector<P> found;
-    for (const std::string& path : results) found.push_back(from(path, false));
+    for (const std::string& path : results) found.push_back(from(path));
     return each_of(std::move(found));
   }
-
-  detail::Parsed p_;
-  std::string text_;  // str(self)
-  Str str_;
-  bool pure_ = false;
 };
 
 // Path.parents: a lazy sequence.
+template <class C>
 class Parents final : public Object {
  public:
+  using P = Ref<C>;
   explicit Parents(P path) : path_(std::move(path)) {}
   Int __len__() const { return static_cast<std::int64_t>(path_->parsed().tail.size()); }
   P __getitem__(const Int& index) const {
@@ -621,7 +641,8 @@ class Parents final : public Object {
     if (i < 0) i += size;
     if (i < 0 || i >= size) throw_index_error(index.to_i64() >= size ? "tuple index out of range" : "index out of range");
     const detail::Parts& tail = path_->parsed().tail;
-    return path_->build(path_->parsed().root, detail::Parts(tail.begin(), tail.begin() + static_cast<std::ptrdiff_t>(size - i - 1)));
+    const auto end = tail.begin() + static_cast<std::ptrdiff_t>(size - i - 1);
+    return P(static_cast<C*>(path_->build({path_->parsed().root, detail::Parts(tail.begin(), end)}).get()));
   }
   Iter<P> __iter__() { return each_parent(self(this)); }
 
@@ -639,7 +660,10 @@ class Parents final : public Object {
   P path_;
 };
 
-inline Ref<Parents> Path::parents() { return Ref<Parents>(new Parents(self(this))); }
+inline Ref<Parents<PurePosixPath>> PurePosixPath::parents() { return Ref<Parents<PurePosixPath>>(new Parents<PurePosixPath>(self(this))); }
+inline Ref<Parents<Path>> Path::parents() { return Ref<Parents<Path>>(new Parents<Path>(self(this))); }
+inline Any PurePosixPath::all_parents() { return Any(parents()); }
+inline Any Path::all_parents() { return Any(parents()); }
 
 // Path(a, b, ...) and Path(*segments).
 template <class... A>
@@ -652,36 +676,30 @@ P path_star(const Segments& segments) {
   for (const auto& segment : segments) out = out->joinpath(segment);
   return out;
 }
-
 template <class... A>
-P pure_path(const A&... segments) {
-  P out = make<Path>(segments...);
-  out->make_pure();
-  return out;
+Pure pure_path(const A&... segments) {
+  return make<PurePosixPath>(segments...);
 }
-
 template <class Segments>
-P pure_path_star(const Segments& segments) {
-  P out = path_star(segments);
-  out->make_pure();
+Pure pure_path_star(const Segments& segments) {
+  Pure out = make<PurePosixPath>();
+  for (const auto& segment : segments) out = out->joinpath(segment);
   return out;
 }
 
 }  // namespace pathlib
 
-// `path / other` and `str / path`.
-template <class S>
-pathlib::P truediv(const pathlib::P& a, const S& b) {
+// `path / other` and `str / path`; the class is that of the left path.
+template <std::derived_from<pathlib::PurePosixPath> C, class S>
+Ref<C> truediv(const Ref<C>& a, const S& b) {
   return a->joinpath(b);
 }
-template <class S>
-  requires(!std::same_as<S, pathlib::P>)
-pathlib::P truediv(const S& a, const pathlib::P& b) {
+template <class S, std::derived_from<pathlib::PurePosixPath> C>
+  requires(!requires(const S& a) { a->parsed(); })
+Ref<C> truediv(const S& a, const Ref<C>& b) {
   std::string raw = os::detail::c_path(FsPath(a));
   pathlib::detail::add(raw, b->text());
-  pathlib::P out = pathlib::Path::from(raw, false);
-  if (b->py_type_name() == "PurePosixPath") out->make_pure();
-  return out;
+  return Ref<C>(static_cast<C*>(b->build(pathlib::detail::parse(raw)).get()));
 }
 
 }  // namespace py

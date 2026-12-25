@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Optional, Union
 
+from ..abcs import class_abcs
 from ..model import ClassInfo, FuncInfo, StubClass, VarInfo
 from ..stubs import is_callable
 from ..types import ANY, BOOL, FLOAT, INT, NONE, STR, Con, InstT, Type, Var, type_of
@@ -37,6 +38,7 @@ class Bridge:
     params: str = ""
     body: list[str] = field(default_factory=list)
     override: bool = True
+    static: bool = False
 
     @property
     def inline(self) -> bool:
@@ -71,9 +73,37 @@ class BridgeMixin(EmitterBase):
 
     def bridges(self, cls: ClassInfo) -> list[Bridge]:
         out = self._own_bridges(cls)
+        self._class_attribute(cls, out)
         if cls.several_bases:
             self._choices(cls, out)
         return out
+
+    def _class_attribute(self, cls: ClassInfo, out: list[Bridge]) -> None:
+        """What `kind.name` finds when the variable `kind` holds this class."""
+        program = self.gen.program
+        if cls not in program.value_classes or cls.is_enum:
+            return
+        body = []
+        for name in sorted(program.value_reads | program.all_open_attrs() | program.dynamic_methods):
+            found = cls.lookup(name)
+            if found is None:
+                continue
+            _, kind, info = found
+            attr = next((c.class_attrs[name] for c in cls.mro if not c.is_stub and name in c.class_attrs), None)
+            if attr is not None:
+                value = self.var_name(attr) + (".get()" if attr.inherits else "")
+                body.append(f'if (name == "{name}") return value = {value}, true;')
+            elif kind == "method" and info.kind in ("staticmethod", "classmethod") and not info.name.startswith("__"):
+                value = self.types.convert(self.callable(info, f"{self.class_ref(info.cls)}::{info.cpp_name}"), ANY,
+                                           explicit=True)
+                body.append(f'if (name == "{name}") return value = {value.code}, true;')
+            elif kind in ("method", "property") or cls.is_dataclass and any(
+                    p.name == name and p.default is not None for p in cls.dataclass_fields):
+                body.append(f'if (name == "{name}") py::throw_error<py::NotImplementedError>("{cls.name}.{name} '
+                            'cannot be read from a class held in a variable");')
+        if body:
+            out.append(Bridge("bool", "py_class_attribute", "std::string_view name, [[maybe_unused]] py::Any& value",
+                              [*body, "return false;"], override=False, static=True))
 
     def _choices(self, cls: ClassInfo, out: list[Bridge]) -> None:
         """Bridges that several bases have: C++ calls them ambiguous, Python takes the
@@ -127,6 +157,11 @@ class BridgeMixin(EmitterBase):
         self._operators(cls, own, out)
         self._generated(cls, out)
         self._dynamic_names(cls, out)
+        abcs = class_abcs(cls)
+        if (self.gen.asks_abcs or "Mapping" in abcs) and (abcs := sorted(abcs)) != ["Hashable"]:
+            tests = " || ".join(f'abc == "{name}"' for name in abcs) or "false"
+            unused = "" if abcs else "[[maybe_unused]] "
+            out.append(Bridge("bool", "py_is_a", f"{unused}std::string_view abc", [f"return {tests};"]))
         if cls in self.gen.program.listed_classes:
             self._listing(cls, out)
         if any(m.split(".")[0] == "copy" for m in self.gen.program.stub_modules) and not cls.is_enum:
@@ -280,13 +315,19 @@ class BridgeMixin(EmitterBase):
 
     def _bound_call(self, func: FuncInfo) -> str:
         """call_bound(...) for one method."""
+        return self.bound_call(func, f"this->{func.cpp_name}", "args")
+
+    def bound_call(self, func: FuncInfo, name: str, given: str) -> str:
+        """Calls ``name``, a method like ``func``, with the arguments in a py::Args."""
         params = [(self.types.slot(p.info.var), p.info.cpp_name) for p in self.meta_order(func)]
         head = ", ".join(f"{t} {n}" for t, n in params)
         args = ", ".join(p.info.cpp_name for p in func.params)
         back = "" if self.types.ret(func.ret) == "void" and not func.is_generator else "return "
-        signature = f"{self.return_type(func)}({', '.join(t for t, _ in params)})"
+        ret = "py::Any" if func.is_contextmanager else self.return_type(func)
+        signature = f"{ret}({', '.join(t for t, _ in params)})"
         meta = self.func_meta(func)[:-1] + ", .method = true}"
-        return (f"py::call_bound<{signature}>({meta}, [&]({head}) {{ {back}this->{func.cpp_name}({args}); }}, args)")
+        call = self.as_value(func, f"{name}({args})")
+        return f"py::call_bound<{signature}>({meta}, [&]({head}) {{ {back}{call}; }}, {given})"
 
     # -- operators ---------------------------------------------------------
     def _operators(self, cls: ClassInfo, own: dict[str, FuncInfo], out: list[Bridge]) -> None:
@@ -305,6 +346,18 @@ class BridgeMixin(EmitterBase):
             body.append(self._base_operator(cls, "py_binop(op, other, reflected, result)"))
             out.append(Bridge("bool", "py_binop", "py::BinOp op, const py::Any& other, "
                               "bool reflected, py::Any& result", body))
+        body = []
+        for kind, enum in BINARY.items():                     # `a += b` where a is a py::Any
+            func = own.get(f"__i{kind}__")
+            if func is None or not func.params:
+                continue
+            test, arg = self._accepts(slot(func.params[0].info.var))
+            value = self.types.convert(self._result(func, arg), ANY)
+            tests = [f"op == py::BinOp::{enum}", *([test] if test else [])]
+            body += [f"if ({' && '.join(tests)}) {{", f"    result = {value.code};", "    return true;", "}"]
+        if body:
+            body.append(self._base_operator(cls, "py_ibinop(op, other, result)"))
+            out.append(Bridge("bool", "py_ibinop", "py::BinOp op, const py::Any& other, py::Any& result", body))
         body = []
         for name, enum in _UNARY.items():
             if name in own:
@@ -452,9 +505,11 @@ class BridgeMixin(EmitterBase):
             if name in attrs | methods and name not in self._field_names(cls) and not cls.is_enum:
                 reads.append((name, self.shown(info) if info.owner is cls else
                               self.var_name(info) + (".get()" if info.inherits else "")))
-        if cls.is_dataclass and self.gen.uses_asdict:
+        if cls.is_dataclass and "dataclass_asdict" in self.gen.record_calls:
             reads.append(("__asdict__", self.record_dict(
                 cls, Ex("this", InstT(cls)), "py::Dict<py::Str, py::Any>", ANY)))
+        if cls.is_dataclass and "dataclass_fields" in self.gen.record_calls and self.has_relatives(cls):
+            reads.append(("__fields__", self.field_list(cls)))
         for name, func in sorted(own_methods.items()):
             if name in attrs and name in self.gen.method_values and not name.startswith("__"):
                 reads.append((name, self._bound_method(func)))
@@ -470,7 +525,10 @@ class BridgeMixin(EmitterBase):
             body = [f'if (name == "{n}") return {code};' for n, code in reads]
             out.append(Bridge("py::Any", "py_getattr", "std::string_view name",
                               [*body, f"return {base}::py_getattr(name);"]))
-            test = " || ".join(f'name == "{n}"' for n, _ in reads)
+        known = [n for n, _ in reads] + ["__call__"] * ("__call__" in own_methods)      # for callable(x)
+        known += [n for n in sorted(own_methods) if n in attrs and n.startswith("__") and n not in known]
+        if known:
+            test = " || ".join(f'name == "{n}"' for n in known)
             out.append(Bridge("bool", "py_hasattr", "std::string_view name",
                               [f"return {test} || {base}::py_hasattr(name);"]))
         if writes:
@@ -482,10 +540,25 @@ class BridgeMixin(EmitterBase):
         calls += not_callable
         if cls.is_namedtuple:
             calls += self._namedtuple_calls(cls, methods)
+        if cls.is_dataclass and "dataclass_replace" in self.gen.record_calls and self.has_relatives(cls):
+            calls += self._replace_call(cls, "__replace__", "replace")
         if calls:
             out.append(Bridge("py::Any", "py_call_method",
                               "std::string_view name, const py::Args& args",
                               [*calls, f"return {base}::py_call_method(name, args);"]))
+
+    def _replace_call(self, cls: ClassInfo, method: str, shown: str) -> list[str]:
+        """A copy of an object whose class is only known at run time."""
+        fields = [p for p in cls.dataclass_fields if p.init]
+        types = [self.types.slot(p.info.var) for p in fields]
+        names = [p.info.cpp_name for p in fields]
+        head = ", ".join(f"{t} {n}" for t, n in zip(types, names))
+        quoted = ", ".join(f'"{p.name}"' for p in fields)
+        own = ", ".join(mine(n) for n in names)
+        return [f'if (name == "{method}") return py::call_bound<py::Ref<{cls.cpp_name}>'
+                f'({", ".join(types)})>({{.name = "{shown}", .params = {{{quoted}}}, '
+                f'.defaults = {{{own}}}, .kwonly = {len(fields)}, .method = true}}, '
+                f'[]({head}) {{ return py::make<{cls.cpp_name}>({", ".join(names)}); }}, args);']
 
     def _namedtuple_calls(self, cls: ClassInfo, wanted: set[str]) -> list[str]:
         """The methods every namedtuple has, for values whose type is dynamic."""
@@ -493,15 +566,7 @@ class BridgeMixin(EmitterBase):
         own = [mine(p.info.cpp_name) for p in fields]
         out = []
         if "_replace" in wanted:
-            types = [self.types.slot(p.info.var) for p in fields]
-            names = [p.info.cpp_name for p in fields]
-            head = ", ".join(f"{t} {n}" for t, n in zip(types, names))
-            quoted = ", ".join(f'"{p.name}"' for p in fields)
-            out.append(
-                f'if (name == "_replace") return py::call_bound<py::Ref<{cls.cpp_name}>'
-                f'({", ".join(types)})>({{.name = "{cls.name}._replace", .params = {{{quoted}}}, '
-                f'.defaults = {{{", ".join(own)}}}, .kwonly = {len(fields)}, .method = true}}, '
-                f'[]({head}) {{ return py::make<{cls.cpp_name}>({", ".join(names)}); }}, args);')
+            out += self._replace_call(cls, "_replace", f"{cls.name}._replace")
         if "_asdict" in wanted:
             items = ", ".join(f'{{"{p.name}", {o}}}' for p, o in zip(fields, own))
             out.append(f'if (name == "_asdict") return py::Any(py::Dict<py::Any, py::Any>{{{items}}});')
@@ -518,8 +583,9 @@ class BridgeMixin(EmitterBase):
         back = "" if self.types.ret(func.ret) == "void" else "return "
         meta = self.func_meta(func)[:-1] + ", .method = true}"
         signature = self.types.signature(self._func_type(func))
-        return (f"py::func<{signature}>([self = py::self(this)]({head}) "
-                f"{{ {back}self->{func.cpp_name}({args}); }}, {meta})")
+        recv = f"const auto& self{', ' if head else ''}"
+        return (f"py::bound<{signature}>(py::self(this), []({recv}{head}) "
+                f"{{ {back}{self.as_value(func, f'self->{func.cpp_name}({args})')}; }}, {meta})")
 
 
 __all__ = ["Bridge", "BridgeMixin", "Con", "InstT", "Var", "NONE", "type_of"]

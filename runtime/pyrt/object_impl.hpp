@@ -9,8 +9,12 @@ namespace py {
 namespace detail {
 
 // The name in error messages: CPython says 'datetime.date', but only 'Fraction'.
+// Is it an object of the runtime library, and not of a class of the program?
+inline bool in_runtime(const Object& o) { return std::string_view(typeid(o).name()).starts_with("N2py"); }
 inline std::string type_of(Object& o) {
-  return (o.py_module() == "datetime" ? "datetime." : "") + o.py_type_name().to_std();
+  const std::string_view module = o.py_module();
+  const bool shown = module == "datetime" || (module.starts_with("pygame.") && in_runtime(o));
+  return (shown ? std::string(module) + "." : "") + o.py_type_name().to_std();
 }
 [[noreturn]] PYRT_COLD inline void no_support(Object& o, std::string_view what) {
   throw_type_error("'" + type_of(o) + "' object " + std::string(what));
@@ -97,11 +101,19 @@ inline Any Object::py_call_method(std::string_view name, const Args& args) {
       if (name == "__format__") return py_format(cast<Str>(args.pos[0]));
     }
   }
-  return py_getattr(name).call_args(args);  // a callable stored in an attribute
+  const Any value = py_getattr(name);  // a callable stored in an attribute
+  if (detail::in_runtime(*this))
+    if (auto* f = dynamic_cast<FuncBase*>(value.object()); f && f->self == this && f->bound_name() == name)
+      detail::no_method(detail::type_of(*this), name);
+  return value.call_args(args);
 }
-inline Any Object::py_getattr(std::string_view name) { throw_attribute_error(detail::type_of(*this), name); }
+inline Any Object::py_getattr(std::string_view name) {
+  if (detail::in_runtime(*this)) return detail::type_attribute(Any(this), detail::type_of(*this), name);
+  throw_attribute_error(detail::type_of(*this), name);
+}
 inline void Object::py_setattr(std::string_view name, const Any&) { throw_attribute_error(detail::type_of(*this), name); }
 inline bool Object::py_hasattr(std::string_view name) {
+  if (detail::type_has(detail::in_runtime(*this) ? detail::type_of(*this) : "", name)) return true;
   try {
     py_getattr(name);
     return true;

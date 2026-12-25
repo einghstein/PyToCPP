@@ -1,0 +1,1 @@
+<footer>{% macro years(since) %}{{ since|date("%Y") }}-{{ now|date("%Y") }}{% endmacro %}&copy; {{ years(config.params.founded) }} {{ config.author }}, quill {{ version }}</footer>

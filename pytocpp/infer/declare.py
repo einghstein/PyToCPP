@@ -311,6 +311,10 @@ class Declarer:
         if module.is_stub:
             names = [*module.functions, *module.classes, *module.values, *module.specials]
             names = [n for n in names if not n.startswith("_")]
+            names += [n for n in module.__dict__.get("submodules", {})]
+            if module.name == "pygame":                       # `import *` gives its modules too
+                folder = self.lookup.registry.directory
+                names += [p.stem.split(".")[1] for p in sorted(folder.glob("pygame.*.pyi"))]
         else:
             names = _public_names(module)
         for name in names:

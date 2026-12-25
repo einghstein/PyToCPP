@@ -106,7 +106,7 @@ class StubCallMixin(FormatMixin, ExprMixin):
             if p is None:
                 if kwarg is None:
                     return None
-                extra.append((name, a.node))
+                extra.append((None if name.startswith("**") else name, a.node))
                 result.pairs.append((kwarg, a))
                 continue
             if name in by_name:
@@ -258,7 +258,7 @@ class StubCallMixin(FormatMixin, ExprMixin):
 
     # -- the call itself ---------------------------------------------------------
     def open_variant(self, node: ast.Call, funcs: list[StubFunc], unbound: bool) -> list[StubFunc]:
-        """open() and Path.open() give a text file, a binary file or, when only the
+        """open(), Path.open() and socket.makefile() give a text file, a binary file or, when only the
         running program knows the mode, an Any."""
         cls = funcs[0].cls
         place = (cls is None) + unbound
@@ -272,7 +272,7 @@ class StubCallMixin(FormatMixin, ExprMixin):
             kinds = {"b" in mode for mode in known}
         if kinds == {False}:
             return funcs
-        name = "open_binary" if kinds == {True} else "open_any"
+        name = funcs[0].name + ("_binary" if kinds == {True} else "_any")
         found = find_stub_method(cls, name) if cls is not None else None
         return found[1] if found is not None else self.registry.module("builtins").functions[name]   # type: ignore
 

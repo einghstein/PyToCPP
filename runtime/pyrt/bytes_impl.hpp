@@ -15,12 +15,20 @@ std::string any_type_name(const T& x) {
   if constexpr (std::constructible_from<Any, const T&>) return type_name_std(Any(x));
   else return "generator";
 }
-// The bytes behind x, or null if x is something else.
 template <class T>
-ByteStore* byte_store(const T& x) noexcept {
-  if constexpr (ByteHandle<T>) return x.get();
-  else if constexpr (std::same_as<T, Any>) return dynamic_cast<ByteStore*>(x.object());
+MemoryViewObj* memory_view(const T& x) noexcept {
+  if constexpr (std::same_as<T, MemoryView>) return x.get();
+  else if constexpr (std::same_as<T, Any>) return dynamic_cast<MemoryViewObj*>(x.object());
   else return nullptr;
+}
+// The bytes behind x, or null if x is something else.  For a memoryview: a copy to read.
+template <class T>
+Ref<ByteStore> byte_store(const T& x) {
+  if constexpr (ByteHandle<T>) return Ref<ByteStore>(x.get());
+  else if constexpr (std::same_as<T, Any>)
+    if (auto* store = dynamic_cast<ByteStore*>(x.object())) return Ref<ByteStore>(store);
+  if (const MemoryViewObj* view = memory_view(x)) return Ref<ByteStore>(new BytesObj(std::string(view->view())));
+  return {};
 }
 // `message` with the type of x in place of {}.
 template <class T>
@@ -31,20 +39,47 @@ template <class T>
 inline constexpr const char* kBytesNeeded = "a bytes-like object is required, not '{}'";
 inline constexpr const char* kNeedleNeeded = "argument should be integer or bytes-like object, not '{}'";
 
-// An argument that must be bytes or bytearray.
+// An argument that must be bytes, a bytearray or a memoryview.
 class ByteView {
  public:
   template <class T>
-  explicit ByteView(const T& x, const char* message = kBytesNeeded) : store_(byte_store(x)) {
+  explicit ByteView(const T& x, const char* message = kBytesNeeded) {
+    if (const MemoryViewObj* view = memory_view(x)) {              // no copy
+      store_ = view->owner();
+      view_ = view->view();
+      return;
+    }
+    store_ = byte_store(x);
     if (!store_) wrong_bytes(message, x);
     view_ = store_->view();
   }
   std::string_view operator*() const noexcept { return view_; }
-  ByteStore* store() const noexcept { return store_.get(); }
+  const Ref<ByteStore>& store() const noexcept { return store_; }   // keeps the bytes alive
 
  private:
   Ref<ByteStore> store_;
   std::string_view view_;
+};
+
+// An argument that is written to: a bytearray, or a memoryview of one.
+class ByteTarget {
+ public:
+  template <class T>
+  ByteTarget(const T& x, const char* message) : store_(memory_view(x) ? memory_view(x)->owner() : byte_store(x)) {
+    auto* target = dynamic_cast<ByteArrayObj*>(store_.get());
+    const MemoryViewObj* view = memory_view(x);
+    if (!target) wrong_bytes(message, x);
+    if (view) view->view();                                       // must lie in one piece
+    data_ = target->data.data() + (view ? view->start() : 0);
+    size_ = view ? static_cast<std::size_t>(view->size()) : target->data.size();
+  }
+  char* data() const noexcept { return data_; }
+  std::size_t size() const noexcept { return size_; }
+
+ private:
+  Ref<ByteStore> store_;
+  char* data_;
+  std::size_t size_;
 };
 
 template <class T>
@@ -71,7 +106,7 @@ class ByteNeedle {
       if constexpr (IntLike<T> || std::same_as<T, Any>) byte_ = byte_value(x);
       view_ = {&byte_, 1};
     } else {
-      store_ = Ref<ByteStore>(byte_store(x));
+      store_ = byte_store(x);
       if (!store_) wrong_bytes(message, x);
       view_ = store_->view();
     }
@@ -156,7 +191,8 @@ std::string bytes_from(const T& x, bool array, bool sizes = true) {
   const std::string name = array ? "bytearray" : "bytes";
   const char* const range = array ? "byte must be in range(0, 256)" : "bytes must be in range(0, 256)";
   const auto cannot = [&] { throw_type_error("cannot convert '" + any_type_name(x) + "' object to " + name); };
-  if (const ByteStore* store = byte_store(x)) return store->data;
+  if (const MemoryViewObj* view = memory_view(x)) return view->copy();
+  if (const Ref<ByteStore> store = byte_store(x)) return store->data;
   if constexpr (NoneLike<T>) {
     cannot();
   } else if constexpr (StrLike<T>) {
@@ -480,9 +516,9 @@ inline BytesObj* Bytes::shared(std::string bytes) {
 template <class T>
 Bytes& Bytes::operator+=(const T& more) {
   if (BytesObj* p = p_.get(); p && p->py_refcount() == 1) {
-    if (const ByteStore* other = detail::byte_store(more)) {
+    if (const Ref<ByteStore> other = detail::byte_store(more)) {
       p->hash = 0;
-      if (other == p) p->data += std::string(other->data);
+      if (other.get() == p) p->data += std::string(other->data);
       else p->data += other->data;
       return *this;
     }
@@ -615,7 +651,7 @@ namespace detail {
 // Applies test to some bytes, or to each item of a tuple until one succeeds.
 template <class T, class F>
 bool any_byte_affix(const T& x, const char* method, F test) {
-  if (const ByteStore* store = byte_store(x)) return test(store->view());
+  if (const Ref<ByteStore> store = byte_store(x)) return test(store->view());
   if constexpr (requires { std::tuple_size<T>::value; }) {
     return [&]<std::size_t... I>(std::index_sequence<I...>) {
       return (test(*ByteView(get<I>(x))) || ...);
@@ -756,7 +792,7 @@ PYRT_BYTES_TEMPLATE(Self, class A, class B)::replace(const A& old, const B& with
 }
 PYRT_BYTES_TEMPLATE(Self, class T)::pad(const char* method, const Int& width, const T& fill, int side) const {
   const std::string_view v = need(method)->view();
-  const ByteStore* store = detail::byte_store(fill);
+  const Ref<ByteStore> store = detail::byte_store(fill);
   if (!store || store->data.size() != 1)
     detail::wrong_bytes(std::string(method) + "() argument 2 must be a byte string of length 1, not {}", fill);
   const std::int64_t w = clamp_i64(width), room = std::max<std::int64_t>(w - static_cast<std::int64_t>(v.size()), 0);
@@ -908,7 +944,7 @@ PYRT_BYTES_TEMPLATE(Self, class It)::join(const It& iterable) const {
   std::string out;
   std::size_t n = 0;
   const auto add = [&](const auto& item) {
-    const ByteStore* store = detail::byte_store(item);
+    const Ref<ByteStore> store = detail::byte_store(item);
     if (!store) detail::wrong_bytes("sequence item " + std::to_string(n) + ": expected a bytes-like object, {} found", item);
     if (n++ > 0) out += sep;
     out += store->data;
@@ -949,7 +985,7 @@ PYRT_BYTES_METHOD(Str)::hex() const { return detail::hex_text(need("hex")->view(
 PYRT_BYTES_TEMPLATE(Str, class S)::hex(const S& sep, const Int& bytes_per_sep) const {
   const std::string_view v = need("hex")->view();
   const Any boxed(sep);
-  const ByteStore* store = detail::byte_store(boxed);
+  const Ref<ByteStore> store = detail::byte_store(boxed);
   if (!store && !boxed.is_str()) {
     if (boxed.is_none() || detail::is_number(boxed)) throw_type_error("object of type '" + type_name_std(boxed) + "' has no len()");
     throw_type_error("sep must be str or bytes.");
@@ -994,7 +1030,9 @@ void ByteArray::set(const Int& i, const V& value) const {
 }
 inline void ByteArray::del_(const Int& i) const {
   std::string& data = need("del")->data;
-  data.erase(detail::byte_position(i, data.size(), true), 1);
+  const auto at = detail::byte_position(i, data.size(), true);
+  p_->resizing(data.size() - 1);
+  data.erase(at, 1);
 }
 template <class X>
 void ByteArray::set_slice(const OptInt& start, const OptInt& stop, const OptInt& step, const X& items) const {
@@ -1011,6 +1049,7 @@ void ByteArray::set_slice(const OptInt& start, const OptInt& stop, const OptInt&
   }
   const SliceRange r = resolve_slice(start, stop, step, static_cast<std::int64_t>(data.size()));
   if (r.step == 1) {
+    p_->resizing(data.size() - static_cast<std::size_t>(r.count) + with.size());
     data.replace(static_cast<std::size_t>(r.start), static_cast<std::size_t>(r.count), with);
     return;
   }
@@ -1023,6 +1062,7 @@ inline void ByteArray::del_slice(const OptInt& start, const OptInt& stop, const 
   std::string& data = need("del")->data;
   const SliceRange r = resolve_slice(start, stop, step, static_cast<std::int64_t>(data.size()));
   if (r.count == 0) return;
+  p_->resizing(data.size() - static_cast<std::size_t>(r.count));
   if (r.step == 1) {
     data.erase(static_cast<std::size_t>(r.start), static_cast<std::size_t>(r.count));
     return;
@@ -1037,7 +1077,10 @@ inline void ByteArray::del_slice(const OptInt& start, const OptInt& stop, const 
 }
 template <class V>
 void ByteArray::append(const V& value) const {
-  need("append")->data += detail::byte_value(value);
+  ByteArrayObj* p = need("append");
+  const char c = detail::byte_value(value);
+  p->resizing(p->data.size() + 1);
+  p->data += c;
 }
 template <class X>
 void ByteArray::extend(const X& items) const {
@@ -1051,7 +1094,9 @@ void ByteArray::extend(const X& items) const {
       if (items.is_str()) throw_type_error("expected iterable of integers; got: 'str'");
       if (!items.is_object()) detail::wrong_bytes("can't extend bytearray with {}", items);
     }
-    data += detail::bytes_from(items, true);
+    const std::string more = detail::bytes_from(items, true);
+    p_->resizing(data.size() + more.size());
+    data += more;
   }
 }
 template <class V>
@@ -1060,11 +1105,14 @@ void ByteArray::insert(const Int& index, const V& value) const {
   const auto n = static_cast<std::int64_t>(data.size());
   std::int64_t i = clamp_i64(index);
   if (i < 0) i += n;
-  data.insert(static_cast<std::size_t>(std::clamp<std::int64_t>(i, 0, n)), 1, detail::byte_value(value));
+  const char c = detail::byte_value(value);
+  p_->resizing(data.size() + 1);
+  data.insert(static_cast<std::size_t>(std::clamp<std::int64_t>(i, 0, n)), 1, c);
 }
 inline Int ByteArray::pop() const {
   std::string& data = need("pop")->data;
   if (data.empty()) throw_index_error("pop from empty bytearray");
+  p_->resizing(data.size() - 1);
   const auto last = static_cast<unsigned char>(data.back());
   data.pop_back();
   return last;
@@ -1077,6 +1125,7 @@ inline Int ByteArray::pop(const Int& index) const {
   if (i < 0) i += n;
   if (i < 0 || i >= n) throw_index_error("pop index out of range");
   const auto value = static_cast<unsigned char>(data[static_cast<std::size_t>(i)]);
+  p_->resizing(data.size() - 1);
   data.erase(static_cast<std::size_t>(i), 1);
   return value;
 }
@@ -1085,21 +1134,28 @@ void ByteArray::remove(const V& value) const {
   std::string& data = need("remove")->data;
   const std::size_t i = data.find(detail::byte_value(value));
   if (i == data.npos) throw_value_error("value not found in bytearray");
+  p_->resizing(data.size() - 1);
   data.erase(i, 1);
 }
 inline void ByteArray::reverse() const { std::ranges::reverse(need("reverse")->data); }
-inline void ByteArray::clear() const { need("clear")->data.clear(); }
+inline void ByteArray::clear() const {
+  need("clear")->resizing(0);
+  p_->data.clear();
+}
 inline ByteArray ByteArray::copy() const { return ByteArray(need("copy")->data); }
 template <class T>
 const ByteArray& ByteArray::operator+=(const T& more) const {
   if (!p_.get()) throw_type_error("unsupported operand type(s) for +=: 'NoneType' and '" + detail::any_type_name(more) + "'");
   const detail::ByteView v(more, "can't concat {} to bytearray");
-  if (v.store() == p_.get()) p_->data += std::string(*v);
+  p_->resizing(p_->data.size() + (*v).size());
+  if (v.store().get() == p_.get()) p_->data += std::string(*v);
   else p_->data += *v;
   return *this;
 }
 inline const ByteArray& ByteArray::operator*=(const Int& n) const {
-  p_->data = std::move(repeat(n).p_->data);
+  std::string made = std::move(repeat(n).p_->data);
+  p_->resizing(made.size());
+  p_->data = std::move(made);
   return *this;
 }
 
@@ -1246,23 +1302,24 @@ Int int_(const T& digits, const Int& base) {
 
 // ---- The dynamic protocol ------------------------------------------------------------------------------------
 inline bool ByteStore::py_eq(const Any& other) {
-  const ByteStore* o = detail::byte_store(other);
+  if (auto* seen = detail::memory_view(other)) return seen->py_eq(Any(this));
+  const Ref<ByteStore> o = detail::byte_store(other);
   return o && data == o->data;
 }
 inline bool ByteStore::py_lt(const Any& other) {
-  const ByteStore* o = detail::byte_store(other);
+  const Ref<ByteStore> o = detail::byte_store(other);
   return o ? view() < o->view() : Object::py_lt(other);
 }
 inline bool ByteStore::py_le(const Any& other) {
-  const ByteStore* o = detail::byte_store(other);
+  const Ref<ByteStore> o = detail::byte_store(other);
   return o ? view() <= o->view() : Object::py_le(other);
 }
 inline bool ByteStore::py_gt(const Any& other) {
-  const ByteStore* o = detail::byte_store(other);
+  const Ref<ByteStore> o = detail::byte_store(other);
   return o ? view() > o->view() : Object::py_gt(other);
 }
 inline bool ByteStore::py_ge(const Any& other) {
-  const ByteStore* o = detail::byte_store(other);
+  const Ref<ByteStore> o = detail::byte_store(other);
   return o ? view() >= o->view() : Object::py_ge(other);
 }
 inline bool ByteStore::py_contains(const Any& item) {
@@ -1277,26 +1334,6 @@ inline double ByteStore::py_float() {
   }
   throw_value_error("could not convert string to float: " + py_repr().to_std());
 }
-namespace detail {
-inline constexpr std::string_view kByteMethods[] = {
-    "capitalize", "center", "count", "decode", "endswith", "expandtabs", "find", "fromhex", "hex", "index",
-    "isalnum", "isalpha", "isascii", "isdigit", "islower", "isspace", "istitle", "isupper", "join", "ljust",
-    "lower", "lstrip", "maketrans", "partition", "removeprefix", "removesuffix", "replace", "rfind", "rindex",
-    "rjust", "rpartition", "rsplit", "rstrip", "split", "splitlines", "startswith", "strip", "swapcase",
-    "title", "translate", "upper", "zfill"};
-inline constexpr std::string_view kByteArrayMethods[] = {
-    "append", "clear", "copy", "extend", "insert", "pop", "remove", "reverse"};
-}  // namespace detail
-inline bool ByteStore::py_hasattr(std::string_view name) {
-  return std::ranges::find(detail::kByteMethods, name) != std::end(detail::kByteMethods) ||
-         (dynamic_cast<ByteArrayObj*>(this) &&
-          std::ranges::find(detail::kByteArrayMethods, name) != std::end(detail::kByteArrayMethods));
-}
-inline Any ByteStore::py_getattr(std::string_view name) {
-  if (ByteStore::py_hasattr(name)) return Any(new detail::BoundMethod(Any(this), name));
-  return Object::py_getattr(name);
-}
-
 namespace detail {
 template <class Self>
 Any byte_item(const Self& self, const Any& key) {
@@ -1441,5 +1478,152 @@ Any ByteHandleBase<Self, Obj>::call_method(std::string_view name, const Args& ar
 }
 inline Any BytesObj::py_call_method(std::string_view name, const Args& args) { return Bytes(this).call_method(name, args); }
 inline Any ByteArrayObj::py_call_method(std::string_view name, const Args& args) { return ByteArray(this).call_method(name, args); }
+
+// ---- memoryview -----------------------------------------------------------------------------------------------
+[[noreturn]] PYRT_COLD inline void ByteArrayObj::in_use() {
+  throw_error<BufferError>("Existing exports of data: object cannot be re-sized");
+}
+inline MemoryViewObj::MemoryViewObj(Ref<ByteStore> store, std::int64_t start, std::int64_t size, std::int64_t step)
+    : store_(std::move(store)), start_(start), size_(size), step_(step) {
+  if (auto* array = dynamic_cast<ByteArrayObj*>(store_.get())) ++array->views;
+}
+inline void MemoryViewObj::let_go() noexcept {
+  if (auto* array = dynamic_cast<ByteArrayObj*>(store_.get())) --array->views;
+  store_ = {};
+}
+[[noreturn]] PYRT_COLD inline void MemoryViewObj::is_released() {
+  throw_value_error("operation forbidden on released memoryview object");
+}
+inline std::string_view MemoryViewObj::view() const {
+  if (step_ != 1 && size() > 1) throw_error<BufferError>("memoryview: underlying buffer is not C-contiguous");
+  return store().view().substr(static_cast<std::size_t>(start_), static_cast<std::size_t>(size_));
+}
+inline std::string MemoryViewObj::copy() const {
+  if (step_ == 1) return std::string(view());
+  std::string out;
+  out.reserve(static_cast<std::size_t>(size()));
+  for (std::int64_t i = 0; i < size_; ++i) out += at(i);
+  return out;
+}
+inline void MemoryViewObj::check_writable() const {
+  if (!writable()) throw_type_error("cannot modify read-only memory");
+}
+inline Str MemoryViewObj::py_repr() {
+  char text[48];
+  std::snprintf(text, sizeof text, "<%smemory at 0x%012llx>", store_ ? "" : "released ",
+                static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(this)));
+  return Str(std::string(text));
+}
+inline Int MemoryViewObj::py_hash() {
+  if (writable()) throw_value_error("cannot hash writable memoryview object");
+  return hash_raw(Bytes(copy()));
+}
+inline bool MemoryViewObj::py_eq(const Any& other) {
+  if (other.object() == this) return true;
+  if (!store_) return false;
+  if (const auto* view = detail::memory_view(other)) return view->store_ && copy() == view->copy();
+  const Ref<ByteStore> o = detail::byte_store(other);
+  return o && (step_ == 1 ? view() == o->view() : copy() == o->data);
+}
+inline Iter<Any> MemoryViewObj::py_iter() { return Iter<Any>(MemoryView(this)); }
+inline Any MemoryViewObj::py_getitem(const Any& key) {
+  if (detail::is_integer(key)) return MemoryView(this)[key.as_int()];
+  if (auto* s = detail::object_cast<Slice>(key.object())) return MemoryView(this).slice(s->start, s->stop, s->step);
+  throw_type_error("memoryview: invalid slice key");
+}
+inline void MemoryViewObj::py_setitem(const Any& key, const Any& value) {
+  check_writable();
+  if (detail::is_integer(key)) return MemoryView(this).set(key.as_int(), value);
+  if (auto* s = detail::object_cast<Slice>(key.object())) return MemoryView(this).set_slice(s->start, s->stop, s->step, value);
+  throw_type_error("memoryview: invalid slice key");
+}
+
+inline MemoryViewObj& MemoryView::need(const char* name) const {
+  if (!p_) [[unlikely]] {
+    const std::string_view m(name);
+    if (m == "len") throw_type_error("object of type 'NoneType' has no len()");
+    if (m == "iter") throw_type_error("'NoneType' object is not iterable");
+    if (m == "[]") throw_type_error("'NoneType' object is not subscriptable");
+    if (m == "[]=") throw_type_error("'NoneType' object does not support item assignment");
+    throw_attribute_error("NoneType", name);
+  }
+  return *p_;
+}
+namespace detail {
+inline std::int64_t view_position(const Int& i, std::int64_t size) {
+  std::int64_t at = clamp_i64(i);
+  if (at < 0) at += size;
+  if (at < 0 || at >= size) throw_index_error("index out of bounds on dimension 1");
+  return at;
+}
+}  // namespace detail
+inline Int MemoryView::operator[](const Int& i) const {
+  const MemoryViewObj& v = need("[]");
+  return static_cast<unsigned char>(v.at(detail::view_position(i, v.size())));
+}
+inline MemoryView MemoryView::slice(const OptInt& start, const OptInt& stop, const OptInt& step) const {
+  const MemoryViewObj& v = need("[]");
+  const SliceRange r = resolve_slice(start, stop, step, v.size());
+  return MemoryView(new MemoryViewObj(v.owner(), v.start() + r.start * v.step(), r.count, r.step * v.step()));
+}
+template <class V>
+void MemoryView::set(const Int& i, const V& value) const {
+  const MemoryViewObj& v = need("[]=");
+  v.check_writable();
+  char& place = v.at(detail::view_position(i, v.size()));
+  if (!detail::is_integer_value(value)) throw_type_error("memoryview: invalid type for format 'B'");
+  place = detail::byte_value(value, "memoryview: invalid value for format 'B'");
+}
+template <class X>
+void MemoryView::set_slice(const OptInt& start, const OptInt& stop, const OptInt& step, const X& items) const {
+  const MemoryViewObj& v = need("[]=");
+  v.check_writable();
+  std::string with;                                           // a copy: both may be the same bytes
+  if (const auto* from = detail::memory_view(items)) with = from->copy();
+  else with = *detail::ByteView(items);
+  const MemoryView to = slice(start, stop, step);
+  if (to.size() != static_cast<std::int64_t>(with.size()))
+    throw_value_error("memoryview assignment: lvalue and rvalue have different structures");
+  for (std::size_t i = 0; i < with.size(); ++i) to.get()->at(static_cast<std::int64_t>(i)) = with[i];
+}
+template <class T>
+bool MemoryView::contains(const T& item) const {
+  for (const Int& one : *this)
+    if (eq(one, item)) return true;
+  return false;
+}
+inline Bytes MemoryView::tobytes() const { return Bytes(need("tobytes").copy()); }
+inline List<Int> MemoryView::tolist() const { return List<Int>::make(*this); }
+template <class T>
+MemoryView memoryview_(const T& x) {
+  if (const MemoryViewObj* v = detail::memory_view(x)) return MemoryView(new MemoryViewObj(v->owner(), v->start(), v->size(), v->step()));
+  Ref<ByteStore> store = detail::byte_store(x);
+  if (!store) detail::wrong_bytes("memoryview: a bytes-like object is required, not '{}'", x);
+  const auto size = static_cast<std::int64_t>(store->data.size());
+  return MemoryView(new MemoryViewObj(std::move(store), 0, size, 1));
+}
+
+inline Any MemoryViewObj::py_getattr(std::string_view name) {
+  const MemoryView self(this);
+  if (name == "nbytes") return self.nbytes();
+  if (name == "itemsize") return self.itemsize();
+  if (name == "ndim") return self.ndim();
+  if (name == "format") return self.format();
+  if (name == "readonly") return self.readonly();
+  if (name == "contiguous") return self.contiguous();
+  if (name == "obj") return self.obj();
+  return Object::py_getattr(name);
+}
+inline Any MemoryViewObj::py_call_method(std::string_view name, const Args& args) {
+  const MemoryView self(this);
+  if (name == "hex") {
+    const BoundArgs a("hex", args, {"sep", "bytes_per_sep"}, 0);
+    return a.has(0) ? self.hex(a[0], a.get<Int>(1, 1)) : self.hex();
+  }
+  if (name == "tobytes") return BoundArgs(name, args, {}, 0), self.tobytes();
+  if (name == "tolist") return BoundArgs(name, args, {}, 0), self.tolist();
+  if (name == "release") return BoundArgs(name, args, {}, 0), self.release(), Any();
+  return Object::py_call_method(name, args);
+}
 
 }  // namespace py

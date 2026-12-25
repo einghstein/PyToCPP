@@ -2,9 +2,13 @@
 from __future__ import annotations
 
 import ast
+import importlib
+import os
+from pathlib import Path
 from typing import Any, Optional
 
 from ..errors import TranslateError
+from ..loader import LIBRARY
 from ..model import (
     ClassInfo, FuncInfo, ParamInfo, PropertyInfo, Special, StubClass, VarInfo,
 )
@@ -148,6 +152,29 @@ class ClassBuilder:
         self._decorators(cls)
         self._body(cls)
         self._dataclass_fields(cls)
+        self._known_hooks(cls)
+        for base, method in getattr(cls.node, "asked", ()):
+            if cls.lookup(method) is None and not any(find_stub_method(s, method) for s in cls.stub_bases()):
+                raise self.fail(f"'{cls.name}' is derived from {base} but has no {method}()", None, cls)
+
+    def _known_hooks(self, cls: ClassInfo) -> None:
+        """A class derived from one of pytocpp/library: Python's own class may have more
+        methods.  To override one that ours never calls would silently do nothing."""
+        if LIBRARY in Path(cls.module.path).parents:
+            return
+        for base in cls.mro[1:]:
+            if base.is_stub or LIBRARY not in Path(base.module.path).parents:
+                continue
+            os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
+            try:
+                real = getattr(importlib.import_module(base.module.name), base.name, None)
+            except ImportError:                      # pygame need not be installed
+                return
+            for name, method in cls.methods.items():
+                if name in dir(real) and name not in dir(object) and base.find_method(name) is None:
+                    raise self.fail(f"{base.module.name}.{base.name}.{name}() is not in the C++ library, "
+                                    "so overriding it would have no effect", method.node, cls)
+            return
 
     # -- bases and MRO -------------------------------------------------------
     def _bases(self, cls: ClassInfo, active: tuple) -> None:
@@ -463,6 +490,7 @@ class ClassBuilder:
         kw_only = cls.dataclass_opts.get("kw_only", False) or getattr(cls, "kw_only_rest", False)
         param = ParamInfo(name, "kwonly" if kw_only else "pos", info)
         param.annotation = stmt.annotation                    # type: ignore[attr-defined]
+        param.module = cls.module                             # type: ignore[attr-defined]
         value = stmt.value
         if isinstance(value, ast.Call) and is_special(
                 self.lookup.static(value.func, cls.scope), "field"):    # type: ignore[attr-defined]
@@ -556,7 +584,7 @@ class ClassBuilder:
             return None
         if found is not None and found[1] == "method":
             raise self.fail(f"'{name}' is both a method and an attribute of '{cls.name}'",
-                            node, cls)
+                            node, cls, "give the attribute another name")
         for stub in cls.stub_bases():
             if find_stub_attr(stub, name):
                 return None

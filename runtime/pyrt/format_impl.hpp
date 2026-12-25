@@ -462,7 +462,7 @@ namespace detail {
 
 // The text for %s and %b in a bytes format: raw bytes only.
 inline std::string percent_bytes(const Any& v) {
-  if (auto* store = dynamic_cast<ByteStore*>(v.object())) return store->data;
+  if (const Ref<ByteStore> store = byte_store(v)) return store->data;
   Any made;
   if (!v.object() || !v.object()->py_bytes(made))
     throw_type_error("%b requires a bytes-like object, or an object that implements __bytes__, not '" + type_name_std(v) + "'");
@@ -567,7 +567,7 @@ inline std::string percent_format(std::string_view s, const std::vector<FmtArg>&
           if (v.as_int() < 0 || v.as_int() > 255) throw_overflow_error("%c arg not in range(256)");
           text = static_cast<char>(v.as_int().to_i64());
         } else {
-          auto* store = dynamic_cast<ByteStore*>(v.object());
+          const Ref<ByteStore> store = byte_store(v);
           if (!store || store->data.size() != 1) throw_type_error("%c requires an integer in range(256) or a single byte");
           text = store->data;
         }

@@ -228,6 +228,16 @@ class ClassInfo:
             out.extend(x for x in s.all_subclasses() if x not in out)
         return out
 
+    def protocol_members(self) -> list[str]:
+        """What isinstance(x, SomeProtocol) looks for."""
+        own = [c for c in self.mro if not c.is_stub and c.is_protocol]
+        return sorted({n for c in own for n in (*c.methods, *c.properties, *c.class_attrs, *c.fields,
+                                                *getattr(c, "decls", ()))})
+
+    def subclasses_add_fields(self) -> bool:
+        """Has a dataclass below this one other fields?  asdict(x) depends on x then."""
+        return any(c.stored_fields != self.stored_fields for c in self.all_subclasses() if c.is_dataclass)
+
     def ctor_params(self) -> list[ParamInfo]:
         for c in self.mro:
             if c.is_stub:
@@ -309,6 +319,8 @@ class Program:
     dynamic_methods: set[str] = field(default_factory=set)   # names called on Any
     listed_classes: set[ClassInfo] = field(default_factory=set)   # vars(x) is used on their objects
     class_reads: set[str] = field(default_factory=set)       # `type(x).name`
+    value_classes: set[ClassInfo] = field(default_factory=set)    # held in variables: `kinds = [Cat, Dog]`
+    value_reads: set[str] = field(default_factory=set)       # names of class attributes read from those
     class_stores: dict[str, set[ClassInfo]] = field(default_factory=dict)  # `type(x).name = `
 
     def has_value_enums(self, kind: str) -> bool:
@@ -350,6 +362,7 @@ class StubFunc:
     expands_items: Optional[str] = None  # @expands_items: same, `$` = each argument
     spreads: Optional[tuple[str, str]] = None   # @spreads(callable, tuple of args)
     shown: str = ""                 # @shown: what __name__ gives, when not the name
+    settable: bool = False          # @settable: a property that set_<name>(value) stores
 
 
 @dataclass(eq=False)
@@ -364,6 +377,7 @@ class StubClass:
     nullable: bool = True           # null handle means None
     covariant: bool = False         # immutable/lazy: py::Any converts per element
     subclassable: bool = False      # user classes may derive from it
+    is_open: bool = False           # its attributes are found by name while the program runs
     is_exception: bool = False
     is_ref: bool = False            # plain Object subclass spelled py::Ref<cpp>
     is_object: bool = False         # the root class `object`

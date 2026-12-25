@@ -310,7 +310,11 @@ class ContextManager : public Object {
       if (a.has(1)) return self.acquire(a.get<bool>(0, true), a.get<double>(1));
       return self.acquire(a.get<bool>(0, true));
     }
-    if (method == "release") return self.release(), Any();
+    if (method == "release") {
+      if constexpr (requires { self.release(Int(1)); })
+        return self.release(BoundArgs("release", args, {"n"}, 0).template get<Int>(0, 1)), Any();
+      return self.release(), Any();
+    }
     return Object::py_call_method(method, args);
   }
 };

@@ -531,12 +531,10 @@ class BinaryFile final : public FileBase {
   }
   template <class B>
   Int readinto(const B& buffer) {
-    ByteStore* store = detail::byte_store(buffer);
-    auto* target = dynamic_cast<ByteArrayObj*>(store);
-    if (!target) detail::wrong_bytes("readinto() argument must be read-write bytes-like object, not {}", buffer);
+    const detail::ByteTarget target(buffer, "readinto() argument must be read-write bytes-like object, not {}");
     start_reading("readinto of closed file");
-    const std::string data = take(buffered(target->data.size()));
-    std::memcpy(target->data.data(), data.data(), data.size());
+    const std::string data = take(buffered(target.size()));
+    std::memcpy(target.data(), data.data(), data.size());
     return data.size();
   }
   Iter<Bytes> __iter__() {

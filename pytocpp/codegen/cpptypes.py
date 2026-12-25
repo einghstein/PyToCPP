@@ -91,8 +91,10 @@ class TypeSpeller:
         source = ex.ty
         if isinstance(source, FuncT) and ex.raw and to is ANY:
             meta = ex.meta or "{}"
-            code = ex.boxed or f"py::func<{self.signature(source)}>({ex.code}, {meta})"
+            code = ex.bound or ex.boxed or f"py::func<{self.signature(source)}>({ex.code}, {meta})"
             return Ex(f"py::Any({code})" if explicit else code, ANY)
+        if isinstance(source, FuncT) and isinstance(to, FuncT) and ex.raw and ex.bound:
+            return Ex(ex.bound, to)
         if isinstance(source, FuncT) and isinstance(to, FuncT) and ex.raw and self._keeps_meta(ex):
             return Ex(f"py::func<{self.signature(source)}>({ex.code}, {ex.meta})", to)
         both_callable = isinstance(source, FuncT) and isinstance(to, FuncT) and ex.raw

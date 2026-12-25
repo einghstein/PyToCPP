@@ -41,6 +41,9 @@ sys.path.insert(0, str(ROOT))
 
 from pytocpp import build  # noqa: E402
 
+# pygame programs: no window and no sound, the same for Python and C++.
+os.environ.update(SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy", PYGAME_HIDE_SUPPORT_PROMPT="1")
+PYGAME_WARNING = "ignore:Your system is avx2 capable:RuntimeWarning"
 PHASES = ["translate", "compile", "run", "output"]  # plus 'python': the case is broken
 MEMORY_KB = 6 << 20  # address space limit of a test program (1 GiB is its stack)
 
@@ -131,6 +134,18 @@ def find_cases(filters: list[str]) -> list[Case]:
     return cases
 
 
+def without_pygame(cases: list[Case]) -> str:
+    """Why the pygame cases cannot run here, or ''."""
+    if not any(c.group == "pygame" for c in cases):
+        return ""
+    try:
+        build.sdl_flags()
+    except build.BuildError as e:
+        return str(e)
+    found = subprocess.run([sys.executable, "-c", "import pygame"], capture_output=True, text=True)
+    return "" if found.returncode == 0 else "python3 has no pygame to compare with"
+
+
 # --------------------------------------------------------------------------
 # Running one case
 # --------------------------------------------------------------------------
@@ -161,6 +176,8 @@ def execute(command: list[str], case: Case, env: dict[str, str], argv0: str | No
 def run_python(case: Case, seed: str = "random") -> Outcome:
     env = dict(os.environ, PYTHONHASHSEED=seed, PYTHONDONTWRITEBYTECODE="1",
                PYTHONIOENCODING="utf-8")
+    if case.group == "pygame":
+        env["PYTHONWARNINGS"] = PYGAME_WARNING
     got = execute([sys.executable, str(case.main), *case.args], case, env)
     if got.timed_out:
         raise Failure("python", f"python3 takes longer than {case.timeout:g} s")
@@ -381,6 +398,10 @@ def main() -> int:
         except (OSError, ValueError):
             names = set()
         cases = [c for c in cases if c.name in names]
+    reason = "" if args.list else without_pygame(cases)
+    if reason:
+        print(f"pygame cases skipped: {reason}")
+        cases = [c for c in cases if c.group != "pygame"]
     if args.list:
         print("\n".join(c.name for c in cases))
         return 0

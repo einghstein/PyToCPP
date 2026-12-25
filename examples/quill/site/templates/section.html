@@ -1,0 +1,4 @@
+{% extends "page.html" %}
+{% block content %}{{ content }}
+{% for p in page.section or site.sections.guides %}<section><h2>{{ p.title }}</h2>{{ p.summary }}</section>
+{% endfor %}{% endblock %}

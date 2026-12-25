@@ -138,7 +138,7 @@ class _Effects:
         call = getattr(node, "call", None)
         kind = getattr(call, "kind", "dynamic")
         target = getattr(call, "target", None)
-        if kind in ("func", "method", "super") and isinstance(target, FuncInfo):
+        if kind in ("func", "method", "super", "matched") and isinstance(target, FuncInfo):
             self._call(target)
             self.callees.update(call.targets)                 # type: ignore[union-attr]
             self.impure |= target.cache or target.decorated_as is not None

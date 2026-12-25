@@ -9,7 +9,7 @@ from ..model import (
 )
 from ..stubs import find_stub_method
 from ..types import (
-    ANY, BOOL, BOTTOM, INT, NONE, STR, ClassT, Con, FuncT, InstT, ModuleT, TupleT, Type, Var,
+    ANY, FLOAT, BOOL, BOTTOM, INT, NONE, STR, ClassT, Con, FuncT, InstT, ModuleT, TupleT, Type, Var,
 )
 from .calls import CallMixin
 from .classes import member
@@ -323,7 +323,7 @@ class StatementMixin(CallMixin):
         if self.pending(base):
             node.access, node.sym = "dynamic", None           # type: ignore[attr-defined]
             return
-        if base is ANY:
+        if base is ANY or base is NONE:                       # None: AttributeError at run time
             self._store_dynamic(node, base, name, t)
             return
         if isinstance(base, InstT) and getattr(node, "of_class", False):
@@ -336,11 +336,23 @@ class StatementMixin(CallMixin):
             self._store_instance(node, base, name, t)
             return
         cls = self.stub_class_of(base)
+        if cls is not None and cls.is_open:
+            self.box(t)
+            self.access(node, "dynamic", None)
+            return
         attr = None if cls is None else next((c.attrs[name] for c in cls.mro if name in c.attrs), None)
+        found = None if attr is not None or cls is None else find_stub_method(cls, name)
+        if found is not None and found[1][0].settable:
+            self.access(node, "stubset", found[1][0])
+            return
         if attr is None:
             self.error(f"cannot assign attribute '{name}' of a '{self.describe(base)}' object", node)
             return
         self.access(node, "stubattr", attr)
+        owner = next(c for c in cls.mro if name in c.attrs)
+        place = self.stub_attr_type(node, owner, (owner, attr), base)
+        if place is FLOAT:                                    # what arrives is converted: v.x = 1
+            node.ty = place                                   # type: ignore[attr-defined]
 
     def _store_dynamic(self, node: ast.Attribute, base: Type, name: str, t: Type) -> None:
         self.box(t)
@@ -540,6 +552,7 @@ class StatementMixin(CallMixin):
     def st_With(self, node: ast.With) -> None:
         managers = []
         for item in node.items:
+            item.context_expr.in_with = True                  # type: ignore[attr-defined]
             t = self.expr(item.context_expr)
             manager, entered = self._manager(item, t)
             managers.append(manager)
@@ -579,7 +592,9 @@ class StatementMixin(CallMixin):
             if found is not None and leave_stub is not None:
                 result = self.stub_with_types(item, found[1], t, [])
                 return WithManager("stub", found[1][0], leave_stub[1][0]), result or BOTTOM
-        if t is not ANY:
+        if t is NONE:                                         # `if x: with x: ...` with an x that is always None
+            self.box(t)
+        elif t is not ANY:
             self.error(f"'{self.describe(t)}' object does not support the context manager "
                        "protocol", node)
         return WithManager("dynamic"), ANY
@@ -666,8 +681,13 @@ class StatementMixin(CallMixin):
         found = self.class_operand(p.cls)
         cls = found[0]
         p.cls_info = cls                                      # type: ignore[attr-defined]
-        if isinstance(cls, ClassInfo):
-            narrowed: Type = InstT(cls)
+        if isinstance(cls, Special) or isinstance(cls, ClassInfo) and cls.is_protocol:
+            narrowed: Type = t                                # `case Mapping():` proves no class
+            if p.patterns or p.kwd_patterns:
+                raise self.fail(f"patterns inside '{cls.name}()' are not supported", p)
+            p.fields = []                                     # type: ignore[attr-defined]
+        elif isinstance(cls, ClassInfo):
+            narrowed = InstT(cls)
             names = list(getattr(cls, "match_args", None)
                          or [q.name for q in cls.dataclass_fields if q.init])
             if len(p.patterns) > len(names):

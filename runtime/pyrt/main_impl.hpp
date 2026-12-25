@@ -65,7 +65,7 @@ inline void append_traceback(std::string& text, BaseException& e) {
     append_traceback(text, *e.__context__);
     text += "\nDuring handling of the above exception, another exception occurred:\n\n";
   }
-  text += "Traceback (most recent call last):\n";
+  if (e.py_raised) text += "Traceback (most recent call last):\n";
   if (const auto module = e.py_module(); module != "builtins" && module != "__main__") (text += module) += '.';
   text += e.py_type_name().view();
   std::string message;
@@ -76,7 +76,8 @@ inline void append_traceback(std::string& text, BaseException& e) {
   }
   if (!message.empty()) (text += ": ") += message;
   text += '\n';
-  for (const Str& note : e.notes) (text += note.view()) += '\n';
+  if (!is_none(e.__notes__))
+    for (const Any& note : e.__notes__) (text += str(note).view()) += '\n';
 }
 }  // namespace detail
 
@@ -89,12 +90,15 @@ inline int report_uncaught(const Raised& error) {
     return 1;
   }
   std::string text;
-  detail::append_traceback(text, *error.exc());
+  const auto exception = error.exc();
+  exception->py_raised = true;
+  detail::append_traceback(text, *exception);
   write_err(text);
   return error.is<KeyboardInterrupt>() ? 130 : 1;
 }
 
 [[noreturn]] inline void exit_process(int code) {
+  if (detail::exit_hook) detail::exit_hook();
   out.flush();
   std::fflush(nullptr);  // files the program left open; _Exit would lose their data
   std::_Exit(code);

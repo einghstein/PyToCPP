@@ -93,10 +93,9 @@ class _StdInBuffer : public Object {
   List<Bytes> readlines() const { return List<Bytes>::make(lines()); }
   template <class B>
   Int readinto(const B& buffer) const {
-    auto* target = dynamic_cast<ByteArrayObj*>(detail::byte_store(buffer));
-    if (!target) detail::wrong_bytes("readinto() argument must be read-write bytes-like object, not {}", buffer);
-    const std::string data = take(target->data.size());
-    std::memcpy(target->data.data(), data.data(), data.size());
+    const detail::ByteTarget target(buffer, "readinto() argument must be read-write bytes-like object, not {}");
+    const std::string data = take(target.size());
+    std::memcpy(target.data(), data.data(), data.size());
     return data.size();
   }
   bool isatty() const { return ::isatty(0) != 0; }
@@ -183,12 +182,14 @@ class _StdIn : public Object {
     static const auto bytes = make<_StdInBuffer>();
     return bytes;
   }
-  Str readline() const {
+  Str readline(const OptInt& size = None) const {
+    if (!size.is_none() && *size >= 0) return take(clamp_i64(*size), true);
     std::string line;
     read_line(line);
     return line;
   }
-  Str read() const {
+  Str read(const OptInt& size = None) const {
+    if (!size.is_none() && *size >= 0) return take(clamp_i64(*size), false);
     std::string text, line;
     while (read_line(line)) text += line;
     return text;
@@ -198,23 +199,54 @@ class _StdIn : public Object {
     for (std::string line; read_line(line);) lines.append(Str(line));
     return lines;
   }
-  bool isatty() const { return ::isatty(0) != 0; }
-  Int fileno() const { return 0; }
+  bool isatty() const { return check(), ::isatty(0) != 0; }
+  Int fileno() const { return check(), 0; }
   Iter<Str> __iter__() const { return lines(); }
+  bool closed() const { return stdin_buffer.closed; }
+  void close() const {
+    stdin_buffer.at = stdin_buffer.end = 0;
+    stdin_buffer.closed = true;
+  }
+  Ref<_StdIn> __enter__() const { return check(), self(const_cast<_StdIn*>(this)); }
+  void __exit__(const Any& = None, const Any& = None, const Any& = None) const { close(); }
+  Any py_enter() override { return __enter__(); }
+  bool py_exit(const Any&, const Any&, const Any&) override { return close(), false; }
 
   Str py_type_name() override { return "TextIOWrapper"; }
   std::string_view py_module() override { return "_io"; }
   Iter<Any> py_iter() override { return Iter<Any>(lines()); }
   Any py_call_method(std::string_view name, const Args& args) override {
-    if (name == "readline") return readline();
-    if (name == "read") return read();
+    if (name == "readline") return readline(OptInt(BoundArgs(name, args, {"size"}, 0)[0]));
+    if (name == "read") return read(OptInt(BoundArgs(name, args, {"size"}, 0)[0]));
     if (name == "readlines") return cast<List<Any>>(List<Any>::make(lines()));
     if (name == "isatty") return isatty();
+    if (name == "fileno") return fileno();
+    if (name == "close") return close(), Any();
     return Object::py_call_method(name, args);
   }
-  Any py_getattr(std::string_view name) override { return name == "buffer" ? Any(buffer()) : Object::py_getattr(name); }
+  Any py_getattr(std::string_view name) override {
+    if (name == "buffer") return buffer();
+    if (name == "closed") return closed();
+    if (name == "name") return "<stdin>";
+    return Object::py_getattr(name);
+  }
 
  private:
+  static void check() {
+    if (stdin_buffer.closed) throw_value_error("I/O operation on closed file");
+  }
+  // Up to n characters, or up to the end of the line.
+  static Str take(std::int64_t n, bool one_line) {
+    std::string text;
+    auto& in = stdin_buffer;
+    for (; n > 0 && (in.at != in.end || in.fill()); --n) {
+      const auto c = static_cast<unsigned char>(in.data[in.at]);
+      for (int size = c < 0xC0 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4; size > 0 && (in.at != in.end || in.fill()); --size)
+        text += in.data[in.at++];
+      if (one_line && c == '\n') break;
+    }
+    return text;
+  }
   static Iter<Str> lines() {
     for (std::string line; read_line(line);) co_yield Str(line);
   }
@@ -227,30 +259,49 @@ class _StdOut : public Object {
 
   Int write(const Str& text) const {
     if (text.is_none()) throw_type_error("write() argument must be str, not None");
+    if (closed()) throw_value_error("I/O operation on closed file.");
     if (fd_ == 1) out.write(text.view());
     else write_err(text.view());
     return len(text);
   }
   template <class Lines>
   void writelines(const Lines& lines) const {
-    for (const auto& line : lines) write(line);
+    for (const auto& line : lines) write(cast<Str>(line));
   }
   void flush() const { out.flush(); }
   bool isatty() const { return ::isatty(fd_) != 0; }
   Int fileno() const { return fd_; }
+  bool closed() const { return fd_ == 1 ? out.closed() : closed_; }
+  void close() const { fd_ == 1 ? out.close() : void(closed_ = true); }
+  Ref<_StdOut> __enter__() const {
+    if (closed()) throw_value_error("I/O operation on closed file.");
+    return self(const_cast<_StdOut*>(this));
+  }
+  void __exit__(const Any& = None, const Any& = None, const Any& = None) const { close(); }
+  Any py_enter() override { return __enter__(); }
+  bool py_exit(const Any&, const Any&, const Any&) override { return close(), false; }
 
   Str py_type_name() override { return "TextIOWrapper"; }
   std::string_view py_module() override { return "_io"; }
   Any py_call_method(std::string_view name, const Args& args) override {
     if (name == "write") return write(BoundArgs("write", args, {"text"}, 1).get<Str>(0));
+    if (name == "writelines") return writelines(BoundArgs(name, args, {"lines"}, 1)[0]), Any();
     if (name == "flush") return flush(), Any();
     if (name == "isatty") return isatty();
+    if (name == "fileno") return fileno();
+    if (name == "close") return close(), Any();
     return Object::py_call_method(name, args);
   }
-  Any py_getattr(std::string_view name) override { return name == "buffer" ? Any(buffer()) : Object::py_getattr(name); }
+  Any py_getattr(std::string_view name) override {
+    if (name == "buffer") return buffer();
+    if (name == "closed") return closed();
+    if (name == "name") return fd_ == 1 ? "<stdout>" : "<stderr>";
+    return Object::py_getattr(name);
+  }
 
  private:
   int fd_;
+  mutable bool closed_ = false;
   Ref<_StdOutBuffer> buffer_;
 };
 

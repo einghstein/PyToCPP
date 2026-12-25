@@ -99,6 +99,7 @@ class Queue : public Object {
       const BoundArgs a("get", args, {"block", "timeout"}, 0);
       return get(a.get<bool>(0, true), a.get<Any>(1, None));
     }
+    if (method == "shutdown") return shutdown(BoundArgs("shutdown", args, {"immediate"}, 0).get<bool>(0, false)), Any();
     if (method == "put_nowait") return put_nowait(BoundArgs("put_nowait", args, {"item"}, 1).get<T>(0)), Any();
     BoundArgs(method, args, {}, 0);  // no arguments from here on
     if (method == "get_nowait") return get_nowait();

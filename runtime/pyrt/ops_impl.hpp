@@ -87,10 +87,8 @@ inline void append_any(std::string& out, const Any& x, bool as_repr) {
   out += (as_repr ? x.object()->py_repr() : x.object()->py_str()).view();
 }
 
-// Two values that stand for the same class are one object in Python.
-inline bool same_object(Object* a, Object* b) {
-  return a == b || (a && b && a->py_class() && a->py_class() == b->py_class());
-}
+// Two values that stand for the same class or function are one object in Python.
+inline bool same_object(Object* a, Object* b) { return a == b || (a && b && a->py_identity() == b->py_identity()); }
 template <class T> inline constexpr bool is_func = false;
 template <class S> inline constexpr bool is_func<Func<S>> = true;
 inline bool any_is(const Any& a, const Any& b) {
@@ -610,6 +608,33 @@ template <class T>
 Str oct(const T& x) { return detail::with_base_prefix(detail::index_of(x), 8, "0o"); }
 template <class T>
 Str hex(const T& x) { return detail::with_base_prefix(detail::index_of(x), 16, "0x"); }
+
+// pytocpp/abcs.py has the same table.
+inline bool builtin_is_a(std::string_view type, std::string_view abc) {
+  const auto among = [abc](std::initializer_list<std::string_view> names) { return std::ranges::find(names, abc) != names.end(); };
+  const auto is = [type](std::initializer_list<std::string_view> names) { return std::ranges::find(names, type) != names.end(); };
+  const bool mapping = is({"dict", "defaultdict", "OrderedDict", "Counter"}), changing = is({"list", "bytearray", "deque"});
+  const bool sequence = changing || is({"str", "tuple", "range", "bytes"}), set = is({"set", "frozenset"});
+  const bool view = is({"dict_keys", "dict_items", "dict_values"});
+  if (abc == "Hashable") return !(mapping || changing || type == "ChainMap" || type == "set" || type == "dict_keys" ||
+                                  type == "dict_items" || type == "SimpleNamespace" || type == "Namespace" || type == "slice");
+  if (among({"Iterable", "Sized", "Container", "Collection"}))
+    return mapping || sequence || set || view || type == "ChainMap" || type == "memoryview";
+  if (abc == "Reversible") return mapping || sequence || view;
+  if (abc == "Sequence") return sequence || type == "memoryview";
+  if (abc == "MutableSequence") return changing;
+  if (among({"Mapping", "MutableMapping"})) return mapping || type == "ChainMap";
+  if (abc == "Set") return set || type == "dict_keys" || type == "dict_items";
+  return abc == "MutableSet" && type == "set";
+}
+inline bool is_a(const Any& x, std::string_view abc) {
+  if (x.is_str()) return builtin_is_a("str", abc);
+  return x.object() ? x.object()->py_is_a(abc) : abc == "Hashable";
+}
+inline bool Object::py_is_a(std::string_view abc) {
+  const std::string type = py_type_name().to_std();
+  return builtin_is_a(type, abc) || (abc == "Iterable" && py_hasattr("__iter__")) || (abc == "Iterator" && py_hasattr("__next__"));
+}
 
 template <class T>
 bool callable(const T& x) {

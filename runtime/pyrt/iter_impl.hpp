@@ -65,4 +65,50 @@ inline Int sequence_index(const Any& key, const char* type) {
 inline Slice* as_slice(const Any& key) { return object_cast<Slice>(key.object()); }
 }  // namespace detail
 
+// ---- functions with @contextmanager --------------------------------------------------------
+template <class T>
+T enter_context(const Iter<T>& generator) {
+  T value{};
+  if (!generator.step(value)) throw_error<RuntimeError>("generator didn't yield");
+  return value;
+}
+// Leaves the generator; true when it swallowed the exception.
+template <class T>
+bool exit_context(const Iter<T>& generator, const Any& exc) {
+  if (is_none(exc)) {
+    T value{};
+    if (generator.step(value)) throw_error<RuntimeError>("generator didn't stop");
+    return false;
+  }
+  try {
+    generator.throw_(cast<Ref<BaseException>>(exc));
+  } catch (const Raised& error) {
+    if (error.is<StopIteration>()) return error.exc().get() != exc.object();
+    if (error.exc().get() == exc.object()) return false;
+    // A StopIteration leaves the generator as the cause of a RuntimeError.
+    if (error.is<RuntimeError>() && error.exc()->__cause__.get() == exc.object()) return false;
+    throw;
+  }
+  throw_error<RuntimeError>("generator didn't stop after throw()");
+}
+namespace detail {
+template <class T>
+class ContextManager final : public Object {
+ public:
+  explicit ContextManager(Iter<T> generator) : generator_(std::move(generator)) {}
+  Str py_type_name() override { return "_GeneratorContextManager"; }
+  std::string_view py_module() override { return "contextlib"; }
+  Any py_enter() override { return enter_context(generator_); }
+  bool py_exit(const Any&, const Any& exc, const Any&) override { return exit_context(generator_, exc); }
+
+ private:
+  Iter<T> generator_;
+};
+}  // namespace detail
+// What such a function gives where it is not called by a `with` statement itself.
+template <class T>
+Any context_manager(const Iter<T>& generator) {
+  return Any(new detail::ContextManager<T>(generator));
+}
+
 }  // namespace py

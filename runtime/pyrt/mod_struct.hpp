@@ -366,11 +366,9 @@ inline std::int64_t place(const Int& offset, std::int64_t length, std::int64_t s
 template <class B, class Fill>
 void pack_into(const Format& format, const B& buffer, const Int& offset, std::int64_t given, Fill&& fill) {
   check_count(format, given, "pack_into");
-  const Ref<ByteStore> store(py::detail::byte_store(buffer));
-  auto* target = dynamic_cast<ByteArrayObj*>(store.get());
-  if (!target) py::detail::wrong_bytes("argument must be read-write bytes-like object, not {}", buffer);
-  const std::int64_t at = place(offset, static_cast<std::int64_t>(target->data.size()), format.size, true);
-  char* to = target->data.data() + at;
+  const py::detail::ByteTarget target(buffer, "argument must be read-write bytes-like object, not {}");
+  const std::int64_t at = place(offset, static_cast<std::int64_t>(target.size()), format.size, true);
+  char* to = target.data() + at;
   std::memset(to, 0, static_cast<std::size_t>(format.size));
   Writer writer(format, to);
   fill(writer);
@@ -389,9 +387,9 @@ R unpack_from(const Format& format, const B& buffer, const Int& offset) {
   return ReadAs<R>::read(format, (*view).data() + place(offset, static_cast<std::int64_t>((*view).size()), format.size, false));
 }
 template <class R>
-Iter<R> each(FormatPtr format, Ref<ByteStore> store) {
-  for (std::int64_t at = 0; at + format->size <= static_cast<std::int64_t>(store->data.size()); at += format->size)
-    co_yield ReadAs<R>::read(*format, store->data.data() + at);
+Iter<R> each(FormatPtr format, ByteView view) {
+  for (std::int64_t at = 0; at + format->size <= static_cast<std::int64_t>((*view).size()); at += format->size)
+    co_yield ReadAs<R>::read(*format, (*view).data() + at);
 }
 template <class R, class B>
 Iter<R> iter_unpack(FormatPtr format, const B& buffer) {
@@ -399,7 +397,7 @@ Iter<R> iter_unpack(FormatPtr format, const B& buffer) {
   const ByteView view(buffer);
   if ((*view).size() % static_cast<std::size_t>(format->size) != 0)
     fail("iterative unpacking requires a buffer of a multiple of " + std::to_string(format->size) + " bytes");
-  return each<R>(std::move(format), Ref<ByteStore>(view.store()));
+  return each<R>(std::move(format), view);
 }
 }  // namespace detail
 

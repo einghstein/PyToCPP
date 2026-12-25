@@ -472,6 +472,11 @@ class Dict {
       if (auto* counts = dynamic_cast<DictObj<Any, Int>*>(source.object())) {  // a Counter
         return counts->each_entry([&](const auto& e) { d.set(to_value<K>(e.key), to_value<V>(Any(e.value))); });
       }
+      if (is_a(source, "Mapping")) {                                           // an object of the program
+        auto keys = cursor(source);
+        for (Any key; keys.step(key);) d.set(to_value<K>(Any(key)), to_value<V>(source.getitem(key)));
+        return;
+      }
       update_pairs(d, source);
     } else if constexpr (DictLike<X>) {
       if (!source.get()) throw_none_item("is not iterable");
@@ -479,6 +484,12 @@ class Dict {
     } else {
       update_pairs(d, source);
     }
+  }
+  // {**source}: unlike update(), this does not take pairs.
+  void spread(const Any& source) const {
+    if (!is_a(source, "Mapping"))
+      throw_type_error("'" + type_name_std(source) + "' object is not a mapping");
+    update(source);
   }
   DictKeys<K, V> keys() const { return DictKeys<K, V>(shared("keys")); }
   DictValues<K, V> values() const { return DictValues<K, V>(shared("values")); }

@@ -237,6 +237,7 @@ class IterObj : public Object {
   virtual Any py_return_value() { return Any(); }  // StopIteration.value
 
   Str py_type_name() override;
+  bool py_is_a(std::string_view abc) override { return abc == "Iterable" || abc == "Iterator" || abc == "Hashable"; }
   Iter<Any> py_iter() override;
   Any py_next() override;
   [[gnu::cold]] Any py_call_method(std::string_view name, const Args& args) override;
@@ -728,7 +729,9 @@ Any next_any(const Any& x);                        // next(x)
 template <class C>
 auto cursor_object(const Ref<C>& x) {
   if (!x.get()) [[unlikely]] throw_none_item("is not iterable");
-  if constexpr (requires { x->__iter__(); }) {
+  if constexpr (requires { x->py_cursor(); }) {  // pygame's Vector2 and Rect
+    return x->py_cursor();
+  } else if constexpr (requires { x->__iter__(); }) {
     return cursor(x->__iter__());
   } else if constexpr (requires { x->__next__(); }) {
     return UserCursor<C>(x);

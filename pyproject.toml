@@ -21,6 +21,10 @@ packages = [
     "pytocpp.codegen",
     "pytocpp.stubs",
     "pytocpp.library",
+    "pytocpp.library.pygame",
+    "pytocpp.library.urllib",
+    "pytocpp.library.xml",
+    "pytocpp.library.xml.sax",
     "pytocpp.runtime",
     "pytocpp.runtime.pyrt",
 ]
@@ -31,6 +35,6 @@ packages = [
 "pytocpp.runtime.pyrt" = "runtime/pyrt"
 
 [tool.setuptools.package-data]
+"pytocpp" = ["c_macros.txt"]
 "pytocpp.stubs" = ["*.pyi"]
-"pytocpp.library" = ["*.py"]
 "pytocpp.runtime.pyrt" = ["*.hpp"]

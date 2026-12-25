@@ -266,7 +266,8 @@ cannot express. Prefer stubs with overloads wherever possible.
 | Pass | What it does |
 |---|---|
 | `private_names.py` | `self.__x` in class `A` becomes `_A__x`, as in CPython; messages keep the written name (`shown_name`, `class_name`) |
-| `decorators.py` | your own decorators on methods, see section 6 |
+| `abcs.py` (in the loader) | `class C(Sequence[T])` gets a class `_C_Sequence` in front of it, see below |
+| `decorators.py` | your own decorators on methods and classes, see section 6 |
 | `dispatch.py` | `functools.singledispatch` becomes one function with an `isinstance` chain, most special class first |
 | `instance_dict.py` | `x.__dict__` becomes `vars(x)`; refused unless the dictionary is read and forgotten at once |
 | `rewrite_statements` | `object.__setattr__(self, "x", v)` is an assignment; `return x if ok else NotImplemented` is an `if` |
@@ -295,6 +296,23 @@ cannot express. Prefer stubs with overloads wherever possible.
 * A class method that uses `cls` is copied into every subclass, so `cls` is one known class in
   each copy, also as a value (`registry[name] = cls`).
 * An abstract class used as a value is a function that raises Python's TypeError.
+* Base classes from `collections.abc` that give methods: `add_mixins()` in `abcs.py` puts a copy of the
+  class in `mixins.py` in front of the program's class, so each one gets methods of its own types.
+  Those that only ask for methods (`Iterable`, `Sized`) are dropped and checked. `isinstance` with
+  them is answered when translating (`class_abcs`) or by `py::is_a(x, "Mapping")` and `py_is_a()`;
+  `abcs.py` and `builtin_is_a` in `ops_impl.hpp` have the same table.
+* Every mention of a function makes a new `py::Func`, so `is` compares `Object::py_identity()`: the
+  address of the C++ function, or the token of a nested function that is mentioned more than once
+  (`py::identified`, `needs_identity()`). A bound method is made with `py::bound(obj, f, meta)`, and
+  `==` compares its object and name, so `listeners.remove(self.show)` works.
+* A class method that uses `cls` is also copied for each class that is held in variables and called
+  by name (`kind.create()`); the copies share the default values of the original.
+* `isinstance(x, SomeProtocol)` asks `hasattr` for every member; `x` is dynamic in the branch if its
+  class does not have them all.
+* `cls.name`, where the variable `cls` holds a class, goes through `ClassTag::attribute` to the generated
+  `py_class_attribute`. Only classes that are used as values have one (`Program.value_classes`).
+* `hasattr(x, name)` of a built-in object asks `type_attributes.hpp`, a table made from CPython by
+  `tools/type_attributes.py`. A name in it that the runtime does not offer raises NotImplementedError.
 * `vars(x)` calls the generated `py_var(i, name, value)` for i = 0, 1, ... The order comes from
   `codegen/attribute_order.py`, which refuses a class where it is not certain. `py_finished` is
   set after `__init__`, because before that some attributes do not exist in Python.
@@ -333,8 +351,14 @@ where Python would import it. Module variables are namespace variables.
 * Parameters by value. `self.x` -> `x` when unambiguous, else `this->x`;
   `self` as a value -> `py::self(this)`.
 * C++ does not order function arguments or operands. When two or more operands
-  could observe each other (`FuncInfo.pure`, stub `pure`), evaluate into temporaries first,
+  could observe each other (`codegen/effects.py`), evaluate into temporaries first,
   left to right. `a and b`, `a or b` return operands: use `&&`/`||` only in boolean context.
+  All of this goes through `operands()` in `codegen/base.py`, which emits every operand once.
+* An object must outlive the call of its method, also when the call replaces the variable it
+  came from (`self.state.next(self)`). The caller owns it with `py::keep(state)->next(...)`
+  if the receiver can be replaced and the method may drop objects (`EffectAnalysis.frees`);
+  methods that the runtime calls (`__eq__`, `__str__`, properties, ...) begin with
+  `const auto alive = py::self(this);`; `py::Func` and `py::Any` do it in the runtime.
 * Chained comparisons evaluate the middle once. Statement and assignment order is Python's:
   right side first, then targets left to right. `a, b = b, a` swaps correctly.
 * A user function whose name also exists in `py::` is called qualified, to avoid ADL.
@@ -354,7 +378,7 @@ where Python would import it. Module variables are namespace variables.
 
 Python syntax, parsed with `ast`; the only description of the runtime inference and codegen use.
 
-    from _pytocpp import cpp, pure, covariant, not_nullable, subclassable, ref, prop
+    from _pytocpp import cpp, pure, covariant, not_nullable, subclassable, open, ref, prop
 
     pi: float                                     # py::math::pi
     @pure
@@ -383,6 +407,33 @@ Python syntax, parsed with `ast`; the only description of the runtime inference 
   only matches a parameter annotated `Any`, a type variable, or `Iterable[Any]`; put an `Any` overload last.
 * `@pure`: no side effects and does not depend on mutable state beyond its arguments.
 
+### Modules written in Python
+
+`pytocpp/library/<module>.py` is translated together with the program, so its types follow from
+how the program uses it. Parts that need C++ are in a private module, `_argparse`, `_logging` or
+`_files` (`stubs/_x.pyi` and `runtime/pyrt/mod__x.hpp`). Keep attributes reached by name there on
+`@open` classes: `setattr` on an `Any` would make the fields of every class dynamic.
+A class of the program that overrides a method which only Python's version of the library class
+has is refused (`ClassBuilder._known_hooks`).
+
+`pytocpp/c_macros.txt` lists the macros of the C headers; `names.py` renames Python names that
+would clash. `detail::exit_hook` (`main.hpp`) runs when the program ends, for `tempfile`.
+
+### pygame
+
+`stubs/pygame*.pyi` describe it and `runtime/pyrt/mod_pygame*.hpp` do the work with SDL2, SDL2_image,
+SDL2_ttf and SDL2_mixer. `library/pygame/sprite.py` is plain Python; there is no `__init__.py`, because
+the package itself is C++ (`loader.py` allows Python modules inside such a package).
+
+* Generated code defines `PYRT_SDL` before the runtime; `build.uses_sdl` looks for it and
+  `build.sdl_flags` asks `pkg-config`. Programs without pygame never see SDL.
+* `tools/pygame_tables.py` writes the constants, color names and key names from the installed pygame.
+* Pixels must be the same as pygame's. Drawing, rotating, smooth scaling, masks and blend modes are
+  written here for that reason instead of using SDL's versions.
+* The audio thread touches no Python objects: it only posts end events to `events()`.
+* `v += w` changes a vector for everybody who holds it. A stub says so with `__iadd__` and the like;
+  codegen writes the C++ operator, `py::ifloordiv` or, for a `py::Any` on the right, `py::inplace_object`.
+
 ### Decorated methods
 
 `infer/decorators.py` rewrites your own decorators on methods before names are declared: the
@@ -390,6 +441,9 @@ method becomes `m_undecorated`, a module variable `Class_m` holds the decorated 
 new `m` forwards to it. The forwarding method keeps written-out parameters only when the
 decorator cannot notice the difference; otherwise it takes `*args, **kwargs`, so that a
 decorator that prints its arguments prints what Python prints.
+
+A decorator on a class must give the class back (`_Names.gives_back`); it becomes a call statement
+after the class.
 
 ### Stub extensions (agreed after the first drafts; the comments at the top of each .pyi are authoritative)
 
@@ -415,8 +469,15 @@ decorator that prints its arguments prints what Python prints.
   type of the result.
 * `f(*xs)` for a function with a fixed number of parameters: the items become `StarItem` nodes,
   filled from one `py::star_args<Least, Most>(xs, "f")`, which checks how many there are.
+* `@open` on a class (`Namespace`, `SimpleNamespace`, `LogRecord`): objects take any attribute
+  at run time. Reading one that the stub does not declare gives `Any`.
 * `partial(int, base=2)`, for a function of the library, is replaced by `lambda x: int(x, base=2)`
   while names are resolved, if the given values cannot change later.
+* `@settable` with `@prop`: `x.name = value` calls `x->set_name(value)`.
+* `**kwargs: Any` becomes one `py::Dict<py::Str, py::Any>` in front of the `*args` items; `f(**x)` is
+  allowed for such functions only.
+* `from other import *` in a stub gives it the names of another stub, as in `pygame.locals`.
+* A `py::Any` given to a parameter that is a `@ref` class is cast to it, with Python's `TypeError`.
 * The result type of `struct.unpack` is read off the format (`infer/formats.py`).
 * A file in `pytocpp/library/` is a standard module in plain Python. `loader.py` loads it like a
   module of the program, so it needs no header or stub.
@@ -428,3 +489,6 @@ decorator that prints its arguments prints what Python prints.
 under CPython and as compiled C++; stdout, exit code, and the last stderr line must match.
 Header comments: `# flags: --bigint`, `# stdin: text\n`, `# expect-error: regex` (translation must
 fail with it), `# expect-stderr: skip`. Run: `python3 tests/run.py [filter] [-j N]`.
+
+The group `pygame` runs with SDL's "dummy" drivers, so no window opens and nothing is heard. It compares
+with the installed pygame, so another version of SDL or pygame may show differences that are not mistakes here.

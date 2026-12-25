@@ -168,8 +168,8 @@ class PatternParser:
                 if len(args) == 2 and args[1] is ELLIPSIS:
                     return PClass(cls, (args[0],))
                 return PTuple(args) if args else PClass(cls, (ANYTHING,))
-        missing = len(cls.type_params) - len(args)
-        return PClass(cls, tuple(args) + (ANYTHING,) * missing)
+        wanted = len(cls.type_params)                       # `re.Pattern[str]` has one too many
+        return PClass(cls, tuple(args[:wanted]) + (ANYTHING,) * (wanted - len(args)))
 
     def _generic(self, node: ast.Subscript) -> Pattern:
         inner = list(node.slice.elts) if isinstance(node.slice, ast.Tuple) else [node.slice]

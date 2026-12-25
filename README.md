@@ -92,32 +92,86 @@ than Python. `--types` shows where that happens. Common causes:
 `./py2cpp examples/dungeon.py --run`, or let the computer play with
 `./py2cpp examples/dungeon.py --run -- --demo`. Compiling it takes one to two minutes; after that `--run` starts at once.
 
+`examples/minidb/` is a project of 15 files (2,500 lines): a small SQL database with a
+B+ tree, transactions and a file format of its own. Try
+`./py2cpp examples/minidb/main.py --run -- -f examples/minidb/demo.sql`.
+
+`examples/quill/` is a site generator (24 files, 3,500 lines): it turns Markdown files into web
+pages, with its own template language, TOML reader, plugins and a cache. Its templates look up
+attributes by name, so most of it stays dynamic. Try
+`./py2cpp examples/quill/main.py --run -- build examples/quill/site -o /tmp/quill-site`.
+
 ## What works
 
-- **Language:** functions, closures, decorators (on functions and methods), generators, comprehensions, `match`,
+- **Language:** functions, closures, decorators (on functions, methods and classes), generators, comprehensions, `match`,
   exceptions with `finally`, `with`, f-strings, slicing, unpacking, `*args`/`**kwargs`
 - **Classes:** inheritance (also multiple), properties, operator overloading,
   dataclasses, enums (also `class Kind(str, Enum)`), named tuples, abstract classes,
-  iterators, context managers, private `__names`, `functools.singledispatch`
+  iterators, context managers, private `__names`, `functools.singledispatch`, base classes from
+  `collections.abc` (`class Env(Mapping[str, int])` gets `get`, `items`, `in` and so on),
+  `isinstance` with those and with your own `@runtime_checkable` protocols, classes held in
+  variables (`registry[name] = cls`, then `cls.title`, `cls.create()` or `cls(x)`)
 - **Projects** of several modules and packages
 - **Bytes:** `bytes` and `bytearray` with all their methods, `encode` and `decode`,
-  `int.from_bytes` and `to_bytes`, `b"%d"` formatting, `__bytes__` in your own classes
+  `int.from_bytes` and `to_bytes`, `b"%d"` formatting, `__bytes__` in your own classes,
+  `memoryview` (without `cast()`)
 - **Files:** `open()` in every text and binary mode, `with`, reading line by line, `seek`,
   `print(..., file=f)` (`f` can be an object of your own with a `write` method),
   `read_bytes()`, `sys.stdin.buffer` and `sys.stdout.buffer`, `io.StringIO` and `io.BytesIO`.
   Text files are in UTF-8 (with or without a byte order mark), ASCII or Latin-1
-- **Library:** `base64 binascii bisect collections copy csv datetime enum fractions functools
-  hashlib heapq hmac io itertools json math operator os pathlib queue random re statistics
-  string struct sys textwrap threading time` and `concurrent.futures`, each with its commonly
-  used functions, and `html.escape`, `zlib.crc32` and `zlib.adler32`. Seeded `random` gives
-  the same numbers as Python.
+- **Library:** `argparse base64 binascii bisect collections copy csv datetime enum fractions
+  functools hashlib heapq hmac io itertools json logging math operator os pathlib queue random
+  re shutil socket statistics string struct sys tempfile textwrap threading time`,
+  `concurrent.futures` and `urllib.parse`, each with its commonly used functions, and
+  `types.SimpleNamespace`, `html.escape`, `xml.sax.saxutils.escape`, `zlib.crc32` and
+  `zlib.adler32`. Seeded `random` gives the same numbers as
+  Python.
+- **pygame:** what simple 2D games use, nearly always with the same pixels as pygame; see [Games](#games)
+
+## Games
+
+`pygame` programs become C++ programs that use SDL2 directly, without Python or pygame:
+
+```bash
+./py2cpp examples/starfall/main.py --run
+```
+
+`examples/starfall/` is a small space shooter in 6 files, with sprites, masks, rotated pictures and
+sounds made by the program itself. With `-- --demo 2400` it plays by itself, without a window.
+That demo takes about 1.8 s of processor time as C++ and 3.9 s in Python. Games gain less than other
+programs, because most of the work is drawing, and pygame does that in C already.
+
+Compiling pygame programs needs the SDL2 packages. On Debian and Ubuntu:
+
+```bash
+sudo apt install libsdl2-dev libsdl2-image-dev libsdl2-ttf-dev libsdl2-mixer-dev pkg-config
+```
+
+| Part | What is there |
+|---|---|
+| Window and time | `display`, `time` (`Clock`, `wait`, `set_timer`) |
+| Input | `event`, `key`, `mouse` |
+| Pictures | `Surface` with every blend mode, `draw`, `image` (PNG, JPEG, BMP, TGA and others), `transform`, `mask` |
+| Text and sound | `font` (`Font`, `SysFont`), `mixer` (`Sound`, `Channel`), `mixer.music` |
+| Helpers | `Rect`, `Color`, `Vector2`, `Vector3`, `sprite`, `locals` |
+
+Not there: `joystick`, `surfarray`, `sndarray`, `gfxdraw`, `freetype`, `FRect`, `camera`, `midi`, OpenGL,
+`sprite.LayeredDirty` and cursors made from pictures. Differences:
+
+- The program does not print pygame's greeting.
+- `image.tobytes(s, "RGBA")` of a picture without transparency always has alpha 255; some versions of pygame
+  put other numbers there.
+- `image.frombuffer` takes only `bytes`, and `Sound(array=...)` is not supported.
+- `Font(None, size)` uses pygame's own font, `freesansbold.ttf`. If pygame is not installed on the
+  computer where the game runs, put that file next to the program.
+- Pictures and sounds are not built into the program: ship the files with it.
 
 ## Limitations
 
 **Rejected, with file and line number**
 
 - `async`/`await`, `eval`, `exec`, metaclasses, changing classes at run time
-- complex numbers, `memoryview`, and `re` on bytes (decode them to a string first)
+- complex numbers, `memoryview.cast()`, and `re` on bytes (decode them to a string first)
 - `__new__`, `__getattr__`, `__del__`, `__init_subclass__`, descriptors, deleting attributes
 - `vars(x)` and `x.__dict__` where the dictionary is kept or changed instead of read at once, or
   where the order of the attributes is not certain, for example because `__init__` sets one
@@ -126,10 +180,15 @@ than Python. `--types` shows where that happens. Common causes:
 - your own decorators on methods in four cases: together with `@classmethod`; above `@property`
   or `@staticmethod` (below them they work); in a class that is inside a function or another
   class; and when the decorator is itself a class
+- class decorators that return something other than the class they were given
+- `Set`, `Generator` and the views of `collections.abc` as base classes
 - two unrelated parents that set the same field
 - enums with several bases, except `(str, Enum)` and `(int, Enum)`; `auto()` in `(str, Enum)`
 - `id()` of a function or class; attributes of your own on a function (`f.calls = 0`)
-- NumPy, pandas and other compiled libraries, and standard modules not listed above
+- in `argparse`, `Action` classes of your own; in `logging`, `logging.config` and
+  `logging.handlers`. In a class derived from one of these modules, overriding a method that
+  the C++ version does not have
+- NumPy, pandas and other compiled libraries (except [pygame](#games)), and standard modules not listed above
 
 **Behaves differently from Python**
 
@@ -154,7 +213,7 @@ than Python. `--types` shows where that happens. Common causes:
   Python, but the message does not always name the method.
 - `f(*x)` and `[*x]` with something that cannot be looped over raise `TypeError` as in
   Python, but the message is the shorter `'NoneType' object is not iterable`.
-- An error from `os.rename` or `Path.rename` names only the first of the two files.
+- `logging` shows an exception without the lines of the program that led to it.
 - Uncaught exceptions print the final error line, without the list of calls.
 
 **Missing parts:** `re` has no `\N{...}`; `csv` has no dialects, `escapechar`
@@ -174,4 +233,5 @@ dynamic instead of being converted.
 | `docs/DESIGN.md` | how the parts fit together |
 
 `python3 tests/run.py [filter] [-j N]` runs the programs in `tests/cases` with Python
-and as C++ and compares output and exit code. `python3 tests/bench.py` measures speed.
+and as C++ and compares output and exit code. The pygame programs run without a window and are skipped
+where pygame or SDL2 is missing. `python3 tests/bench.py` measures speed.

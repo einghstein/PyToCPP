@@ -1,4 +1,4 @@
-// Python's `datetime` module: naive date, time, datetime and timedelta.
+// Python's `datetime` module: date, time, datetime, timedelta, and timezone (a fixed offset).
 #pragma once
 
 #include "mod_time.hpp"
@@ -9,11 +9,14 @@ class timedelta;
 class date;
 class time;
 class datetime;
+class tzinfo;
+class timezone;
 // `date` and `time` are also method names of datetime; these names are not.
 using DateRef = Ref<date>;
 using TimeRef = Ref<time>;
 using DateTimeRef = Ref<datetime>;
 using DeltaRef = Ref<timedelta>;
+using TzRef = Ref<tzinfo>;
 
 inline const Int MINYEAR = 1;
 inline const Int MAXYEAR = 9999;
@@ -57,6 +60,14 @@ T* as(const Any& x) { return dynamic_cast<T*>(x.object()); }
 
 std::string clock_text(std::int64_t micros, std::string_view timespec);
 std::int64_t clock_micros(const Int& hour, const Int& minute, const Int& second, const Int& microsecond);
+
+// "+01:30", with seconds and microseconds only if there are some
+inline std::string offset_text(std::int64_t micros, std::string_view separator = ":") {
+  const std::int64_t size = micros < 0 ? -micros : micros;
+  std::string text = clock_text(size, size % kSecond ? "microseconds" : size % (60 * kSecond) ? "seconds" : "minutes");
+  if (separator.empty()) std::erase(text, ':');
+  return (micros < 0 ? "-" : "+") + text;
+}
 }  // namespace detail
 
 // ---- timedelta ---------------------------------------------------------------------------
@@ -157,6 +168,56 @@ class timedelta : public Object {
   detail::Wide micros_ = 0;
 };
 
+// ---- tzinfo --------------------------------------------------------------------------------------
+class tzinfo : public Object {
+ public:
+  virtual std::int64_t micros() const = 0;  // to add to UTC
+  virtual Str name() const = 0;
+  DeltaRef utcoffset(const Any&) const { return timedelta::from_micros(micros()); }
+  Str tzname(const Any&) const { return name(); }
+};
+
+class timezone final : public tzinfo {
+ public:
+  explicit timezone(const DeltaRef& offset, const Str& name = None) : micros_(static_cast<std::int64_t>(offset->micros())), name_(name) {
+    if (offset->micros() <= -detail::kDay || offset->micros() >= detail::kDay)
+      throw_error<ValueError>("offset must be a timedelta strictly between -timedelta(hours=24) and timedelta(hours=24), not " +
+                              offset->py_repr().to_std() + ".");
+  }
+  static Ref<timezone> of(std::int64_t micros, const Str& name = None) { return make<timezone>(timedelta::from_micros(micros), name); }
+  static Ref<timezone> utc() {
+    static const Ref<timezone> it = of(0);
+    return it;
+  }
+  static Ref<timezone> min() { return of(-(detail::kDay - 60 * detail::kSecond)); }
+  static Ref<timezone> max() { return of(detail::kDay - 60 * detail::kSecond); }
+
+  std::int64_t micros() const override { return micros_; }
+  Str name() const override { return !is_none(name_) ? name_ : micros_ == 0 ? Str("UTC") : Str("UTC" + detail::offset_text(micros_)); }
+
+  Str py_type_name() override { return "timezone"; }
+  Ref<Object> py_copy(CopyMemo*) override { return Ref<Object>(this); }  // it cannot change
+  std::string_view py_module() override { return "datetime"; }
+  Str py_str() override { return name(); }
+  Str py_repr() override {
+    if (micros_ == 0 && is_none(name_)) return "datetime.timezone.utc";
+    const Str offset = timedelta::from_micros(micros_)->py_repr();
+    return is_none(name_) ? fmt("datetime.timezone({})", offset) : fmt("datetime.timezone({}, {!r})", offset, name_);
+  }
+  Int py_hash() override { return hash(Int(micros_)); }
+  bool py_eq(const Any& other) override { return detail::as<timezone>(other) && detail::as<timezone>(other)->micros_ == micros_; }
+  [[gnu::cold]] Any py_call_method(std::string_view method, const Args& args) override {
+    if (method == "utcoffset") return Any(utcoffset(BoundArgs(method, args, {"dt"}, 1)[0]));
+    if (method == "tzname") return tzname(BoundArgs(method, args, {"dt"}, 1)[0]);
+    return Object::py_call_method(method, args);
+  }
+
+ private:
+  std::int64_t micros_;
+  Str name_;
+};
+inline const Ref<timezone> UTC = timezone::utc();
+
 // ---- date ------------------------------------------------------------------------------------
 class date : public Object {
  public:
@@ -200,6 +261,7 @@ class date : public Object {
   }
 
   virtual std::int64_t micros_of_day() const { return 0; }
+  virtual const tzinfo* zone() const { return nullptr; }
 
   Str py_type_name() override { return "date"; }
   Ref<Object> py_copy(CopyMemo*) override { return Ref<Object>(this); }  // it cannot change
@@ -207,10 +269,14 @@ class date : public Object {
   Str py_repr() override { return fmt("datetime.date({}, {}, {})", year_, month_, day_); }
   Str py_str() override { return date_text(); }
   Str py_format(const Str& spec) override { return truthy(spec) ? strftime(spec) : py_str(); }
-  Int py_hash() override { return hash(Tuple<Int, Int>(toordinal(), micros_of_day())); }
+  Int py_hash() override {
+    const detail::Wide at = position();
+    return hash(Tuple<Int, Int>(static_cast<std::int64_t>(detail::floor_div<detail::Wide>(at, detail::kDay)),
+                                static_cast<std::int64_t>(detail::floor_mod<detail::Wide>(at, detail::kDay))));
+  }
   bool py_eq(const Any& other) override {
     const auto* d = detail::as<date>(other);
-    return d && typeid(*d) == typeid(*this) && position() == d->position();
+    return d && typeid(*d) == typeid(*this) && !zone() == !d->zone() && position() == d->position();
   }
   bool py_lt(const Any& other) override { return compare(other, "<") < 0; }
   bool py_le(const Any& other) override { return compare(other, "<=") <= 0; }
@@ -224,7 +290,7 @@ class date : public Object {
     return Object::py_getattr(name);
   }
   [[gnu::cold]] Any py_call_method(std::string_view name, const Args& args) override {
-    if (name == "isoformat" && args.pos.empty()) return py_str_iso();
+    if (name == "isoformat") return BoundArgs(name, args, {}, 0), isoformat();
     if (name == "strftime") return strftime(BoundArgs("strftime", args, {"format"}, 1).get<Str>(0));
     if (name == "weekday") return weekday();
     if (name == "isoweekday") return isoweekday();
@@ -238,8 +304,11 @@ class date : public Object {
     return Object::py_call_method(name, args);
   }
 
-  // Microseconds since the day before 0001-01-01.
-  detail::Wide position() const { return static_cast<detail::Wide>(detail::ordinal(year_, month_, day_)) * detail::kDay + micros_of_day(); }
+  // Microseconds since the day before 0001-01-01: on the clock, and in UTC if the zone is known.
+  detail::Wide local_position() const {
+    return static_cast<detail::Wide>(detail::ordinal(year_, month_, day_)) * detail::kDay + micros_of_day();
+  }
+  detail::Wide position() const { return local_position() - (zone() ? zone()->micros() : 0); }
 
  protected:
   static Int or_else(const Any& value, int otherwise) { return value.is_none() ? Int(otherwise) : cast<Int>(value); }
@@ -249,13 +318,13 @@ class date : public Object {
                   static_cast<unsigned>(day_) % 100U);
     return text;
   }
-  virtual Str py_str_iso() { return date_text(); }
   int compare(const Any& other, const char* op) const {
     const auto* d = detail::as<date>(other);
     if (!d || typeid(*d) != typeid(*this))
       throw_type_error(std::string("'") + op + "' not supported between instances of 'datetime." +
                        const_cast<date*>(this)->py_type_name().to_std() + "' and '" + (d ? "datetime." : "") +
                        type_name_std(other) + "'");
+    if (!zone() != !d->zone()) throw_type_error("can't compare offset-naive and offset-aware datetimes");
     return position() < d->position() ? -1 : position() > d->position();
   }
 
@@ -271,12 +340,19 @@ class time : public Object {
   explicit time(const Int& hour = 0, const Int& minute = 0, const Int& second = 0, const Int& microsecond = 0)
       : micros_(detail::clock_micros(hour, minute, second, microsecond)) {}
 
+  static TimeRef fromisoformat(const Str& s);
+
   Int hour() const { return micros_ / (3600 * detail::kSecond); }
   Int minute() const { return micros_ / (60 * detail::kSecond) % 60; }
   Int second() const { return micros_ / detail::kSecond % 60; }
   Int microsecond() const { return micros_ % detail::kSecond; }
   std::int64_t micros_of_day() const { return micros_; }
-  Str isoformat() const { return detail::clock_text(micros_, "auto"); }
+  Str isoformat(const Str& timespec = "auto") const { return detail::clock_text(micros_, timespec.view()); }
+  TimeRef replace(const Any& hour = None, const Any& minute = None, const Any& second = None, const Any& microsecond = None) const {
+    const auto part = [](const Any& value, const Int& otherwise) { return value.is_none() ? otherwise : cast<Int>(value); };
+    return make<time>(part(hour, this->hour()), part(minute, this->minute()), part(second, this->second()),
+                      part(microsecond, this->microsecond()));
+  }
   Str strftime(const Str& format) const;
 
   Str py_type_name() override { return "time"; }
@@ -295,6 +371,23 @@ class time : public Object {
   bool py_le(const Any& other) override { return micros_ <= cast<TimeRef>(other)->micros_; }
   bool py_gt(const Any& other) override { return micros_ > cast<TimeRef>(other)->micros_; }
   bool py_ge(const Any& other) override { return micros_ >= cast<TimeRef>(other)->micros_; }
+  Any py_getattr(std::string_view name) override {
+    if (name == "hour") return hour();
+    if (name == "minute") return minute();
+    if (name == "second") return second();
+    if (name == "microsecond") return microsecond();
+    if (name == "tzinfo") return None;
+    return Object::py_getattr(name);
+  }
+  [[gnu::cold]] Any py_call_method(std::string_view name, const Args& args) override {
+    if (name == "isoformat") return isoformat(BoundArgs(name, args, {"timespec"}, 0).get<Str>(0, "auto"));
+    if (name == "strftime") return strftime(BoundArgs(name, args, {"format"}, 1).get<Str>(0));
+    if (name == "replace") {
+      const BoundArgs a(name, args, {"hour", "minute", "second", "microsecond"}, 0);
+      return Any(replace(a[0], a[1], a[2], a[3]));
+    }
+    return Object::py_call_method(name, args);
+  }
 
  private:
   std::int64_t micros_;
@@ -304,25 +397,26 @@ class time : public Object {
 class datetime : public date {
  public:
   datetime(const Int& year, const Int& month, const Int& day, const Int& hour = 0, const Int& minute = 0,
-           const Int& second = 0, const Int& microsecond = 0)
-      : py::datetime::date(year, month, day), micros_(detail::clock_micros(hour, minute, second, microsecond)) {}
+           const Int& second = 0, const Int& microsecond = 0, const TzRef& tzinfo = None)
+      : py::datetime::date(year, month, day), micros_(detail::clock_micros(hour, minute, second, microsecond)), zone_(tzinfo) {}
 
   static DateTimeRef min() { return make<datetime>(1, 1, 1); }
   static DateTimeRef max() { return make<datetime>(9999, 12, 31, 23, 59, 59, 999'999); }
   static DeltaRef resolution() { return timedelta::resolution(); }
-  static DateTimeRef from_position(detail::Wide micros) {
+  static DateTimeRef from_position(detail::Wide micros, const TzRef& zone = None) {
     const DateRef day = fromordinal_date(static_cast<std::int64_t>(detail::floor_div<detail::Wide>(micros, detail::kDay)));
     DateTimeRef d = make<datetime>(day->year(), day->month(), day->day());
     d->micros_ = static_cast<std::int64_t>(detail::floor_mod<detail::Wide>(micros, detail::kDay));
+    d->zone_ = zone;
     return d;
   }
   static DateTimeRef from_tm(const std::tm& t, std::int64_t micros = 0) {
     return make<datetime>(t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, std::min(t.tm_sec, 59), micros);
   }
-  static DateTimeRef now() { return from_clock(false); }
+  static DateTimeRef now(const TzRef& tz = None) { return is_none(tz) ? from_clock(false) : from_clock(true)->from_utc(tz); }
   static DateTimeRef today() { return now(); }
   static DateTimeRef utcnow() { return from_clock(true); }
-  static DateTimeRef fromtimestamp(double timestamp) {
+  static DateTimeRef fromtimestamp(double timestamp, const TzRef& tz = None) {
     double whole = std::floor(timestamp);
     auto micros = static_cast<std::int64_t>(std::nearbyint((timestamp - whole) * 1e6));
     if (micros == detail::kSecond) {
@@ -331,6 +425,7 @@ class datetime : public date {
     }
     const auto t = static_cast<std::time_t>(whole);
     std::tm fields{};
+    if (!is_none(tz)) return ::gmtime_r(&t, &fields), from_tm(fields, micros)->from_utc(tz);
     ::localtime_r(&t, &fields);
     return from_tm(fields, micros);
   }
@@ -340,8 +435,8 @@ class datetime : public date {
   }
   static DateTimeRef fromisoformat(const Str& s);
   static DateTimeRef strptime(const Str& s, const Str& format);
-  static DateTimeRef combine(const DateRef& day, const TimeRef& clock) {
-    return make<datetime>(day->year(), day->month(), day->day(), clock->hour(), clock->minute(), clock->second(), clock->microsecond());
+  static DateTimeRef combine(const DateRef& day, const TimeRef& clock, const TzRef& tz = None) {
+    return make<datetime>(day->year(), day->month(), day->day(), clock->hour(), clock->minute(), clock->second(), clock->microsecond(), tz);
   }
 
   Int hour() const { return micros_ / (3600 * detail::kSecond); }
@@ -352,14 +447,27 @@ class datetime : public date {
   DateRef date() const { return make<py::datetime::date>(year_, month_, day_); }
   TimeRef time() const { return make<py::datetime::time>(hour(), minute(), second(), microsecond()); }
   double timestamp() const;
+  TzRef tzinfo() const { return zone_; }
+  const py::datetime::tzinfo* zone() const override { return zone_.get(); }
+  DeltaRef utcoffset() const { return is_none(zone_) ? DeltaRef(None) : timedelta::from_micros(zone_->micros()); }
+  Str tzname() const { return is_none(zone_) ? Str(None) : zone_->name(); }
+  // The same moment on the clocks of another zone; a naive time is one of the computer's zone.
+  DateTimeRef astimezone(const TzRef& tz = None) const {
+    const detail::Wide utc = is_none(zone_) ? position() - system_zone(moment())->micros() : position();
+    const TzRef zone = is_none(tz) ? TzRef(system_zone(moment())) : tz;
+    return from_position(utc + zone->micros(), zone);
+  }
   DateTimeRef replace(const Any& year = None, const Any& month = None, const Any& day = None, const Any& hour = None,
-                      const Any& minute = None, const Any& second = None, const Any& microsecond = None) const {
+                      const Any& minute = None, const Any& second = None, const Any& microsecond = None,
+                      const Any& tzinfo = false) const {  // false: as it is
     const auto part = [](const Any& value, const Int& otherwise) { return value.is_none() ? otherwise : cast<Int>(value); };
     return make<datetime>(or_else(year, year_), or_else(month, month_), or_else(day, day_), part(hour, this->hour()),
-                          part(minute, this->minute()), part(second, this->second()), part(microsecond, this->microsecond()));
+                          part(minute, this->minute()), part(second, this->second()), part(microsecond, this->microsecond()),
+                          tzinfo.is_bool() ? zone_ : cast<TzRef>(tzinfo));
   }
   Str isoformat(const Str& sep = "T", const Str& timespec = "auto") const {
-    return date_text() + sep.to_std() + detail::clock_text(micros_, timespec.view());
+    return date_text() + sep.to_std() + detail::clock_text(micros_, timespec.view()) +
+           (is_none(zone_) ? "" : detail::offset_text(zone_->micros()));
   }
 
   Str py_type_name() override { return "datetime"; }
@@ -368,6 +476,7 @@ class datetime : public date {
     std::string text = fmt("datetime.datetime({}, {}, {}, {}, {}", year_, month_, day_, hour(), minute()).to_std();
     if (second() != 0 || microsecond() != 0) text += ", " + str(second()).to_std();
     if (microsecond() != 0) text += ", " + str(microsecond()).to_std();
+    if (!is_none(zone_)) text += ", tzinfo=" + repr(zone_).to_std();
     return text + ")";
   }
   Any py_getattr(std::string_view name) override {
@@ -375,13 +484,23 @@ class datetime : public date {
     if (name == "minute") return minute();
     if (name == "second") return second();
     if (name == "microsecond") return microsecond();
+    if (name == "tzinfo") return Any(zone_);
     return py::datetime::date::py_getattr(name);
   }
   [[gnu::cold]] Any py_call_method(std::string_view name, const Args& args) override {
-    if (name == "timestamp" && args.pos.empty()) return timestamp();
+    if (name == "timestamp") return BoundArgs(name, args, {}, 0), timestamp();
+    if (name == "date") return BoundArgs(name, args, {}, 0), Any(date());
+    if (name == "time") return BoundArgs(name, args, {}, 0), Any(time());
+    if (name == "utcoffset") return BoundArgs(name, args, {}, 0), Any(utcoffset());
+    if (name == "tzname") return BoundArgs(name, args, {}, 0), Any(tzname());
+    if (name == "astimezone") return Any(astimezone(BoundArgs(name, args, {"tz"}, 0).get<TzRef>(0, None)));
+    if (name == "isoformat") {
+      const BoundArgs a(name, args, {"sep", "timespec"}, 0);
+      return isoformat(a.get<Str>(0, "T"), a.get<Str>(1, "auto"));
+    }
     if (name == "replace") {
-      const BoundArgs a(name, args, {"year", "month", "day", "hour", "minute", "second", "microsecond"}, 0);
-      return Any(replace(a[0], a[1], a[2], a[3], a[4], a[5], a[6]));
+      const BoundArgs a(name, args, {"year", "month", "day", "hour", "minute", "second", "microsecond", "tzinfo"}, 0);
+      return Any(replace(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a.get<Any>(7, false)));
     }
     return py::datetime::date::py_call_method(name, args);
   }
@@ -399,9 +518,12 @@ class datetime : public date {
     else ::localtime_r(&t.tv_sec, &fields);
     return from_tm(fields, t.tv_nsec / 1000);
   }
-  Str py_str_iso() override { return isoformat(); }
+  DateTimeRef from_utc(const TzRef& zone) const { return from_position(local_position() + zone->micros(), zone); }
+  std::time_t moment() const;                             // seconds since 1970
+  static Ref<timezone> system_zone(std::time_t moment);  // the computer's zone
 
   std::int64_t micros_ = 0;
+  TzRef zone_;
 };
 
 // ---- Arithmetic -------------------------------------------------------------------------------------
@@ -458,24 +580,25 @@ inline DateRef shift(const date& d, detail::Wide micros) {
   return date::fromordinal(ordinal);
 }
 inline DateRef operator+(const DateRef& d, const DeltaRef& t) {
-  if (auto* moment = dynamic_cast<datetime*>(d.get())) return datetime::from_position(moment->position() + t->micros());
+  if (auto* moment = dynamic_cast<datetime*>(d.get())) return datetime::from_position(moment->local_position() + t->micros(), moment->tzinfo());
   return shift(*d, t->micros());
 }
 inline DateRef operator+(const DeltaRef& t, const DateRef& d) { return d + t; }
 inline DateRef operator-(const DateRef& d, const DeltaRef& t) {
-  if (auto* moment = dynamic_cast<datetime*>(d.get())) return datetime::from_position(moment->position() - t->micros());
+  if (auto* moment = dynamic_cast<datetime*>(d.get())) return datetime::from_position(moment->local_position() - t->micros(), moment->tzinfo());
   return shift(*d, -(detail::floor_div<detail::Wide>(t->micros(), detail::kDay) * detail::kDay));
 }
 inline DeltaRef operator-(const DateRef& a, const DateRef& b) {
   const date &x = *a, &y = *b;
   if (typeid(x) != typeid(y))
     throw_type_error("unsupported operand type(s) for -: 'datetime." + type_name(a).to_std() + "' and 'datetime." + type_name(b).to_std() + "'");
-  return timedelta::from_micros(a->position() - b->position());
+  if (!x.zone() != !y.zone()) throw_type_error("can't subtract offset-naive and offset-aware datetimes");
+  return timedelta::from_micros(x.position() - y.position());
 }
-inline DateTimeRef operator+(const DateTimeRef& d, const DeltaRef& t) { return datetime::from_position(d->position() + t->micros()); }
+inline DateTimeRef operator+(const DateTimeRef& d, const DeltaRef& t) { return datetime::from_position(d->local_position() + t->micros(), d->tzinfo()); }
 inline DateTimeRef operator+(const DeltaRef& t, const DateTimeRef& d) { return d + t; }
-inline DateTimeRef operator-(const DateTimeRef& d, const DeltaRef& t) { return datetime::from_position(d->position() - t->micros()); }
-inline DeltaRef operator-(const DateTimeRef& a, const DateTimeRef& b) { return timedelta::from_micros(a->position() - b->position()); }
+inline DateTimeRef operator-(const DateTimeRef& d, const DeltaRef& t) { return datetime::from_position(d->local_position() - t->micros(), d->tzinfo()); }
+inline DeltaRef operator-(const DateTimeRef& a, const DateTimeRef& b) { return DateRef(a) - DateRef(b); }
 
 inline bool timedelta::py_binop(BinOp op, const Any& other, bool reflected, Any& result) {
   const DeltaRef me = self(this);
@@ -550,8 +673,8 @@ inline std::tm to_tm(int year, int month, int day, std::int64_t micros) {
   t.tm_isdst = -1;
   return t;
 }
-// %f, and the empty %z and %Z of naive values, are Python's own.
-inline Str format_tm(const std::tm& t, std::int64_t micros, const Str& format) {
+// %f, %z, %:z and %Z are Python's own; the last three are empty for naive values.
+inline Str format_tm(const std::tm& t, std::int64_t micros, const Str& format, const tzinfo* zone = nullptr) {
   std::string c_format;
   const std::string_view f = format.view();
   for (std::size_t i = 0; i < f.size(); ++i) {
@@ -560,7 +683,14 @@ inline Str format_tm(const std::tm& t, std::int64_t micros, const Str& format) {
       continue;
     }
     const char code = f[++i];
-    if (code == 'f') c_format += clock_text(micros, "microseconds").substr(9);
+    if (code == ':' && f.substr(i + 1).starts_with('z')) {
+      if (zone) c_format += offset_text(zone->micros());
+      ++i;
+    } else if (code == 'z' && zone) {
+      c_format += offset_text(zone->micros(), "");
+    } else if (code == 'Z' && zone) {
+      for (const char c : zone->name().to_std()) c_format += c == '%' ? "%%" : std::string(1, c);
+    } else if (code == 'f') c_format += clock_text(micros, "microseconds").substr(9);
     else if (code != 'z' && code != 'Z') (c_format += '%') += code;
   }
   return py::time::detail::strftime(c_format.c_str(), t);
@@ -574,6 +704,7 @@ class Scanner {
  public:
   explicit Scanner(std::string_view text) : text_(text) {}
   bool done() const { return at_ == text_.size(); }
+  void advance(std::size_t n) { at_ += n; }
   std::string_view rest() const { return text_.substr(at_); }
   bool skip(char c) { return at_ < text_.size() && text_[at_] == c && ++at_; }
   bool skip_spaces() {
@@ -618,7 +749,34 @@ class Scanner {
 
 struct Fields {
   int year = 1900, month = 1, day = 1, hour = 0, minute = 0, second = 0, micros = 0, yday = 0, pm = -1;
+  std::optional<std::int64_t> offset = std::nullopt;
+  std::string zone = "";
+  TzRef tz() const { return offset ? TzRef(timezone::of(*offset, zone.empty() ? Str(None) : Str(zone))) : TzRef(None); }
 };
+inline bool scan_offset(Scanner& in, std::optional<std::int64_t>& offset) {  // %z
+  const std::string_view text = in.rest();
+  if (in.skip('Z')) return offset = 0, true;
+  const bool negative = in.skip('-');
+  int hours = 0, minutes = 0, seconds = 0, micros = 0;
+  if ((!negative && !in.skip('+')) || !in.number(2, 2, hours)) return false;
+  const bool colon = in.skip(':');
+  if (!in.number(2, 2, minutes) || minutes > 59) return false;
+  Scanner more = in;
+  const bool second_colon = more.skip(':');
+  if (more.number(2, 2, seconds) && seconds < 60) {
+    if (colon && !second_colon)
+      throw_error<ValueError>("Inconsistent use of : in " + std::string(text.substr(0, text.size() - more.rest().size())));
+    if (!colon && second_colon)
+      throw_error<ValueError>("invalid literal for int() with base 10: ':" + std::string(1, static_cast<char>('0' + seconds / 10)) + "'");
+    in = more;
+    if (more.skip('.') && more.fraction(micros)) in = more;
+  } else {
+    seconds = 0;
+  }
+  const std::int64_t size = ((hours * 60LL + minutes) * 60 + seconds) * kSecond + micros;
+  offset = negative ? -size : size;
+  return true;
+}
 inline bool scan(Scanner& in, std::string_view format, Fields& f) {
   int ignored = 0;
   for (std::size_t i = 0; i < format.size(); ++i) {
@@ -658,6 +816,21 @@ inline bool scan(Scanner& in, std::string_view format, Fields& f) {
         ok = in.name(kHalves, false, f.pm);
         break;
       }
+      case 'z': ok = scan_offset(in, f.offset); break;
+      case 'Z': {
+        ::tzset();
+        std::vector<std::string> names = {"utc", "gmt", ::tzname[0], ::tzname[1]};
+        std::ranges::sort(names, std::greater<>(), &std::string::size);
+        for (const std::string& name : names) {
+          const std::string_view given = in.rest().substr(0, name.size());
+          ok = !name.empty() && std::ranges::equal(name, given, [](unsigned char a, unsigned char b) { return std::tolower(a) == std::tolower(b); });
+          if (!ok) continue;
+          f.zone = given;
+          in.advance(name.size());
+          break;
+        }
+        break;
+      }
       case '%': ok = in.skip('%'); break;
       default: throw_error<ValueError>(std::string("'") + code + "' is a bad directive in format '" + std::string(format) + "'");
     }
@@ -669,37 +842,166 @@ inline bool scan(Scanner& in, std::string_view format, Fields& f) {
 }  // namespace detail
 
 inline Str date::strftime(const Str& format) const {
-  return detail::format_tm(detail::to_tm(year_, month_, day_, micros_of_day()), micros_of_day(), format);
+  return detail::format_tm(detail::to_tm(year_, month_, day_, micros_of_day()), micros_of_day(), format, zone());
 }
 inline Str time::strftime(const Str& format) const { return detail::format_tm(detail::to_tm(1900, 1, 1, micros_), micros_, format); }
-inline double datetime::timestamp() const {
+inline std::time_t datetime::moment() const {
+  if (zone_) return static_cast<std::time_t>(detail::floor_div<detail::Wide>(position() - detail::Wide(detail::kEpochOrdinal) * detail::kDay, detail::kSecond));
   std::tm t = detail::to_tm(year_, month_, day_, micros_);
-  return static_cast<double>(std::mktime(&t)) + static_cast<double>(micros_ % detail::kSecond) / 1e6;
+  return std::mktime(&t);
+}
+inline Ref<timezone> datetime::system_zone(std::time_t at) {
+  std::tm fields{};
+  ::localtime_r(&at, &fields);
+  return timezone::of(fields.tm_gmtoff * detail::kSecond, Str(static_cast<const char*>(fields.tm_zone)));
+}
+inline double datetime::timestamp() const {
+  if (zone_) return static_cast<double>(position() - detail::Wide(detail::kEpochOrdinal) * detail::kDay) / 1e6;
+  return static_cast<double>(moment()) + static_cast<double>(micros_ % detail::kSecond) / 1e6;
 }
 inline DateRef date::today() { return datetime::now()->date(); }
 inline DateRef date::fromtimestamp(double timestamp) { return datetime::fromtimestamp(timestamp)->date(); }
 
+// The formats of ISO 8601 that Python 3.13 reads.
+namespace detail {
+struct IsoText {
+  std::string_view text;
+  std::size_t at = 0;
+  bool ok = true;
+
+  char peek(std::size_t ahead = 0) const { return at + ahead < text.size() ? text[at + ahead] : '\0'; }
+  static bool digit(char c) { return c >= '0' && c <= '9'; }
+  int number(std::size_t digits) {
+    int value = 0;
+    for (std::size_t i = 0; i < digits; ++i, ++at) {
+      if (!digit(peek())) return ok = false, 0;
+      value = value * 10 + (peek() - '0');
+    }
+    return value;
+  }
+  bool skip(char c) { return peek() == c && c != '\0' && ++at; }
+  bool done() const { return at == text.size(); }
+
+  // YYYY-MM-DD, YYYYMMDD, YYYY-Www[-D] or YYYYWww[D]; maybe a day that does not exist.
+  // Like CPython it does not look at what follows.
+  std::array<int, 3> date() {
+    const int year = number(4);
+    const bool dashes = skip('-');
+    if (skip('W')) {
+      const int week = number(2);
+      int day = 1;
+      if (!done()) {
+        ok = ok && skip('-') == dashes;
+        day = number(1);
+      }
+      if (!ok || year < 1 || week < 1 || week > 53 || day < 1 || day > 7) return fail();
+      const std::int64_t first = ordinal(year, 1, 1), monday = first - (first + 6) % 7 + ((first + 6) % 7 > 3 ? 7 : 0);
+      const DateRef found = py::datetime::date::fromordinal(monday + (week - 1) * 7 + day - 1);
+      if (week == 53 && found->isocalendar().at<1>() != 53) return fail();
+      return {static_cast<int>(found->year().to_i64()), static_cast<int>(found->month().to_i64()), static_cast<int>(found->day().to_i64())};
+    }
+    const int month = number(2);
+    ok = ok && skip('-') == dashes;
+    const int day = number(2);
+    if (!ok) return fail();
+    return {year, month, day};
+  }
+  // HH[:MM[:SS[.ffffff]]] or HH[MM[SS[.ffffff]]], up to `end`.  Exactly as CPython's
+  // parse_hh_mm_ss_ff: a separator before a zone may stand there without its number.
+  // ok: well-formed.  Gives whether something is left over.
+  bool clock(std::size_t end, std::array<int, 4>& parts) {
+    bool colons = true;
+    for (std::size_t i = 0; i < 3; ++i) {
+      parts[i] = number(2);
+      if (!ok) return false;
+      const char c = peek();
+      ++at;
+      if (i == 0) colons = c == ':';
+      if (at >= end) return c != '\0';
+      if (colons && c == ':') {
+        if (i == 2) return ok = false;
+      } else if (c == '.' || c == ',') {
+        break;
+      } else if (!colons) {
+        --at;
+      } else {
+        return ok = false;
+      }
+    }
+    const std::size_t digits = std::min<std::size_t>(end - at, 6);
+    parts[3] = number(digits);
+    for (std::size_t i = digits; i < 6; ++i) parts[3] *= 10;
+    while (digit(peek())) ++at;
+    return !done() && text[at] != '\0';
+  }
+
+ private:
+  std::array<int, 3> fail() { return ok = false, std::array<int, 3>{}; }
+};
+
+// Where the date ends in the text of a datetime.
+inline std::size_t date_length(std::string_view s) {
+  const auto digit = [&](std::size_t i) { return i < s.size() && IsoText::digit(s[i]); };
+  if (s.size() == 7) return 7;
+  if (s[4] == '-') {
+    if (s[5] != 'W') return 10;
+    if (s.size() > 8 && s[8] == '-') return s.size() == 9 ? 0 : s.size() > 10 && digit(10) ? 8 : 10;
+    return 8;
+  }
+  if (s[4] != 'W') return 8;
+  std::size_t i = 7;
+  while (digit(i)) ++i;
+  return i < 9 ? i : i % 2 == 0 ? 7 : 8;
+}
+
+// A clock with a zone; false if the text is not one.
+inline bool iso_clock(std::string_view text, std::array<int, 4>& parts, TzRef& tz) {
+  std::size_t sign = 0;
+  while (sign < text.size() && text[sign] != '+' && text[sign] != '-' && text[sign] != 'Z') ++sign;
+  IsoText in{text};
+  const bool more = in.clock(sign, parts);
+  if (!in.ok) return false;
+  if (sign == text.size()) return !more;
+  if (text[sign] == 'Z') return tz = timezone::utc(), sign + 1 == text.size();
+  std::array<int, 4> offset{};
+  in = IsoText{text, sign + 1};
+  if (in.clock(text.size(), offset) || !in.ok) return false;
+  const std::int64_t seconds = (offset[0] * 60LL + offset[1]) * 60 + offset[2], size = seconds * kSecond + offset[3];
+  tz = seconds == 0 ? timezone::utc() : timezone::of(text[sign] == '-' ? -size : size);  // CPython forgets the fraction
+  return true;
+}
+}  // namespace detail
+
 inline DateRef date::fromisoformat(const Str& s) {
-  detail::Scanner in(s.view());
-  detail::Fields f;
-  if (!detail::scan(in, "%Y-%m-%d", f) || !in.done() || s.size() != 10)
-    throw_error<ValueError>("Invalid isoformat string: " + repr(s).to_std());
-  return make<date>(f.year, f.month, f.day);
+  detail::IsoText in{s.view()};
+  const std::size_t n = in.text.size();
+  const auto day = in.date();
+  if (!in.ok || (n != 7 && n != 8 && n != 10)) throw_error<ValueError>("Invalid isoformat string: " + repr(s).to_std());
+  return make<date>(day[0], day[1], day[2]);
 }
 inline DateTimeRef datetime::fromisoformat(const Str& s) {
-  detail::Scanner in(s.view());
-  detail::Fields f;
-  const auto two = [&](int& value) { return in.number(2, 2, value); };
-  bool ok = in.number(4, 4, f.year) && in.skip('-') && two(f.month) && in.skip('-') && two(f.day);
-  if (ok && !in.done()) {  // any one character, then HH[:MM[:SS[.ffffff]]]
-    const char separator = in.rest()[0];
-    ok = in.skip(separator) && two(f.hour);
-    if (ok && in.skip(':')) ok = two(f.minute);
-    if (ok && in.skip(':')) ok = two(f.second);
-    if (ok && in.skip('.')) ok = in.fraction(f.micros);
-  }
-  if (!ok || !in.done()) throw_error<ValueError>("Invalid isoformat string: " + repr(s).to_std());
-  return make<datetime>(f.year, f.month, f.day, f.hour, f.minute, f.second, f.micros);
+  const std::string_view text = s.view();
+  const auto fail = [&] { throw_error<ValueError>("Invalid isoformat string: " + repr(s).to_std()); };
+  const std::size_t end = text.size() < 7 ? 0 : std::min(detail::date_length(text), text.size());
+  detail::IsoText in{text.substr(0, end)};
+  const auto day = in.date();
+  if (!in.ok || end == 0) fail();
+  std::size_t at = end;  // one character, whatever it is, separates the date from the time
+  if (at < text.size()) ++at;
+  while (at < text.size() && (static_cast<unsigned char>(text[at]) & 0xC0U) == 0x80U) ++at;
+  std::array<int, 4> clock{};
+  TzRef tz = None;
+  if (end < text.size() && !detail::iso_clock(text.substr(at), clock, tz)) fail();
+  return make<datetime>(day[0], day[1], day[2], clock[0], clock[1], clock[2], clock[3], tz);
+}
+inline TimeRef time::fromisoformat(const Str& s) {
+  std::string_view text = s.view();
+  if (text.starts_with('T')) text.remove_prefix(1);
+  std::array<int, 4> clock{};
+  TzRef tz = None;
+  if (!detail::iso_clock(text, clock, tz)) throw_error<ValueError>("Invalid isoformat string: " + repr(s).to_std());
+  if (tz) throw_error<NotImplementedError>("a time with a time zone is not supported: " + repr(s).to_std());
+  return make<time>(clock[0], clock[1], clock[2], clock[3]);
 }
 inline DateTimeRef datetime::strptime(const Str& s, const Str& format) {
   detail::Scanner in(s.view());
@@ -709,9 +1011,9 @@ inline DateTimeRef datetime::strptime(const Str& s, const Str& format) {
   if (!in.done()) throw_error<ValueError>("unconverted data remains: " + std::string(in.rest()));
   if (f.yday > 0) {
     const DateRef day = py::datetime::date::fromordinal(detail::ordinal(f.year, 1, 1) + f.yday - 1);
-    return make<datetime>(f.year, day->month(), day->day(), f.hour, f.minute, f.second, f.micros);
+    return make<datetime>(f.year, day->month(), day->day(), f.hour, f.minute, f.second, f.micros, f.tz());
   }
-  return make<datetime>(f.year, f.month, f.day, f.hour, f.minute, f.second, f.micros);
+  return make<datetime>(f.year, f.month, f.day, f.hour, f.minute, f.second, f.micros, f.tz());
 }
 
 }  // namespace py::datetime

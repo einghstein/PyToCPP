@@ -95,6 +95,21 @@ inline bool isdir(const FsPath& path) {
   const auto s = status(path);
   return s && S_ISDIR(s->st_mode);
 }
+inline bool islink(const FsPath& path) {
+  struct stat s{};
+  return ::lstat(os::detail::c_path(path).c_str(), &s) == 0 && S_ISLNK(s.st_mode);
+}
+inline bool lexists(const FsPath& path) {
+  struct stat s{};
+  return ::lstat(os::detail::c_path(path).c_str(), &s) == 0;
+}
+inline bool samefile(const FsPath& a, const FsPath& b) {
+  const auto x = status(a);
+  if (!x) os::detail::fail(a);
+  const auto y = status(b);
+  if (!y) os::detail::fail(b);
+  return x->st_ino == y->st_ino && x->st_dev == y->st_dev;
+}
 inline Int getsize(const FsPath& path) {
   const auto s = status(path);
   if (!s) os::detail::fail(path);
@@ -162,7 +177,9 @@ inline void remove(const FsPath& path) { detail::check(::unlink(detail::c_path(p
 inline void unlink(const FsPath& path) { remove(path); }
 inline void rmdir(const FsPath& path) { detail::check(::rmdir(detail::c_path(path).c_str()), path); }
 inline void rename(const FsPath& from, const FsPath& to) {
-  detail::check(::rename(detail::c_path(from).c_str(), detail::c_path(to).c_str()), from);
+  if (::rename(detail::c_path(from).c_str(), detail::c_path(to).c_str()) == 0) return;
+  const Int code = errno;
+  raise(make_os_error(code, Str(static_cast<const char*>(std::strerror(errno))), Str(from), None, Str(to)));
 }
 inline void replace(const FsPath& from, const FsPath& to) { rename(from, to); }
 inline Int cpu_count() { return Int(std::max(1U, std::thread::hardware_concurrency())); }
@@ -175,6 +192,27 @@ inline Bytes urandom(const Int& size) {
   return Bytes(std::move(bytes));
 }
 [[noreturn]] inline void _exit(const Int& status) { ::_exit(static_cast<int>(status.to_i64())); }
+
+// A folder that cannot be read is left out, as with onerror=None.
+inline Iter<Tuple<Str, List<Str>, List<Str>>> walk(const FsPath path, bool topdown = true, NoneType = {}, bool followlinks = false) {
+  const Str top = path;
+  List<Str> names = List<Str>::make(), dirs = List<Str>::make(), files = List<Str>::make();
+  try {
+    names = listdir(top);
+  } catch (const Raised& e) {
+    if (!e.is<OSError>()) throw;
+    co_return;
+  }
+  for (const Str& name : names) (os_path::isdir(os_path::join(top, name)) ? dirs : files).append(name);
+  if (topdown) co_yield Tuple<Str, List<Str>, List<Str>>{top, dirs, files};
+  for (const Str& name : dirs) {
+    const Str inside = os_path::join(top, name);
+    if (!followlinks && os_path::islink(inside)) continue;
+    auto deeper = walk(inside, topdown, None, followlinks);
+    for (const auto& found : deeper) co_yield found;
+  }
+  if (!topdown) co_yield Tuple<Str, List<Str>, List<Str>>{top, dirs, files};
+}
 
 inline Str fspath(const FsPath& path) { return detail::c_path(path), Str(path); }
 

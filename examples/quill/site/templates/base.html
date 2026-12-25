@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="{{ config.language }}">
+{#- everything is based on this -#}
+<head>
+  <meta charset="utf-8">
+  <title>{% block title %}{{ title }} | {{ config.title }}{% endblock %}</title>
+  <style>:root { --main: {{ config.params.colours.main }}; }</style>
+  {%- block head %}{% endblock %}
+</head>
+<body>
+<nav>
+{%- for item in config.menu %}
+  <a href="{{ url(item.url) }}"{% if loop.first %} class="first"{% elif loop.last %} class="last"{% endif %}>{{ loop.index }}. {{ item.title }}</a>
+{%- endfor %}
+</nav>
+<main>
+{% block content %}{% endblock %}
+</main>
+{% block footer %}{% include "footer.html" %}{% endblock %}
+</body>
+</html>

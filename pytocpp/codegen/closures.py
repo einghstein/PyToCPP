@@ -428,7 +428,32 @@ class ClosureMixin(EmitterBase):
                     captures = f"[{memo}]" if captures == "[]" else f"{captures[:-1]}, {memo}]"
         arrow = "" if ret == "void" and not recursive else f" -> {ret}"
         code = join_code(f"{captures}({', '.join(params)}){arrow} {{", lines, "}")
+        if self.needs_identity(func):
+            code = f"py::identified({code})"
         return f"py::recursive({code})" if recursive else code
+
+    def needs_identity(self, func: FuncInfo) -> bool:
+        """Can the program see that two values are the same nested function?  Not if there is only one."""
+        if func.kind != "nested" or func.decorated_as is not None or func in self.forward:
+            return False
+        known = getattr(func, "several", None)
+        if known is None:
+            known = func.several = self._mentioned_twice(func)    # type: ignore[attr-defined]
+        return known
+
+    def _mentioned_twice(self, func: FuncInfo) -> bool:
+        around = func.parent.node if func.parent is not None else func.module.tree
+        called = {id(n.func) for n in ast.walk(around) if isinstance(n, ast.Call)}
+        mentions = [n for n in ast.walk(around) if isinstance(n, ast.Name)
+                    and getattr(n, "sym", None) is func and id(n) not in called]
+        if not mentions:
+            return False
+        repeats = [n for n in ast.walk(around) if n is not around and isinstance(
+            n, (ast.For, ast.While, ast.FunctionDef, ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp,
+                ast.GeneratorExp))]
+        return len(mentions) > 1 or any(
+            any(m is mentions[0] for m in ast.walk(r)) and not any(m is func.node for m in ast.walk(r) if m is not r)
+            for r in repeats)
 
     def _nested_generator(self, func: FuncInfo, outer) -> list[str]:
         """The body of a nested generator: a coroutine that owns its captures."""

@@ -516,4 +516,44 @@ struct CastTraits<Str, Ref<T>> {
   static Str cast(const Ref<T>& x) { return x ? py::cast<Str>(x->value) : Str(); }
 };
 
+namespace detail {
+// An enum class used as a value: Color(1), Color["RED"], Color.RED, for c in Color, len(Color).
+template <class C>
+class EnumType final : public FuncBase {
+ public:
+  explicit EnumType(FuncMeta m) { meta = std::make_shared<const FuncMeta>(std::move(m)); }
+  Str py_type_name() override { return "EnumType"; }
+  Str py_repr() override {
+    return std::string(std::derived_from<C, Flag> ? "<flag '" : "<enum '") + name().to_std() + "'>";
+  }
+  Any py_call(const Args& args) override {
+    static const FuncMeta kCall{.name = "EnumType.__call__", .params = {"value"}};
+    return call_bound<Any(Any)>(kCall, [](const Any& value) { return Any(C::py_from_value(value)); }, args);
+  }
+  Int py_len() override { return len(C::py_members()); }
+  Iter<Any> py_iter() override { return iter(List<Any>::make(C::py_members())); }
+  bool py_contains(const Any& item) override { return C::py_contains_value(item); }
+  Any py_getitem(const Any& key) override {
+    if (!key.is_str()) throw_key_error(key);
+    return C::py_from_name(key.as_str());
+  }
+  Any py_getattr(std::string_view attribute) override {
+    if (attribute == "__members__") return C::py_members_by_name();
+    for (const auto& [known, member] : C::py_members_by_name().items())
+      if (known.view() == attribute) return member;
+    if (!FuncBase::py_hasattr(attribute))
+      throw_error<AttributeError>("type object '" + name().to_std() + "' has no attribute '" + std::string(attribute) + "'");
+    return FuncBase::py_getattr(attribute);
+  }
+  bool py_hasattr(std::string_view attribute) override {
+    return attribute == "__members__" || C::py_members_by_name().contains(Str(attribute)) || FuncBase::py_hasattr(attribute);
+  }
+};
+}  // namespace detail
+template <class C>
+Any enum_type(FuncMeta meta) {
+  static const Any type(static_cast<Object*>(new detail::EnumType<C>(std::move(meta))));
+  return type;
+}
+
 }  // namespace py

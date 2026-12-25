@@ -16,6 +16,8 @@ from .effects import Effects, NONE_
 from .support import NAMESPACE
 from .writer import Ex, Writer, join_code
 
+_KEEP = "py::keep("                         # see BaseMixin.kept()
+
 
 @dataclass
 class Frame:
@@ -100,11 +102,17 @@ class EmitterBase:
         return Ex(name, slot(ex.ty))
 
     def operands(self, parts: list[tuple[Optional[ast.AST], Callable[[], Ex]]],
-                 ordered: bool = False) -> list[Ex]:
+                 ordered: bool = False, receiver: bool = False,
+                 lent: bool = False, inside: Effects = NONE_) -> list[Ex]:
         """Emit operands so that they are evaluated left to right.
 
         ``ordered`` says that C++ keeps the order by itself (braces, receiver before
         arguments); then only operands hoisted by later ones need a temporary.
+        ``receiver`` says so of the first one only, `x` in `x.f(...)`, `x->f(...)` and
+        `x[...]`: C++ finds the variable first but looks into it last, so it is also
+        kept when a later operand could replace it. ``lent``: C++ evaluates in order,
+        but only gets references, which are read at the end (`(self.x, self.change())`).
+        ``inside`` is what the called function does while it still has such references.
         """
         done: list[tuple[Effects, Ex, list[str]]] = []
         for node, emit in parts:
@@ -112,13 +120,39 @@ class EmitterBase:
                 ex = emit()
             done.append((self.gen.effects.of(node) if node is not None else NONE_,
                          ex, buffer.lines))
+        first = [bool(lines) for _, _, lines in done]         # evaluated before the expression
+        saved = [False] * len(done)
+        for i in range(len(done) - 1, -1, -1):
+            effects, ex, _ = done[i]
+            node, target = parts[i][0], receiver and i == 0
+            early = any(effects.conflicts(done[k][0]) and (first[k] or not (ordered or target))
+                        for k in range(i + 1, len(done)))
+            if (target or lent) and not early and node is not None:
+                place = self.gen.effects.lent(node)
+                if any(place.disturbed_by(other, getattr(node, "ty", None)) for other, _, _ in done[i + 1:]):
+                    early = not ex.code.endswith("->")
+                    done[i] = (effects, ex if early else self.kept(ex), done[i][2])
+            if early and ex.code not in ("", "this->"):       # self is always the same object
+                saved[i] = first[i] = True
         out: list[Ex] = []
-        for i, (effects, ex, lines) in enumerate(done):
+        for (_, ex, lines), early, (node, _) in zip(done, saved, parts):
             self.out.extend(lines)
-            early = any(effects.conflicts(other) and (hoisted or not ordered)
-                        for other, _, hoisted in done[i + 1:])
-            out.append(self.temp(ex) if early else ex)
+            if not early and inside.writes and node is not None and not ex.void \
+                    and self.gen.effects.lent(node).disturbed_by(inside, getattr(node, "ty", None)) and not ex.code.endswith("->"):
+                ex = Ex(f"{_KEEP}{ex.code})", ex.ty, raw=ex.raw)
+            if early and ex.code.endswith("->"):              # see method_receiver()
+                code = ex.held or ex.code[:-2]                # the temporary holds it, too
+                out.append(Ex(self.temp(Ex(code, ex.ty)).code + "->", ex.ty))
+            else:
+                out.append(self.temp(ex) if early else ex)
         return out
+
+    @staticmethod
+    def kept(target: Ex) -> Ex:
+        """``x->`` as ``py::keep(x)->``, see method_receiver()."""
+        if target.code in ("", "this->") or target.held:
+            return target
+        return Ex(f"{_KEEP}{target.code[:-2]})->", target.ty, held=target.code[:-2])
 
     # -- types -------------------------------------------------------------
     def ty(self, node: ast.expr) -> Type:

@@ -396,7 +396,8 @@ class Random final : public Object {
       return randrange(to_index(a[0]), OptInt(a[1]), a.has(2) ? to_index(a[2]) : Int(1));
     }
     if (name == "sample") {
-      const BoundArgs a(name, args, {"population", "k"}, 2);
+      const BoundArgs a(name, args, {"population", "k", "counts"}, 2);
+      if (a.has(2) && !a[2].is_none()) return Any(sample(a[0], to_index(a[1]), a[2]));
       return Any(sample(a[0], to_index(a[1])));
     }
     if (name == "choices") {

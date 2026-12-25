@@ -15,6 +15,9 @@ int run_main(int argc, char** argv, void (*program)());
 
 // Prints an uncaught exception as CPython does; returns the exit code.
 int report_uncaught(const Raised& error);
+namespace detail {
+inline void (*exit_hook)() = nullptr;  // called when the program has ended
+}
 
 // Reports a stack overflow of the calling thread as RecursionError.  `stack` is
 // the lowest address of its stack.  Called by run_main and for each new thread.

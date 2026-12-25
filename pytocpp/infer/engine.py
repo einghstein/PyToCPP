@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import re
 from contextlib import contextmanager
 from typing import Any, Iterator, Optional
 
@@ -78,6 +79,10 @@ class EngineBase:
         self.solver = Solver(fast_float=program.options.fast_float)
         self.solver.var_tuple_class = registry.cls("tuple")
         self.module: ModuleInfo = program.main
+        # Does the program show where it logs from?  `logging` is one of its modules then.
+        self.log_places = any(m.name == "logging" for m in program.modules) and any(
+            re.search(r"lineno|funcName|pathname|[({$.](filename|module)\b", m.source)
+            for m in program.modules if m.name != "logging")
         self.func: Optional[FuncInfo] = None
         self.narrow: dict[VarInfo, Type] = {}
         self.settling = False      # BOTTOM will not become anything better any more
@@ -293,6 +298,12 @@ class EngineBase:
                     if name.startswith("__") and name.endswith("__") \
                             and name not in ("__init__", "__post_init__"):
                         self.make_dynamic(func)
+        for cls in list(self.program.classes):
+            if cls in self.program.value_classes and not cls.is_enum:     # kind.create(), with a class in kind
+                for name in sorted(self.program.dynamic_methods | self.program.dynamic_attrs):
+                    func = cls.find_method(name)
+                    if func is not None and func.kind == "classmethod":
+                        self.cloner.for_class(self, func, cls)
         for cls in self.program.classes:
             attrs = self.program.attrs_of(cls)
             for name in self.program.dynamic_methods | attrs:

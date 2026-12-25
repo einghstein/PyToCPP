@@ -1,6 +1,8 @@
 """Turning Python identifiers into safe C++ identifiers."""
 from __future__ import annotations
 
+from pathlib import Path
+
 _RESERVED = set(
     """
 alignas alignof and and_eq asm auto bitand bitor bool break case catch char char8_t
@@ -18,6 +20,8 @@ I complex imaginary
 main std py Object
 """.split()
 )
+# `ECHO = 1`, `class Flow: OVERFLOW = 2`: C headers define such names, too.
+_RESERVED.update((Path(__file__).parent / "c_macros.txt").read_text(encoding="utf-8").partition("\n")[2].split())
 
 
 def cpp_ident(name: str) -> str:

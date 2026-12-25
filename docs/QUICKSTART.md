@@ -14,7 +14,8 @@ imports, into readable C++20 and can compile and run the result.
 
 ## What you need
 
-Linux, Python 3.13, and g++ 14 or clang++ 19. There is nothing to install.
+Linux, Python 3.13, and g++ 14 or clang++ 19. There is nothing to install, except SDL2 for games
+that use `pygame` (see [Games](../README.md#games)).
 
 ## How to run it
 
@@ -57,12 +58,13 @@ one to two minutes for the 1,000-line game. Running an unchanged program again s
 - **Library:** the common parts of `re`, `json`, `csv`, `math`, `random`, `datetime`,
   `collections`, `itertools`, `pathlib`, `struct`, `hashlib`, `threading` and others
 - **Files:** text and binary files in every mode, with `bytes` and `bytearray`
+- **Games:** the parts of `pygame` that simple 2D games use
 
 ## What it does not
 
 - `async`, `eval`, `exec`, metaclasses and complex numbers
 - NumPy, pandas and other compiled libraries
-- `re` on bytes, and less common modules such as `logging`, `argparse` and `decimal`
+- `re` on bytes, and less common modules such as `decimal`, `array` and `wave`
 
 Threads take turns, as in standard Python, so they do not speed up calculations.
 

@@ -178,4 +178,20 @@ bool DictViewObj<View>::py_binop(BinOp op, const Any& other, bool reflected, Any
   return false;
 }
 
+// f(a=1, **more) for a runtime function that takes any keyword.
+inline void add_keyword(Dict<Str, Any>& named, const Any& key, const Any& value) {
+  if (!key.is_str()) throw_type_error("keywords must be strings");
+  if (named.contains(key.as_str())) throw_type_error("got multiple values for keyword argument '" + key.as_str().to_std() + "'");
+  named.set(key.as_str(), value);
+}
+template <class M>
+void add_keywords(Dict<Str, Any>& named, const M& more) {
+  if constexpr (std::same_as<M, Any>) {
+    if (!more.object() || !more.hasattr("keys")) throw_type_error("argument after ** must be a mapping, not " + type_name_std(more));
+    for (const Any& key : more) add_keyword(named, key, more.getitem(key));
+  } else {
+    for (const auto& [key, value] : more.items()) add_keyword(named, Any(key), Any(value));
+  }
+}
+
 }  // namespace py

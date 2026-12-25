@@ -20,7 +20,8 @@ described in [DESIGN.md](DESIGN.md).
 - Python 3.13, to run the translator
 - g++ 14 or clang++ 19, to compile the result
 
-There is nothing to install. The finished program does not need Python.
+There is nothing to install, except SDL2 for programs that use [pygame](../README.md#games). The finished
+program does not need Python.
 
 ## Command line
 
@@ -131,17 +132,31 @@ Each module offers its commonly used functions, not everything in it.
 | Data | `collections` `copy` `dataclasses` `enum` `heapq` `bisect` `queue` |
 | Functions | `functools` `itertools` `operator` `contextlib` (only `contextmanager`) |
 | Maths | `math` `random` `statistics` `fractions` |
-| Text | `re` `string` `textwrap` `json` `csv` `html` (only `escape`) |
+| Text | `re` `string` `textwrap` `json` `csv` `html` (only `escape`) `xml.sax.saxutils` (`escape`, `unescape`, `quoteattr`) |
+| Programs | `argparse` `logging` |
 | Binary data | `struct` `io` `base64` `binascii` `hashlib` `hmac` `zlib` (only `crc32` and `adler32`) |
-| Files and system | `os` `os.path` `pathlib` `sys` |
+| Files and system | `os` `os.path` `pathlib` `shutil` `tempfile` `sys` |
 | Time | `time` `datetime` |
+| Network | `socket` (not `ssl`, `select`, `http` or `socketserver`) `urllib.parse` (not `urllib.request`) |
 | Threads | `threading` `concurrent.futures` (`ThreadPoolExecutor`) |
-| Hints and classes | `typing` `abc` |
+| Games | `pygame` (the parts listed in the [README](../README.md#games)) |
+| Hints and classes | `typing` `abc` `collections.abc` `types` (only `SimpleNamespace`) |
 
-The exact list of functions is in `pytocpp/stubs/<module>.pyi`; `textwrap` and `html` are Python
-files in `pytocpp/library/`, which are translated with your program. Using something that is
+The exact list of functions is in `pytocpp/stubs/<module>.pyi`; `argparse`, `html`, `logging`,
+`shutil`, `tempfile`, `textwrap`, `urllib.parse` and `xml.sax.saxutils` are Python files in `pytocpp/library/`, which are
+translated with your program, so they make compiling slower. Using something that is
 missing gives an error with the line number. A seeded `random` gives the same numbers as
-Python. `re` has no `\N{...}`; `csv` has no dialects, `escapechar` or `strict`.
+Python. `datetime` knows `timezone` and UTC offsets, but not `zoneinfo`, `fold` or `time` objects
+with a time zone. `re` has no `\N{...}`; `csv` has no dialects, `escapechar` or `strict`.
+
+`argparse` prints the same help and errors as Python 3.13. Not there: `Action` classes of
+your own. `logging` has loggers, handlers, filters and formatters, also your own; not there:
+`logging.config`, `logging.handlers` and `stack_info`. `tempfile` has no `mkstemp` and no
+`SpooledTemporaryFile`.
+
+`socket` has TCP, UDP and Unix sockets, timeouts, `makefile()`, `create_connection` and
+`create_server`. Its constants are plain numbers: `sock.family == socket.AF_INET` works,
+`sock.family.name` does not. It is written for Linux.
 
 Files can be text or binary. Text files are in UTF-8, ASCII or Latin-1. To take binary data
 apart, use `struct`, slices or `int.from_bytes`.
@@ -154,10 +169,10 @@ including small differences in behaviour.
 **Refused, with file and line number**
 
 - `async`/`await`, `eval`, `exec`, metaclasses
-- complex numbers, `memoryview`, and `re` on bytes
+- complex numbers, `memoryview.cast()`, and `re` on bytes
 - `__new__`, `__getattr__`, `__del__`, descriptors, and most uses of `__dict__`
 - classes based on `list`, `dict` or another built-in type (exceptions are fine)
-- NumPy, pandas, pygame and other installed packages
+- NumPy, pandas and other installed packages, except pygame
 
 **Works differently**
 

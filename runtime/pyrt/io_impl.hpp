@@ -24,7 +24,8 @@ inline void write_fd(int fd, const char* p, std::size_t n) noexcept {
 }  // namespace detail
 
 inline void StdOut::write(std::string_view s) {
-  if (s.size() > kSize - used_) [[unlikely]] {
+  if (s.size() > limit_ - used_) [[unlikely]] {
+    if (closed()) throw_value_error("I/O operation on closed file.");
     flush();
     if (s.size() >= kSize) return detail::write_fd(1, s.data(), s.size());
   }
@@ -39,6 +40,11 @@ inline void StdOut::put_line_end() {
 }
 inline void StdOut::flush() { detail::write_fd(1, buffer_, std::exchange(used_, 0)); }
 inline void StdOut::flush_in_signal_handler() noexcept { detail::write_fd(1, buffer_, std::exchange(used_, 0)); }
+
+inline void StdOut::close() {
+  flush();
+  limit_ = 0;
+}
 
 inline void write_err(std::string_view s) {
   out.flush();
@@ -111,6 +117,7 @@ void print_to(const PrintOpts& opts, const A&... args) {
 }
 
 inline bool StdInBuffer::fill() {
+  if (closed) throw_value_error("I/O operation on closed file.");
   GilRelease free;
   ::ssize_t n;
   do n = ::read(0, data, sizeof data);
@@ -120,7 +127,7 @@ inline bool StdInBuffer::fill() {
   return end != 0;
 }
 inline bool read_line(std::string& line) {
-  auto& [buffer, at, end] = stdin_buffer;
+  auto& [buffer, at, end, closed] = stdin_buffer;
   line.clear();
   while (true) {
     if (at == end && !stdin_buffer.fill()) return !line.empty();
@@ -136,7 +143,6 @@ inline Str input() {
   std::string line;
   if (!read_line(line)) throw_error<EOFError>("EOF when reading a line");
   if (line.back() == '\n') line.pop_back();
-  if (!line.empty() && line.back() == '\r') line.pop_back();
   return line;
 }
 template <class T>

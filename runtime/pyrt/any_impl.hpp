@@ -5,6 +5,7 @@
 #include <typeinfo>
 
 #include "exceptions_impl.hpp"
+#include "type_attributes.hpp"
 
 namespace py {
 
@@ -165,8 +166,11 @@ inline const char* binop_symbol(BinOp op) {
 
 namespace detail {
 
+inline std::string type_of(Object& o);  // "datetime.date", "Point"
+
 [[noreturn]] PYRT_COLD inline void unsupported(BinOp op, const Any& a, const Any& b, bool in_place) {
-  const std::string x = type_name_std(a), y = type_name_std(b);
+  const auto shown = [](const Any& v) { return v.object() ? type_of(*v.object()) : type_name_std(v); };
+  const std::string x = shown(a), y = shown(b);
   const auto byte_string = [](const std::string& name) { return name == "bytes" || name == "bytearray"; };
   const auto sequence = [&](const Any& v, const std::string& name) {
     return v.is_str() || name == "list" || name == "tuple" || byte_string(name);
@@ -271,6 +275,12 @@ inline void inplace_binop(BinOp op, Any& a, const Any& b) {
   }
   a = detail::binop_slow(op, a, b, true);
 }
+template <class T>
+void inplace_object(BinOp op, T& a, const Any& b) {  // of a class whose operators change the object
+  Any x(a);
+  inplace_binop(op, x, b);
+  a = cast<T>(x);
+}
 inline Any unary(UnaryOp op, const Any& a) {
   if (detail::is_integer(a)) {
     const Int x = a.as_int();
@@ -288,7 +298,7 @@ inline Any unary(UnaryOp op, const Any& a) {
   Any r;
   if (Object* o = a.object(); o && o->py_unary(op, r)) return r;
   static constexpr const char* kNames[] = {"unary -", "unary +", "unary ~", "abs()"};
-  throw_type_error(std::string("bad operand type for ") + kNames[static_cast<int>(op)] + ": '" + type_name_std(a) + "'");
+  throw_type_error(std::string("bad operand type for ") + kNames[static_cast<int>(op)] + ": '" + (a.object() ? detail::type_of(*a.object()) : type_name_std(a)) + "'");
 }
 
 #define PYRT_ANY_ARITH(op, name)                                                            \
@@ -392,7 +402,10 @@ Any Any::call_method(std::string_view name, A&&... args) const {
   return call_method_args(name, Args::of(std::forward<A>(args)...));
 }
 inline Any Any::call_args(const Args& args) const {
-  if (Object* o = object()) return o->py_call(args);
+  if (Object* o = object()) {
+    const Any alive(*this);                      // the call may replace the variable this is in
+    return o->py_call(args);
+  }
   detail::no_support(*this, "is not callable");
 }
 
@@ -420,22 +433,27 @@ inline Any number_method(const Any& x, std::string_view name, const Args& args) 
   }
   throw_attribute_error(type_name_std(x), name);
 }
-inline bool has_number_method(const Any& x, std::string_view name) {
-  for (const std::string_view n : {"conjugate", "is_integer", "as_integer_ratio"})
-    if (n == name) return true;
-  return x.is_float() ? name == "hex" : name == "bit_length" || name == "bit_count" || name == "to_bytes";
+inline bool among(std::string_view names, std::string_view name) {
+  for (std::size_t at = names.find(name); at != names.npos; at = names.find(name, at + 1))
+    if (at > 0 && names[at - 1] == ' ' && at + name.size() < names.size() && names[at + name.size()] == ' ') return true;
+  return false;
 }
-inline constexpr std::string_view kStrMethods[] = {
-    "capitalize", "casefold", "center", "count", "encode", "endswith", "expandtabs", "find", "format", "index",
-    "isalnum", "isalpha", "isascii", "isdecimal", "isdigit", "isidentifier", "islower", "isnumeric",
-    "isprintable", "isspace", "istitle", "isupper", "join", "ljust", "lower", "lstrip", "partition",
-    "removeprefix", "removesuffix", "replace", "rfind", "rindex", "rjust", "rpartition", "rsplit",
-    "rstrip", "split", "splitlines", "startswith", "strip", "swapcase", "title", "translate", "upper", "zfill"};
+inline const TypeAttributes* attributes_of(std::string_view type) {
+  const auto found = std::ranges::lower_bound(kTypeAttributes, type, {}, &TypeAttributes::type);
+  return found != std::end(kTypeAttributes) && found->type == type ? found : nullptr;
+}
+// Has a class of the runtime library this attribute?
+inline bool type_has(std::string_view type, std::string_view name) {
+  if (among(kObjectAttributes, name)) return true;
+  const TypeAttributes* known = attributes_of(type);
+  return known && (among(known->methods, name) || among(known->others, name));
+}
 
 // `s.upper` without a call, for a value in an Any.
 class BoundMethod final : public FuncBase {
  public:
-  BoundMethod(Any self, std::string_view name) : self_(std::move(self)), name_(name) {}
+  BoundMethod(Any self, std::string_view name) : self_(std::move(self)), name_(name) { this->self = self_.object(); }
+  std::string_view bound_name() const override { return name_; }
   Str py_type_name() override { return "builtin_function_or_method"; }
   Str py_repr() override { return "<built-in method " + name_ + " of " + type_name_std(self_) + " object>"; }
   Any py_call(const Args& args) override { return self_.call_method_args(name_, args); }
@@ -445,35 +463,45 @@ class BoundMethod final : public FuncBase {
   Any self_;
   std::string name_;
 };
+// x.name for a class of the runtime library, when py_getattr() of that class does not know the name.
+[[gnu::cold]] inline Any type_attribute(const Any& x, std::string_view type, std::string_view name) {
+  const TypeAttributes* known = attributes_of(type);
+  if (known && among(known->methods, name)) return Any(new BoundMethod(x, name));
+  if (type_has(type, name))
+    throw_error<NotImplementedError>("reading '" + std::string(name) + "' of a '" + std::string(type) + "' object by name is not supported");
+  throw_attribute_error(type_name_std(x), name);
+}
+[[noreturn, gnu::cold]] inline void no_method(std::string_view type, std::string_view name) {
+  if (type_has(type, name))
+    throw_error<NotImplementedError>("calling '" + std::string(name) + "' of a '" + std::string(type) + "' object by name is not supported");
+  throw_attribute_error(type, name);
+}
 
 }  // namespace detail
 
 inline Any Any::call_method_args(std::string_view name, const Args& args) const {
-  if (Object* o = object()) return o->py_call_method(name, args);
+  if (Object* o = object()) {
+    const Any alive(*this);
+    return o->py_call_method(name, args);
+  }
   if (is_str()) return as_str().call_method(name, args);
   if (is_none()) throw_attribute_error("NoneType", name);
   return detail::number_method(*this, name, args);
 }
 inline Any Any::getattr(std::string_view name) const {
   if (Object* o = object()) return o->py_getattr(name);
-  if (is_str()) {
-    if (std::ranges::find(detail::kStrMethods, name) != std::end(detail::kStrMethods))
-      return Any(new detail::BoundMethod(*this, name));
-  } else if (!is_none()) {
+  if (!is_str() && !is_none()) {
     if (name == "real") return is_float() ? *this : Any(as_int());
     if (name == "imag") return is_float() ? Any(0.0) : Any(0);
     if (!is_float() && name == "numerator") return as_int();
     if (!is_float() && name == "denominator") return 1;
-    if (detail::has_number_method(*this, name)) return Any(new detail::BoundMethod(*this, name));
   }
-  throw_attribute_error(type_name_std(*this), name);
+  const std::string type = type_name_std(*this);
+  return detail::type_attribute(*this, type, name);
 }
 inline bool Any::hasattr(std::string_view name) const {
   if (Object* o = object()) return o->py_hasattr(name);
-  if (is_str()) return std::ranges::find(detail::kStrMethods, name) != std::end(detail::kStrMethods);
-  if (is_none()) return false;
-  return name == "real" || name == "imag" || (!is_float() && (name == "numerator" || name == "denominator")) ||
-         detail::has_number_method(*this, name);
+  return detail::type_has(type_name_std(*this), name);
 }
 inline void Any::setattr(std::string_view name, const Any& value) const {
   if (Object* o = object()) return o->py_setattr(name, value);

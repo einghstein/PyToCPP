@@ -55,7 +55,7 @@ class ClassMixin(EmitterBase):
             if len(out.lines) > before:
                 out.blank()
             for bridge in self.bridges(cls):
-                head = f"{bridge.ret} {bridge.name}({bridge.params})" \
+                head = f"{'static ' if bridge.static else ''}{bridge.ret} {bridge.name}({bridge.params})" \
                        f"{' override' if bridge.override else ''}"
                 out.line(f"{head} {{ {bridge.body[0]} }}" if bridge.inline else f"{head};")
         out.line("};")
@@ -176,7 +176,7 @@ class ClassMixin(EmitterBase):
         self._attribute_accessors(cls, out)
         for func in self.class_functions(cls):
             for param in func.params:
-                if param.static_default:
+                if param.static_default and func.cloned_from is None:
                     out.line(f"inline static {self.types.slot(param.info.var)} "
                              f"{self.static_default_name(func, param)};")
             if func.cache:
@@ -475,7 +475,7 @@ class ClassMixin(EmitterBase):
         for func in self.class_functions(cls):
             for node in ast.walk(func.node):
                 call = getattr(node, "call", None)
-                if call is not None and call.kind == "super" and call.targets:
+                if call is not None and call.kind in ("super", "matched") and call.targets:
                     found.setdefault(call.target.name, call.target)
         return sorted(found.items())
 

@@ -48,6 +48,45 @@ def rewrite_decorated_methods(modules: list[ModuleInfo]) -> None:
                 break
 
 
+def rewrite_decorated_classes(modules: list[ModuleInfo]) -> None:
+    """A decorator that gives its class back, such as one that puts it into a table:
+
+        @register                                   class Dog: ...
+        class Dog: ...                              register(Dog)
+    """
+    for module in modules:
+        names: Optional[_Names] = None
+        for parent in ast.walk(module.tree):
+            if isinstance(parent, ast.ClassDef):
+                continue                                      # refused in classes.py
+            for part in ("body", "orelse", "finalbody"):
+                body = getattr(parent, part, None)
+                for node in list(body) if isinstance(body, list) else []:
+                    if isinstance(node, ast.ClassDef) and node.decorator_list:
+                        names = names or _Names(module)
+                        at = body.index(node) + 1
+                        body[at:at] = _class_calls(node, names)
+
+
+def _class_calls(node: ast.ClassDef, names: _Names) -> list[ast.stmt]:
+    mine = [d for d in node.decorator_list if names.is_user(d, node)]
+    if len(mine) > 1 and any(isinstance(n, ast.Call) for d in mine if isinstance(d, ast.Call)
+                             for a in (*d.args, *d.keywords) for n in ast.walk(a)):
+        return []                                             # the order of these calls matters
+    calls: list[ast.stmt] = []
+    for d in mine:
+        if not names.gives_back(d):
+            raise TranslateError(f"class decorator '{ast.unparse(d)}' is not supported: it does not simply "
+                                 "return the class", d, names.module.path)
+        node.decorator_list.remove(d)
+        call = ast.Expr(ast.Call(d, [ast.Name(node.name, ast.Load())], []))
+        for n in ast.walk(call):
+            if isinstance(n, (ast.expr, ast.stmt)) and not hasattr(n, "lineno"):
+                ast.copy_location(n, d)
+        calls.insert(0, call)                                 # the lowest one comes first
+    return calls
+
+
 class _Names:
     """What the names of a module stand for, as far as the source text tells."""
 
@@ -128,6 +167,17 @@ class _Names:
                 return None
             shapes.append(inner.args)
         return shapes[0] if len(shapes) == 1 else None
+
+    def gives_back(self, decorator: ast.expr) -> bool:
+        """Does the decorator always return what it was given?"""
+        maker = self._maker(decorator)
+        if maker is None or not maker.args.args:
+            return False
+        given = maker.args.args[0].arg
+        stored = any(isinstance(n, ast.Name) and n.id == given and not isinstance(n.ctx, ast.Load)
+                     for n in ast.walk(maker))
+        results = _returned(maker)
+        return isinstance(maker.body[-1], ast.Return) and not stored and all(isinstance(r, ast.Name) and r.id == given for r in results)
 
     def _maker(self, decorator: ast.expr) -> Optional[ast.FunctionDef]:
         """The function that receives the method: `log`, or what `retry(3)` returns."""

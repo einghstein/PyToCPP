@@ -6,7 +6,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
-from ..model import ClassInfo, FuncInfo, StubClass, VarInfo
+from ..model import ClassInfo, FuncInfo, Special, StubClass, VarInfo
 from ..types import ANY, BOOL, FLOAT, INT, NONE, STR, Con, InstT, TupleT, Type, Var, type_of
 from .analysis import Flow, target_names
 from .base import EmitterBase, Frame
@@ -244,8 +244,8 @@ class FlowMixin(EmitterBase):
 
         if manager.kind == "contextmanager":
             elem = manager.enter.yield_var
-            bind(Ex(f"py::next({context.code})", slot(elem)))
-            self._leave_with(leave, f"{self.support('exit_context')}({context.code}, {{exc}})", True, True, body)
+            bind(Ex(f"py::enter_context({context.code})", slot(elem)))
+            self._leave_with(leave, f"py::exit_context({context.code}, {{exc}})", True, True, body)
             return
         if manager.kind == "dynamic":
             boxed = self.types.convert(context, ANY, explicit=True).code
@@ -437,11 +437,13 @@ class FlowMixin(EmitterBase):
             self._pattern(node, subject, tests, binds)
             return subject
         cls = getattr(node.cls, "sym", None)
-        if not isinstance(cls, (ClassInfo, StubClass)):
+        if not isinstance(cls, (ClassInfo, StubClass, Special)):
             raise self.error("the class in this pattern is unknown", node)
         test = self.instance_test(subject, cls, node)
         if test.code != "true":
             tests.append(test.code)
+        if isinstance(cls, Special) or not cls.is_stub and cls.is_protocol:
+            return subject
         ty: Type = InstT(cls) if not cls.is_stub else self.boxed_type(cls, node)
         if cls.is_stub and isinstance(subject.ty, Con) and subject.ty.cls is cls:
             ty = subject.ty

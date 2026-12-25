@@ -257,10 +257,9 @@ class BytesIO final : public MemoryFile<BytesIO, Bytes> {
   template <class B>
   Int readinto(const B& buffer) {
     check();
-    auto* target = dynamic_cast<ByteArrayObj*>(detail::byte_store(buffer));
-    if (!target) detail::wrong_bytes("readinto() argument must be read-write bytes-like object, not {}", buffer);
-    const std::size_t count = std::min(left(), target->data.size());
-    std::memcpy(target->data.data(), data_.data() + std::min(at_, data_.size()), count);
+    const detail::ByteTarget target(buffer, "readinto() argument must be read-write bytes-like object, not {}");
+    const std::size_t count = std::min(left(), target.size());
+    std::memcpy(target.data(), data_.data() + std::min(at_, data_.size()), count);
     at_ += count;
     return count;
   }

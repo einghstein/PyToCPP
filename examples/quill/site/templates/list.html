@@ -1,0 +1,10 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>{{ title }} ({{ part.number }}/{{ part.total }})</h1>
+{% for page in part.pages %}<h2><a href="{{ url(page) }}">{{ page.title }}</a></h2>
+<p>{{ page.summary }}</p>
+{% else %}<p>Nothing here.</p>
+{% endfor %}
+{% if part.newer %}<a href="{{ url(part.newer) }}">newer</a>{% endif %}
+{% if part.older %}<a href="{{ url(part.older) }}">older</a>{% endif %}
+{% endblock %}

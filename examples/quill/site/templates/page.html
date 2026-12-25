@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% macro tag(name, taxonomy="tags") %}<a class="tag" href="{{ url("/" ~ taxonomy ~ "/") }}">{{ name|title }}</a>{% endmacro %}
+{% macro outline(entries, depth=1) %}{% if entries %}<ul class="d{{ depth }}">{% for e in entries %}<li><a href="#{{ e.anchor }}">{{ e.title }}</a>{{ outline(e.children, depth + 1) }}</li>{% endfor %}</ul>{% endif %}{% endmacro %}
+{% block head %}
+  <meta name="description" content="{{ page.summary|striptags|truncate(60) }}">
+{%- endblock %}
+{% block content %}
+<article>
+<h1>{{ page.title }}</h1>
+{% if page.date %}<time datetime="{{ page.date }}">{{ page.date|date }}</time>{% endif %}
+<p>{{ page.reading_time }} min, {{ page.words }} words</p>
+{% if page.params.toc %}{{ outline(page.toc) }}{% endif %}
+{{ content }}
+{% for taxonomy, names in page.terms if names %}{{ taxonomy|upper }}: {% for name in names %}{{ tag(name, taxonomy=taxonomy) }}{% if not loop.last %}, {% endif %}{% endfor %}
+{% endfor -%}
+{% if page.params.mood is defined %}<p>Mood: {{ page.params.mood }}</p>{% endif %}
+{% if page.params.contact %}<p>{{ page.params.contact.mail }} {{ page.params.contact.rooms|join(", ") }} {{ page.params.contact|tojson }}</p>{% endif %}
+<p>{% if page.prev %}&larr; <a href="{{ url(page.prev) }}">{{ page.prev.title }}</a>{% endif %} {% if page.next %}<a href="{{ url(page.next) }}">{{ page.next.title }}</a> &rarr;{% endif %}</p>
+</article>
+{% endblock %}

@@ -213,6 +213,8 @@ def includes(gen: Generator) -> list[str]:
         lines.append("#define PYRT_FAST_FLOAT")
     if gen.program.uses_threads:
         lines.append("#define PYRT_THREADS")
+    if "mod_pygame.hpp" in gen.headers:
+        lines.append("#define PYRT_SDL")                      # build.py: link with SDL2
     # io.UnsupportedOperation is an OSError and a ValueError.
     files = gen.opens_files and "ValueError" in gen.caught
     if files or any(c.several_bases and c.stub_bases() for c in gen.program.classes):

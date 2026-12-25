@@ -34,8 +34,6 @@ class ByteStore : public Object {
   bool py_contains(const Any& item) override;
   Int py_int() override;
   double py_float() override;
-  bool py_hasattr(std::string_view name) override;
-  Any py_getattr(std::string_view name) override;
 
  protected:
   explicit ByteStore(std::string bytes) : data(std::move(bytes)) {}
@@ -71,6 +69,13 @@ class ByteArrayObj final : public ByteStore {
   bool py_ibinop(BinOp op, const Any& other, Any& result) override;
   Any py_call_method(std::string_view name, const Args& args) override;
   Ref<Object> py_copy(CopyMemo*) override { return Ref<Object>(new ByteArrayObj(data)); }
+
+  // Called before the size changes: BufferError while a memoryview looks at the bytes.
+  void resizing(std::size_t size) const { if (views != 0 && size != data.size()) [[unlikely]] in_use(); }
+  std::int64_t views = 0;
+
+ private:
+  [[noreturn]] static void in_use();
 };
 
 // Iterates over the values 0...255.  Looks at the size every time, because a
@@ -246,6 +251,109 @@ class ByteArray : public ByteHandleBase<ByteArray, ByteArrayObj> {
   const ByteArray& operator+=(const T& more) const;
   const ByteArray& operator*=(const Int& n) const;
 };
+
+// memoryview: some of the bytes of a bytes or bytearray object, without a copy.
+class MemoryView;
+class MemoryViewObj final : public Object {
+ public:
+  MemoryViewObj(Ref<ByteStore> store, std::int64_t start, std::int64_t size, std::int64_t step);
+  ~MemoryViewObj() override { let_go(); }
+
+  // The object looked at; ValueError after release().
+  ByteStore& store() const {
+    if (!store_) [[unlikely]] is_released();
+    return *store_;
+  }
+  const Ref<ByteStore>& owner() const { return store(), store_; }
+  std::int64_t size() const { return store(), size_; }
+  std::int64_t start() const { return start_; }
+  std::int64_t step() const { return step_; }
+  char& at(std::int64_t i) const { return store().data[static_cast<std::size_t>(start_ + i * step_)]; }
+  std::string_view view() const;                              // BufferError with gaps between the bytes
+  std::string copy() const;
+  bool writable() const { return dynamic_cast<ByteArrayObj*>(&store()) != nullptr; }
+  void check_writable() const;
+  void let_go() noexcept;
+
+  Str py_type_name() override { return "memoryview"; }
+  std::string_view py_module() override { return "builtins"; }
+  Str py_repr() override;
+  bool py_bool() override { return size() != 0; }
+  Int py_len() override { return size(); }
+  Int py_hash() override;
+  bool py_eq(const Any& other) override;
+  Any py_getitem(const Any& key) override;
+  void py_setitem(const Any& key, const Any& value) override;
+  void py_delitem(const Any&) override { throw_type_error("cannot delete memory"); }
+  Iter<Any> py_iter() override;
+  Any py_call_method(std::string_view name, const Args& args) override;
+  Any py_getattr(std::string_view name) override;
+  Any py_enter() override { return store(), Any(this); }
+  bool py_exit(const Any&, const Any&, const Any&) override { return let_go(), false; }
+
+ private:
+  [[noreturn]] static void is_released();
+  Ref<ByteStore> store_;
+  std::int64_t start_, size_, step_;
+};
+class ViewIterator {
+ public:
+  using value_type = Int;
+  using difference_type = std::ptrdiff_t;
+  explicit ViewIterator(const MemoryViewObj* view) : view_(const_cast<MemoryViewObj*>(view)) {}
+  Int operator*() const { return static_cast<unsigned char>(view_->at(at_)); }
+  ViewIterator& operator++() noexcept { return ++at_, *this; }
+  friend bool operator!=(const ViewIterator& it, IterEnd) { return it.at_ < it.view_->size(); }
+
+ private:
+  Ref<MemoryViewObj> view_;
+  std::int64_t at_ = 0;
+};
+class MemoryView {
+ public:
+  using object_type = MemoryViewObj;
+  using py_value_tag = void;
+  static constexpr const char* py_name = "memoryview";
+
+  MemoryView() noexcept = default;
+  MemoryView(NoneType) noexcept {}
+  explicit MemoryView(MemoryViewObj* p) noexcept : p_(p) {}
+
+  MemoryViewObj* get() const noexcept { return p_.get(); }
+  bool is_none() const noexcept { return !p_.get(); }
+  std::int64_t size() const { return need("len").size(); }
+  Int operator[](const Int& i) const;
+  MemoryView slice(const OptInt& start, const OptInt& stop = None, const OptInt& step = None) const;
+  template <class V> void set(const Int& i, const V& value) const;
+  template <class X>
+  void set_slice(const OptInt& start, const OptInt& stop, const OptInt& step, const X& items) const;
+  ViewIterator begin() const { return ViewIterator(&need("iter")); }
+  IterEnd end() const noexcept { return {}; }
+  template <class T> bool contains(const T& item) const;
+
+  Bytes tobytes() const;
+  List<Int> tolist() const;
+  Str hex() const { return tobytes().hex(); }
+  template <class S> Str hex(const S& sep, const Int& bytes_per_sep = 1) const { return tobytes().hex(sep, bytes_per_sep); }
+  void release() const { if (p_) p_->let_go(); }
+  MemoryView __enter__() const { return need("__enter__").store(), *this; }
+  void __exit__() const { release(); }
+  Int nbytes() const { return size(); }
+  Int itemsize() const { return need("itemsize").store(), 1; }
+  Int ndim() const { return need("ndim").store(), 1; }
+  Str format() const { return need("format").store(), "B"; }
+  bool readonly() const { return !need("readonly").writable(); }
+  bool contiguous() const { return need("contiguous").step() == 1; }
+  Any obj() const { return Any(need("obj").owner()); }
+
+ private:
+  MemoryViewObj& need(const char* name) const;
+  Ref<MemoryViewObj> p_;
+};
+template <class T> MemoryView memoryview_(const T& x);  // memoryview(x)
+namespace detail {
+template <class T> Ref<ByteStore> byte_store(const T& x);  // the bytes behind x, or null
+}
 
 // b"..." in generated code: py::b<"GET ">() makes the object once and keeps it.
 template <std::size_t N>

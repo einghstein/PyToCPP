@@ -7,8 +7,9 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Iterator, Optional
 
+from ..abcs import TESTS
 from ..errors import TranslateError
-from ..model import ClassInfo, ModuleInfo, Program, StubFunc, VarInfo
+from ..model import ClassInfo, ModuleInfo, Program, Special, StubFunc, VarInfo
 from ..types import ANY, FuncT, type_of
 from .comments import Comments
 from .cpptypes import TypeSpeller
@@ -27,7 +28,7 @@ def runtime_dir() -> Path:
     return here.parents[2] / "runtime"
 
 
-_NO_HEADER = {"builtins", "enum", "typing", "typing_extensions", "abc", "dataclasses",
+_NO_HEADER = {"builtins", "enum", "typing", "typing_extensions", "abc",
               "__future__", "contextlib", "collections.abc"}
 
 
@@ -35,6 +36,8 @@ def header_of(module: str) -> Optional[str]:
     """The runtime header of a Python standard module."""
     if module in _NO_HEADER:
         return None
+    if module.split(".")[0] == "pygame":
+        return "mod_pygame.hpp"
     return "mod_os.hpp" if module == "os.path" else f"mod_{module.replace('.', '_')}.hpp"
 
 
@@ -47,6 +50,8 @@ def module_headers(program: Program, identifiers: set[str]) -> list[str]:
     needed = set(program.stub_modules) - {"functools"}
     if identifiers & _FUNCTOOLS or any(f.cache for f in program.functions):
         needed.add("functools")
+    if "fields" not in identifiers:
+        needed.discard("dataclasses")               # the rest is done when translating
     if not identifiers & {"deque", "defaultdict", "Counter", "OrderedDict", "ChainMap"}:
         needed.discard("collections")               # namedtuple needs no runtime support
     return sorted({h for m in needed if (h := header_of(m)) is not None})
@@ -118,7 +123,8 @@ class Generator:
     def __init__(self, program: Program) -> None:
         self.program = program
         self.options = program.options
-        self.effects = EffectAnalysis()
+        self.effects = EffectAnalysis(program)
+        self.field_names = {n for c in program.classes for n in (*c.fields, *c.class_attrs)}
         self.effects.dynamic = program.all_open_attrs()
         self._in_init = False
         self._callees: set[int] = set()
@@ -133,7 +139,8 @@ class Generator:
         self.read: set[VarInfo] = set()             # variables somebody reads
         self.shared: set[VarInfo] = set()           # globals used outside top-level code
         self.function_names = False                 # does anything ask for f.__name__?
-        self.uses_asdict = False                    # dataclasses.asdict() is called
+        self.asks_abcs = False                      # isinstance(x, collections.abc.Mapping) and so on
+        self.record_calls: set[str] = set()         # of asdict, fields, replace: those called
         self.method_values: set[str] = set()        # methods read by name, not just called
         self.support: set[str] = set()              # helpers of support.py in use
         for module in program.modules:
@@ -153,6 +160,12 @@ class Generator:
             self.member_names.update(i.cpp_name for i in module.globals.values())
         self.headers = module_headers(program, self.identifiers)
         self.runtime_names = runtime_functions(self.headers)
+        self._inner: dict[str, set[str]] = {}       # html: {pkg}, when there is a module pkg.html
+        for module in program.modules:
+            *outer, last = module.cpp_namespace.split("::")
+            for i, part in enumerate([*outer, last]):
+                if i:
+                    self._inner.setdefault(part, set()).add("::".join([*outer, last][:i]))
 
     # -- pre-scan ----------------------------------------------------------
     def _scan(self, node: ast.AST, module: ModuleInfo, top: bool) -> None:
@@ -172,11 +185,17 @@ class Generator:
             self.identifiers.add(node.arg)
         elif isinstance(node, (ast.FunctionDef, ast.ClassDef)):
             self.identifiers.add(node.name)
+        asked = [*getattr(node, "classes", ()), getattr(getattr(node, "cls", None), "sym", None)]
+        for c in asked:
+            if isinstance(c, ClassInfo) and c.is_protocol:
+                self.method_values.update(c.protocol_members())
+        self.asks_abcs |= any(isinstance(c, Special) and c.name in TESTS for c in asked)
         call = getattr(node, "call", None)
         self.opens_files |= getattr(getattr(call, "target", None), "name", "") == "open" \
             and isinstance(call.target, StubFunc)
         if call is not None and call.kind == "special":
-            self.uses_asdict |= call.target == "dataclass_asdict"
+            if str(call.target).startswith(("dataclass_", "namedtuple_")):
+                self.record_calls.add(call.target)
             if call.target in ("getattr", "hasattr"):
                 name = getattr(node.args[1], "value", None)
                 self.method_values |= {name} if isinstance(name, str) \
@@ -225,9 +244,10 @@ class Generator:
     def qualify(self, namespace: str, name: str, current: str, force: bool = False) -> str:
         if namespace == current and not force:
             return name
-        prefix = "::" if any(c.cpp_name == namespace.split("::")[0]
-                             for c in self.program.classes) else ""
-        return f"{prefix}{namespace}::{name}"
+        first = namespace.split("::")[0]
+        hidden = any(c.cpp_name == first for c in self.program.classes) or any(
+            f"{current}::".startswith(f"{outer}::") for outer in self._inner.get(first, ()))
+        return f"{'::' if hidden else ''}{namespace}::{name}"
 
     def is_ambiguous_type(self, cls: ClassInfo) -> bool:
         """Is the class name also a variable or function somewhere?"""

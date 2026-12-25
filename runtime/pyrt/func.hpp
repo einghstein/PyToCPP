@@ -11,6 +11,7 @@ struct ClassTag {
   bool (*is)(const Any& x);           // isinstance(x, C)
   bool (*exactly)(const Any& x);      // type(x) is C
   bool (*is_exception)();
+  bool (*attribute)(std::string_view name, Any& value);   // C.name; false: there is none
 };
 
 // isinstance(x, int) and isinstance(x, str) where x may be a member of an IntEnum or StrEnum.
@@ -39,6 +40,7 @@ struct FuncMeta {
   const ClassTag* type = nullptr;     // for a class used as a value
   const char* module = "__main__";    // where that class is defined
   Any whole{};                        // the class with all its arguments, if this function takes fewer
+  const void* same = nullptr;         // the function, if the callable only wraps it
 
   static Any required();
   static Any computed();  // a default that given() works out in the callable
@@ -50,13 +52,20 @@ class FuncBase : public Object {
   Str qualname() const;               // __qualname__
   Str py_type_name() override;
   const ClassTag* py_class() override;
+  const void* py_identity() override;
+  virtual std::string_view bound_name() const;  // of a method: "show"
   bool py_eq(const Any& other) override;
   Int py_hash() override;
   Str py_repr() override;
   Any py_getattr(std::string_view name) override;
   bool py_hasattr(std::string_view name) override;
+  Any py_call_method(std::string_view name, const Args& args) override;
 
   std::shared_ptr<const FuncMeta> meta;   // null for plain C++ callables
+  // Mentioning a function makes a new object every time.  All those of one function have the
+  // same identity, and those of a method the same `self`: `x.m == x.m`, but not `x.m is x.m`.
+  const void* identity = nullptr;
+  const void* self = nullptr;
 };
 
 // Binds dynamic arguments to C++ parameters and calls f(a...).  Used by Func
@@ -93,7 +102,8 @@ class Func<R(A...)> {
 
   R operator()(A... args) const {
     if (!p_) [[unlikely]] throw_type_error("'NoneType' object is not callable");
-    return p_->invoke(std::forward<A>(args)...);
+    const Ref<object_type> alive = p_;           // the function may replace the variable it is in
+    return alive->invoke(std::forward<A>(args)...);
   }
   object_type* get() const noexcept { return p_.get(); }
   bool is_none() const noexcept { return !p_.get(); }
@@ -106,6 +116,28 @@ class Func<R(A...)> {
 
 template <class Sig, class F>
 Func<Sig> func(F&& f, FuncMeta meta);
+// The method `f(self, ...)` of an object as a value.
+template <class Sig, class T, class F>
+Func<Sig> bound(T self, F f, FuncMeta meta);
+
+// A nested function that is mentioned several times: every value made from it is the same function.
+template <class F>
+class Identified {
+ public:
+  explicit Identified(F f);
+  template <class... A>
+    requires std::invocable<const F&, A...>
+  decltype(auto) operator()(A&&... args) const { return f_(std::forward<A>(args)...); }
+  const void* identity() const { return token_.get(); }
+
+ private:
+  F f_;
+  Ref<Object> token_;
+};
+template <class F>
+Identified<std::decay_t<F>> identified(F&& f) {
+  return Identified<std::decay_t<F>>(std::forward<F>(f));
+}
 
 // A lambda that can call itself: recursive([&](auto& self, Int n) -> Int {...}).
 template <class F>
@@ -114,6 +146,7 @@ class Recursive {
   explicit Recursive(F f) : f_(std::move(f)) {}
   template <class... A>
   decltype(auto) operator()(A&&... args) const { return f_(*this, std::forward<A>(args)...); }
+  const void* identity() const requires requires(const F& f) { f.identity(); } { return f_.identity(); }
 
  private:
   F f_;

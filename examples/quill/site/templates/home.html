@@ -1,0 +1,23 @@
+{% extends "page.html" %}
+{% block title %}{{ super() }} (home){% endblock %}
+{% block content %}
+{{ content }}
+<h2>Latest</h2>
+<ol>
+{% for page in site.regular|limit(3) %}<li>{{ loop.index0 }}/{{ loop.length }} {{ loop.cycle("odd", "even") }} <a href="{{ url(page) }}">{{ page.title }}</a>{% if loop.previtem %} after {{ loop.previtem.title }}{% endif %}: {{ page.summary }}</li>
+{% endfor %}</ol>
+<h2>Years</h2>
+{% for year, pages in site.regular|where("draft", false)|groupby("section") %}{{ year.title }}: {{ pages|map("title")|join(" / ") }}
+{% else %}none{% endfor %}
+<h2>Tools</h2>
+<table>
+{% for tool in site.data.tools|sort("price", true) %}<tr><td>{{ tool.name }}</td><td>{{ tool.price }}</td><td>{{ tool.stock|default("none", true) }}</td></tr>
+{% endfor %}</table>
+{% set numbers = [3, 1, 2.5, 10] %}{% set total = numbers|sum %}
+<p>{{ numbers|sort|join(", ") }}; {{ total }}, {{ total / numbers|length }}, {{ (total ** 2)|round(1) }}, {{ -numbers[0] + 7 // 2 * 2 % 5 }}, {{ numbers[1:3]|length }}</p>
+<p>{{ "yes" if 3 in numbers and not (4 in numbers or 5 not in [5]) else "no" }} {{ {"a": 1, "b": {"c": "<deep>"}}.b.c }} {{ "quoted \"text\"" }} {{ 1234567|filesize }}</p>
+{% for row in range(1, 8)|batch(3) %}[{% for n in row if n is odd %}{{ n }}{% if not loop.last %} {% endif %}{% endfor %}]{% endfor %}
+<p>{{ 3|popular|map("0")|length }} {{ "loud"|shout(3) }} {{ "a <b> c"|escape }} {{ missing }} {{ missing|default("nothing") }} {{ site.data.links.home.url|urlencode }}</p>
+{% for w, n in 5|popular %}{{ w }}={{ n }} {% endfor %}
+{% endblock %}
+{% block footer %}{{ super() }} - thank you{% endblock %}

@@ -4,6 +4,7 @@ from __future__ import annotations
 import ast
 from typing import Any, Optional
 
+from ..abcs import class_abcs
 from ..errors import TranslateError
 from ..model import (
     ClassInfo, FuncInfo, ModuleInfo, ParamInfo, PropertyInfo, Special, StubClass, StubFunc,
@@ -62,6 +63,7 @@ class ExprMixin(OperatorMixin):
         if isinstance(t, FuncRef):
             return self.func_value(t)
         if isinstance(t, ClassT) and not t.cls.is_stub:
+            self.program.value_classes.add(t.cls)
             as_func = t.cls.as_func_type()
             if as_func is None:
                 for p in t.cls.ctor_params():
@@ -91,6 +93,8 @@ class ExprMixin(OperatorMixin):
         if ref.unbound is not None:
             holder = self.memo(func.node, ("self", ref.unbound), lambda: Var(InstT(ref.unbound)))
             params = (holder, *params)
+        if func.is_contextmanager:
+            return FuncT(params, self.memo(func.node, "manager", lambda: Var(ANY)))
         return FuncT(params, func.ret)
 
     def stub_as_value(self, node: ast.expr, t: Type) -> Type:
@@ -146,12 +150,16 @@ class ExprMixin(OperatorMixin):
         target = getattr(node.args[1], "sym", None)
         if not isinstance(info, VarInfo) or info.captured and info.assign_count > 1:
             return {}
-        if isinstance(target, ClassInfo) and not target.is_protocol:
+        if isinstance(target, ClassInfo) and target.is_protocol:
+            known = self.narrowed(info, info.var.type)        # its members are found at run time
+            return {} if not isinstance(known, InstT) or all(
+                member(known.cls, n) for n in target.protocol_members()) else {info: ANY}
+        if isinstance(target, ClassInfo):
             return {info: InstT(target)}
         if isinstance(target, StubClass):
             if target.name == "str":                          # a StrEnum member stays what it is
                 return {} if self.program.has_value_enums("str") else {info: STR}
-            if (target.is_ref or target.name in ("bytes", "bytearray")) \
+            if (target.is_ref or target.name in ("bytes", "bytearray", "memoryview")) \
                     and not target.is_object and not target.type_params:
                 return {info: Con(target)}
         return {}
@@ -171,7 +179,7 @@ class ExprMixin(OperatorMixin):
         known = self.narrow.get(info)
         if known is None or declared is BOTTOM or declared is known:
             return declared
-        if declared is ANY:
+        if declared is ANY or known is ANY:
             return known
         if isinstance(known, (InstT, Con)) and isinstance(declared, (InstT, Con)) \
                 and declared.cls in known.cls.mro:
@@ -283,10 +291,24 @@ class ExprMixin(OperatorMixin):
             self.flow(self.expr(item), slot)
         return self.memo(node, "tuple type", lambda: TupleT(slots))
 
+    @staticmethod
+    def is_mapping(t: Type) -> bool:
+        """Is it an object of a class of the program that is built on Mapping?"""
+        return isinstance(t, InstT) and "Mapping" in class_abcs(t.cls)
+
+    def whole_dict(self, value: ast.expr) -> ast.expr:
+        """dict(value), for a mapping behind **"""
+        name = ast.copy_location(ast.Name("dict", ast.Load()), value)
+        name.sym, name.is_self = self.dict_cls, False         # type: ignore[attr-defined]
+        return ast.copy_location(ast.Call(name, [value], []), value)
+
     def x_Dict(self, node: ast.Dict) -> Type:
         result = self.con(node, "display", self.dict_cls, 2)
-        for key, value in zip(node.keys, node.values):
+        for i, (key, value) in enumerate(zip(node.keys, node.values)):
             t = self.expr(value)
+            if key is None and self.is_mapping(t):
+                node.values[i] = self.whole_dict(value)
+                t = self.expr(node.values[i])
             if key is not None:
                 self.flow(self.expr(key), result.args[0])
                 self.flow(t, result.args[1])
@@ -295,7 +317,7 @@ class ExprMixin(OperatorMixin):
             if args is not None:
                 self.flow(args[0], result.args[0])
                 self.flow(args[1], result.args[1])
-            elif t is ANY:
+            elif t in (ANY, NONE):                            # None: a TypeError when it runs
                 self.flow(ANY, result.args[0])
                 self.flow(ANY, result.args[1])
             elif not self.pending(t):
@@ -574,6 +596,19 @@ class ExprMixin(OperatorMixin):
         if isinstance(base, FuncT) and name in _CLASS_NAMES:
             self.access(node, "special", name)
             return STR
+        if isinstance(base, FuncT) and isinstance(base.ret.type, InstT) and not base.ret.type.cls.is_enum:
+            info = next((c.class_attrs[name] for c in base.ret.type.cls.mro
+                         if not c.is_stub and name in c.class_attrs), None)
+            if info is not None:                              # `cls.name`: a class, or AttributeError
+                self.program.value_reads.add(name)
+                self.access(node, "dynamic", None)
+                node.of_kind = info                           # type: ignore[attr-defined]
+                return info.var.type
+            func = base.ret.type.cls.find_method(name)
+            if func is not None and func.kind in ("staticmethod", "classmethod"):
+                return self.dynamic_attribute(node, base, name)
+        if isinstance(base, FuncT) and base.ret.type is ANY:  # a class without a common base
+            return self.dynamic_attribute(node, base, name)
         if base is ANY:
             if getattr(node, "of_class", False):
                 raise self.fail(f"type(x).{name} needs an x whose class is known", node)
@@ -730,8 +765,12 @@ class ExprMixin(OperatorMixin):
             method = find_stub_method(cls, name)
             if method is not None:
                 return self._stub_member(node, base, cls, method[1])
-        if self.in_try and isinstance(node, ast.Attribute):
-            return self.dynamic_attribute(node, base, name)   # AttributeError at run time
+        if cls is not None and cls.is_open:                   # a Namespace: by name, but only there
+            self.access(node, "dynamic", None)
+            return ANY
+        if (self.in_try or base is NONE) and isinstance(node, ast.Attribute):
+            # AttributeError at run time.  Always None: `if x: x.close()` that never happens.
+            return self.dynamic_attribute(node, base, name)
         return self.error(f"'{self.describe(base)}' object has no attribute '{name}' "
                           "in the C++ runtime", node)
 

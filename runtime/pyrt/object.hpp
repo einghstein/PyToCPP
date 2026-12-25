@@ -66,6 +66,7 @@ class Object {
   virtual Str py_type_name() = 0;                       // "list", "Dog"
   virtual Str py_type_qualname();                       // "Dog", "Kennel.Dog"
   virtual const ClassTag* py_class() { return nullptr; }  // the class, if this is a class used as a value
+  virtual const void* py_identity() { return this; }      // what `is` compares: differs for functions and classes
   virtual std::string_view py_module() { return "__main__"; }  // type(x).__module__
   virtual Str py_repr();                                // <__main__.Dog object at 0x..>
   virtual Str py_str();                                 // py_repr()
@@ -100,6 +101,7 @@ class Object {
   virtual Int py_int();                                 // int(x)
   virtual bool py_is_tuple() { return false; }          // a named tuple: isinstance(x, tuple)
   virtual bool py_is_dict() { return false; }           // a Counter: isinstance(x, dict)
+  virtual bool py_is_a(std::string_view abc);           // isinstance(x, collections.abc.Mapping) and so on
   virtual bool py_index(Int&) { return false; }         // __index__(); false: it has none
   virtual bool py_bytes(Any&) { return false; }         // __bytes__(); false: it has none
   virtual double py_float();                            // float(x)
@@ -160,6 +162,13 @@ class Ref {
 template <class T>
 Ref<T> self(T* p) {
   return Ref<T>(p);
+}
+
+// keep(x)->f(...): x may lose its last owner while f runs, or while the arguments
+// are evaluated (`self.state.next(self)` stores another state); this owns it until then.
+template <class T>
+std::remove_cvref_t<T> keep(T&& x) {
+  return std::forward<T>(x);
 }
 
 // make<Dog>(args...) allocates a Dog and runs __init__(args...) when it has one;

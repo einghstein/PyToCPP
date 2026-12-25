@@ -251,7 +251,7 @@ class StatementMixin(EmitterBase):
 
     def _s_Import(self, node: ast.stmt) -> None:
         for module in self.imported_modules(node):
-            self.out.line(f"{module.cpp_namespace}::py_init();")
+            self.out.line(f"{self.gen.qualify(module.cpp_namespace, 'py_init', self.module.cpp_namespace)}();")
 
     _s_ImportFrom = _s_Import
 

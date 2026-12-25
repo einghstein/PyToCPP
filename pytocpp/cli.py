@@ -146,7 +146,8 @@ def run(args: argparse.Namespace) -> int:
     exe = out / name
     include = None if args.copy_runtime else display_path(build.runtime_dir())
     command = build.shell_command(
-        cpp_files, str(exe), config, include, build.uses_threads(files.values())
+        cpp_files, str(exe), config, include, build.uses_threads(files.values()),
+        build.uses_sdl(files.values()),
     )
     if not args.build:
         print(f"compile with:\n  {command}")

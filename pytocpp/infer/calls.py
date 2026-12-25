@@ -3,11 +3,11 @@ from __future__ import annotations
 
 import ast
 import sys
-from typing import Any, Optional, Union
+from typing import Any, Iterable, Optional, Union
 
 from ..model import (
     DYNAMIC_CLASS, BoundArg, CallInfo, ClassInfo, FuncInfo, ParamInfo, PropertyInfo, StarItem,
-    StubClass, VarInfo,
+    StubClass, StubFunc, VarInfo,
 )
 from ..types import (
     ANY, BOOL, BOTTOM, INT, NONE, STR, ClassT, Con, FuncT, InstT, TupleT, Type, Var,
@@ -41,6 +41,9 @@ class CallMixin(StubCallMixin):
         if self.is_super(node):
             raise self.fail("super() is only supported as super().name", node)
         self.expand_stars(node)
+        for k in node.keywords:
+            if k.arg is None and self.is_mapping(self.expr(k.value)):
+                k.value = self.whole_dict(k.value)
         direct = isinstance(node.func, ast.Attribute) and not self.is_super(node.func.value)
         if direct and node.func.attr in _DIRECT_DUNDERS:
             self.direct_dunder(node, node.func)
@@ -50,8 +53,16 @@ class CallMixin(StubCallMixin):
                             "use the operator")
         node.func.called = True                               # type: ignore[attr-defined]
         callee = self.ref(node.func)
+        if isinstance(callee, ClassT) and self.dict_cls in callee.cls.mro or isinstance(callee, StubRef) and (
+                callee.funcs[0].name == "update" and self.dict_cls in getattr(callee.funcs[0].cls, "mro", ())):
+            node.args = [self.pairs_of(a) for a in node.args]
         if isinstance(callee, FuncRef):
-            return self.call_function(node, callee)
+            t = self.call_function(node, callee)
+            target = node.call.target if node.call.kind in ("func", "method", "super") else None   # type: ignore
+            if isinstance(target, FuncInfo) and target.is_contextmanager and not getattr(node, "in_with", False):
+                node.manager = True                           # type: ignore[attr-defined]
+                return ANY                                    # an object, for a `with` somewhere else
+            return t
         if isinstance(callee, ClassT):
             return self.construct(node, callee.cls)
         if isinstance(callee, StubRef):
@@ -59,6 +70,18 @@ class CallMixin(StubCallMixin):
         if isinstance(callee, SpecialRef):
             return self.call_special(node, callee.special.full, callee.special.name)
         return self.call_value(node, callee)
+
+    def pairs_of(self, node: ast.expr) -> ast.expr:
+        """An object with keys() that dict() or update() gets: they do not go through its __iter__."""
+        t = self.expr(node.value if isinstance(node, ast.Starred) else node)
+        if not isinstance(t, InstT) or t.cls.find_method("keys") is None or t.cls.find_method("__getitem__") is None:
+            return node
+        if t.cls.find_method("items") is None:
+            raise self.fail("dict() of an object with keys() is supported only if it has items(), too", node)
+        call = ast.copy_location(ast.Call(ast.copy_location(ast.Attribute(node, "items", ast.Load()), node), [], []),
+                                 node)
+        call.func.is_self = False                             # type: ignore[attr-defined]
+        return call
 
     def direct_dunder(self, node: ast.Call, func: ast.Attribute) -> None:
         """`x.__round__(2)` on a built-in value is `round(x, 2)`."""
@@ -111,7 +134,9 @@ class CallMixin(StubCallMixin):
         for k in node.keywords:
             self.box(self.expr(k.value))
 
-    def stub_args(self, node: ast.Call) -> list[Arg]:
+    def stub_args(self, node: ast.Call, funcs: Iterable[StubFunc] = ()) -> list[Arg]:
+        """The arguments of a call of one of ``funcs``: `**x` only where any keyword is taken."""
+        spread = any(p.kind == "kwarg" for f in funcs if f.name != "format" for p in f.params)
         out = []
         node.args = [_as_method(a) for a in node.args]
         for k in node.keywords:
@@ -122,11 +147,11 @@ class CallMixin(StubCallMixin):
                 out.append(Arg(a, a.ty, starred=True))        # type: ignore[attr-defined]
             else:
                 out.append(Arg(a, self.ref(a)))
-        for k in node.keywords:
-            if k.arg is None:
+        for i, k in enumerate(node.keywords):
+            if k.arg is None and not spread:
                 raise self.fail("** arguments are not supported for functions of the C++ runtime",
                                 node)
-            out.append(Arg(k.value, self.ref(k.value), name=k.arg))
+            out.append(Arg(k.value, self.ref(k.value), name=k.arg or f"**{i}"))
         return out
 
     def bind(self, node: ast.Call, params: list[ParamInfo], what: str,
@@ -269,28 +294,51 @@ class CallMixin(StubCallMixin):
             elif func.kind == "classmethod" and isinstance(recv.ty, InstT) and func.uses_cls \
                     and func.cls is not recv.ty.cls:          # type: ignore[attr-defined]
                 func = self.cloner.for_class(self, func, recv.ty.cls)   # type: ignore
+        if self.log_places:
+            self._tell_place(node, func)
         bound = self.bind(node, func.params, f"{func.name}()", args)
         if bound is None:
             if kind == "super" or ref.unbound is not None:
-                raise self.fail("this call needs its arguments matched at run time, which is not "
-                                "supported for super() and Class.method() calls", node,
-                                "name the arguments instead of using * or **")
+                return self._matched_call(node, func, recv)
             return self.dynamic_function(node, func, recv if kind == "method" else None)
         call = CallInfo(kind, func, bound, recv)
-        targets = getattr(node.func, "super_targets", []) if access == "super" else []
-        if targets:
-            call.targets = targets
-            for other in targets:
-                if other is not func:
-                    if [p.kind for p in other.params] != [p.kind for p in func.params]:
-                        raise self.fail(f"super().{func.name}() reaches methods with different "
-                                        f"parameters: {func.qualname} and {other.qualname}", node)
-                    for a, b in zip(func.params, other.params):
-                        self.solver.unify(a.info.var, b.info.var)
-                    if func.name != "__init__":
-                        self.solver.unify(func.ret, other.ret)
+        self._super_targets(node, call)
         node.call = call                                      # type: ignore[attr-defined]
         return func.ret.type
+
+    def _super_targets(self, node: ast.Call, call: CallInfo) -> None:
+        func: FuncInfo = call.target
+        targets = getattr(node.func, "super_targets", []) if getattr(node.func, "access", "") == "super" else []
+        call.targets = targets
+        for other in targets:
+            if other is not func:
+                if [p.kind for p in other.params] != [p.kind for p in func.params]:
+                    raise self.fail(f"super().{func.name}() reaches methods with different "
+                                    f"parameters: {func.qualname} and {other.qualname}", node)
+                for a, b in zip(func.params, other.params):
+                    self.solver.unify(a.info.var, b.info.var)
+                if func.name != "__init__":
+                    self.solver.unify(func.ret, other.ret)
+
+    def _matched_call(self, node: ast.Call, func: FuncInfo, recv: Optional[ast.expr]) -> Type:
+        """super().f(*args, **options) and Base.f(self, **options): this very method is called,
+        but which argument belongs to which parameter is only known at run time."""
+        self.box_arguments(node)
+        self.make_dynamic(func)
+        call = CallInfo("matched", func, None, recv)
+        self._super_targets(node, call)
+        node.call = call                                      # type: ignore[attr-defined]
+        return NONE if func.name == "__init__" else ANY
+
+    def _tell_place(self, node: ast.Call, func: FuncInfo) -> None:
+        """logging shows where it was called from, which C++ cannot find out: the call says so."""
+        if func.module.name != "logging" or self.module.name == "logging" \
+                or not func.params or func.params[-1].name != "_at" or any(k.arg == "_at" for k in node.keywords):
+            return
+        inside = self.func.name if self.func is not None else "<module>"
+        text = f"{self.module.path}|{node.lineno}|{inside}"
+        where = ast.copy_location(ast.Constant(text), node)
+        node.keywords.append(ast.copy_location(ast.keyword("_at", where), node))
 
     def call_value(self, node: ast.Call, t: Type) -> Type:
         """Call whatever a variable, field or expression holds."""
@@ -369,7 +417,8 @@ class CallMixin(StubCallMixin):
             if stub is None:
                 node.call = CallInfo("ctor", cls)             # type: ignore[attr-defined]
                 return InstT(cls)
-            _, binding, env = self.stub_construct(node, stub, self.stub_args(node), "base ctor")
+            _, binding, env = self.stub_construct(
+                node, stub, self.stub_args(node, self.stub_init(stub)), "base ctor")
             call = self.make_call("ctor", cls, binding, env)
             node.call = call                                  # type: ignore[attr-defined]
             return InstT(cls)
@@ -393,7 +442,7 @@ class CallMixin(StubCallMixin):
         init = self.stub_init(cls)
         if init and init[0].spreads:
             return self._spread_call(node, cls)
-        t, binding, env = self.stub_construct(node, cls, self.stub_args(node))
+        t, binding, env = self.stub_construct(node, cls, self.stub_args(node, init))
         if cls.name == "Struct" and cls.module == "struct" and isinstance(t, Con):
             self.flow(self.unpacked(node), t.args[0])
         node.call = self.make_call("stub_ctor", cls, binding, env)   # type: ignore[attr-defined]
@@ -483,7 +532,7 @@ class CallMixin(StubCallMixin):
             node.args = [first, ast.copy_location(rest, source)]
             node.stars_kept = True                            # type: ignore[attr-defined]
             self.solver.changed = True
-        args = self.stub_args(node)
+        args = self.stub_args(node, ref.funcs)
         recv_node: Optional[ast.expr] = None
         recv = ref.recv
         kind = "stub_func"
@@ -506,7 +555,7 @@ class CallMixin(StubCallMixin):
             raise self.fail("re works on str only, not on bytes", node,
                             "decode first: data.decode('latin-1') keeps every byte as one character, "
                             "and the flag re.ASCII makes \\w and \\b treat them as in bytes")
-        if name == "open" and funcs[0].module.name in ("builtins", "pathlib"):
+        if (name, funcs[0].module.name) in (("open", "builtins"), ("open", "pathlib"), ("makefile", "socket")):
             funcs = self.open_variant(node, funcs, ref.unbound is not None)
         if name == "id" and kind == "stub_func" and args and isinstance(args[0].type, (FuncT, *REFERENCES)):
             raise self.fail("id() of a function or class is not supported", node,
@@ -551,7 +600,7 @@ class CallMixin(StubCallMixin):
             self.box_or_wait(node)
             node.call = CallInfo("super_stub", None)          # type: ignore[attr-defined]
             return NONE
-        found = self.stub_call(node, ref.funcs, ref.recv, self.stub_args(node))
+        found = self.stub_call(node, ref.funcs, ref.recv, self.stub_args(node, ref.funcs))
         if found is None:
             return BOTTOM
         binding, result, env = found
@@ -638,7 +687,21 @@ class CallMixin(StubCallMixin):
         node.classes = self.class_operand(node.args[1])       # type: ignore[attr-defined]
         if DYNAMIC_CLASS in node.classes:                     # type: ignore[attr-defined]
             self.box(self.expr(node.args[0]))
+        for cls in node.classes:                              # type: ignore[attr-defined]
+            if isinstance(cls, ClassInfo) and cls.is_protocol:
+                self._protocol_test(node, cls)
         return BOOL
+
+    def _protocol_test(self, node: ast.Call, cls: ClassInfo) -> None:
+        """isinstance(x, SomeProtocol): has x all the members?"""
+        if not any(getattr(d, "id", getattr(d, "attr", "")) == "runtime_checkable" for d in cls.node.decorator_list):
+            raise self.fail(f"isinstance() with '{cls.name}' is a TypeError in Python: the protocol is not marked "
+                            "@runtime_checkable", node)
+        members = cls.protocol_members()
+        if any(n.startswith("__") for n in members):
+            raise self.fail(f"isinstance() with '{cls.name}' is not supported: it asks for a special method", node,
+                            "use the class of collections.abc that asks for it, such as Sized or Iterable")
+        self._open_attributes(self.expr(node.args[0]), frozenset(members))
 
     def s_issubclass(self, node: ast.Call) -> Type:
         self._plain(node, (2,))
@@ -795,6 +858,8 @@ class CallMixin(StubCallMixin):
             p = params.get(k.arg or "")
             if p is None:
                 raise self.fail(f"'{cls.name}' has no field '{k.arg}'", node)
+            if not p.init:
+                raise self.fail(f"replace() cannot set '{k.arg}': it is declared with init=False", node)
             self.flow(self.expr(k.value), p.info.var)
             bound.append(BoundArg(p, k.value, target=p.info.var))
         node.call.args = bound                                # type: ignore[attr-defined]
@@ -815,6 +880,10 @@ class CallMixin(StubCallMixin):
         if not isinstance(t, InstT) or not (t.cls.is_dataclass or t.cls.is_namedtuple):
             return self.error("replace() needs a dataclass instance of a known class", node)
         self._changed_fields(node, t.cls)
+        for cls in t.cls.all_subclasses():                    # the copy is one of these, too
+            if cls.is_dataclass:
+                for p in cls.dataclass_fields:
+                    self.box(p.info.var)
         return t
 
     def _as_container(self, node: ast.Call, kind: str) -> Type:
@@ -828,21 +897,39 @@ class CallMixin(StubCallMixin):
             call.target = f"namedtuple_{kind}"
         if self.pending(t):
             return BOTTOM
-        if not isinstance(t, InstT) or not (t.cls.is_dataclass or t.cls.is_namedtuple):
+        whichever = kind == "asdict" and t is ANY             # the object itself knows how
+        if not whichever and (not isinstance(t, InstT) or not (t.cls.is_dataclass or t.cls.is_namedtuple)):
             return self.error(f"{kind}() needs a dataclass instance of a known class", node)
         if kind == "asdict":
-            for p in t.cls.dataclass_fields:
+            classes = [c for c in self.program.classes if c.is_dataclass] if whichever \
+                else [t.cls, *t.cls.all_subclasses()]         # type: ignore[attr-defined]
+            for p in dict.fromkeys(p for c in classes for p in c.dataclass_fields):
                 # Lists and dicts are copied by the generated helper, whatever they hold;
                 # boxing them here would make every use of the field dynamic.
                 if p.info.var.type is not BOTTOM and not (self.is_con(p.info.var.type, "list")
                         or self.is_con(p.info.var.type, "dict")):
                     self.box(p.info.var)
-            return self.memo(node, "asdict", lambda: Con(self.dict_cls, (Var(STR), Var(ANY))))
+            # A subclass with more fields does it by itself and gives a dynamic dict.
+            key = ANY if whichever or t.cls.is_dataclass and t.cls.subclasses_add_fields() else STR   # type: ignore
+            return self.memo(node, "asdict", lambda: Con(self.dict_cls, (Var(key), Var(ANY))))
         return self.memo(node, "astuple", lambda: TupleT(tuple(
             p.info.var for p in t.cls.stored_fields)))
 
     def s_asdict(self, node: ast.Call) -> Type:
         return self._as_container(node, "asdict")
+
+    def s_fields(self, node: ast.Call) -> Type:
+        """fields(x) of a dataclass or an instance of one"""
+        self._plain(node, (1,))
+        call: CallInfo = node.call                            # type: ignore[attr-defined]
+        t = self.ref(node.args[0])
+        call.target, call.recv = "dataclass_fields", node.args[0]
+        if self.pending(t):
+            return BOTTOM
+        if not isinstance(t, (InstT, ClassT)) or not getattr(t.cls, "is_dataclass", False):
+            return self.error("fields() needs a dataclass that is known when translating", node)
+        item = Con(self.registry.module("dataclasses").classes["Field"])       # type: ignore[union-attr]
+        return self.memo(node, "fields", lambda: Con(self.registry.cls("tuple"), (Var(item),)))
 
     def s_astuple(self, node: ast.Call) -> Type:
         return self._as_container(node, "astuple")

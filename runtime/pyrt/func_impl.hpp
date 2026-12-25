@@ -129,7 +129,10 @@ class FuncImpl;
 template <class F, class R, class... A>
 class FuncImpl<F, R(A...)> final : public FuncObj<R(A...)> {
  public:
-  explicit FuncImpl(F f) : f_(std::move(f)) {}
+  explicit FuncImpl(F f) : f_(std::move(f)) {
+    if constexpr (std::is_pointer_v<F>) this->identity = reinterpret_cast<const void*>(f_);
+    else if constexpr (requires { f_.identity(); }) this->identity = f_.identity();
+  }
   R invoke(A... args) override {
     using Q = std::invoke_result_t<F&, A...>;
     if constexpr (std::is_void_v<R>) {
@@ -171,10 +174,25 @@ inline Str FuncBase::name() const {
 inline Str FuncBase::qualname() const { return meta ? meta->name : "<lambda>"; }
 inline const ClassTag* FuncBase::py_class() { return meta ? meta->type : nullptr; }
 inline Str FuncBase::py_type_name() { return py_class() ? "type" : "function"; }
-inline bool FuncBase::py_eq(const Any& other) { return other.is_object() && detail::same_object(this, other.object()); }
+inline const void* FuncBase::py_identity() {
+  if (const ClassTag* c = py_class()) return c;
+  return identity ? identity : static_cast<const Object*>(this);
+}
+inline std::string_view FuncBase::bound_name() const {
+  if (!meta) return "";
+  const std::string_view full(meta->name);
+  return full.substr(full.rfind('.') + 1);
+}
+inline bool FuncBase::py_eq(const Any& other) {
+  if (!other.is_object()) return false;
+  if (detail::same_object(this, other.object())) return true;
+  const auto* f = self ? dynamic_cast<const FuncBase*>(other.object()) : nullptr;
+  return f && f->self == self && f->bound_name() == bound_name();
+}
 inline Int FuncBase::py_hash() {
-  const ClassTag* c = py_class();
-  return c ? Int(static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(c) >> 4)) : Object::py_hash();
+  const std::size_t h = self ? std::hash<const void*>()(self) ^ std::hash<std::string_view>()(bound_name())
+                             : std::hash<const void*>()(py_identity());
+  return static_cast<std::int64_t>(h >> 4);
 }
 inline Str FuncBase::py_repr() {
   if (py_class()) {
@@ -182,16 +200,27 @@ inline Str FuncBase::py_repr() {
     return "<class '" + (module == "builtins" ? "" : module + ".") + meta->name + "'>";
   }
   char address[32];
-  std::snprintf(address, sizeof address, " at 0x%012llx>", static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(this)));
+  std::snprintf(address, sizeof address, " at 0x%012llx>", static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(py_identity())));
   return "<function " + std::string(meta ? meta->name : "<lambda>") + address;
 }
 inline Any FuncBase::py_getattr(std::string_view attribute) {
   if (attribute == "__name__") return name();
   if (attribute == "__qualname__") return meta ? meta->name : "<lambda>";
+  if (const ClassTag* c = py_class()) {
+    Any value;
+    if (c->attribute(attribute, value)) return value;
+    throw_error<AttributeError>("type object '" + name().to_std() + "' has no attribute '" + std::string(attribute) + "'");
+  }
   return Object::py_getattr(attribute);
 }
+inline Any FuncBase::py_call_method(std::string_view method, const Args& args) {
+  if (py_class() && !method.starts_with("__")) return py_getattr(method).call_args(args);
+  return Object::py_call_method(method, args);
+}
 inline bool FuncBase::py_hasattr(std::string_view attribute) {
-  return attribute == "__name__" || attribute == "__qualname__" || attribute == "__call__";
+  if (attribute == "__name__" || attribute == "__qualname__" || attribute == "__call__") return true;
+  Any value;
+  return py_class() && py_class()->attribute(attribute, value);
 }
 
 namespace detail {
@@ -200,6 +229,7 @@ struct ClassTests {
   static bool is(const Any& x) { return x.is<T>(); }
   static bool exactly(const Any& x) { return x.is<T>() && eq(type_name(x), type_name(T())); }
   static bool is_exception() { return false; }
+  static bool attribute(std::string_view, Any&) { return false; }
 };
 template <class C>
 struct ClassTests<Ref<C>> {
@@ -209,10 +239,15 @@ struct ClassTests<Ref<C>> {
     return o && typeid(*o) == typeid(C);
   }
   static bool is_exception() { return std::derived_from<C, BaseException>; }
+  static bool attribute(std::string_view name, Any& value) {
+    if constexpr (requires { C::py_class_attribute(name, value); }) return C::py_class_attribute(name, value);
+    else return false;
+  }
 };
 }  // namespace detail
 template <class T>
-inline const ClassTag class_tag{&detail::ClassTests<T>::is, &detail::ClassTests<T>::exactly, &detail::ClassTests<T>::is_exception};
+inline const ClassTag class_tag{&detail::ClassTests<T>::is, &detail::ClassTests<T>::exactly, &detail::ClassTests<T>::is_exception,
+                                    &detail::ClassTests<T>::attribute};
 
 namespace detail {
 template <class Test, class Fail>
@@ -268,9 +303,35 @@ Func<R(A...)>::Func(F&& f) : p_(new detail::FuncImpl<std::decay_t<F>, R(A...)>(s
 template <class Sig, class F>
 Func<Sig> func(F&& f, FuncMeta meta) {
   Func<Sig> r(std::forward<F>(f));
+  if (meta.same) r.get()->identity = meta.same;
   r.get()->meta = std::make_shared<const FuncMeta>(std::move(meta));
   return r;
 }
+template <class Sig, class T, class F>
+Func<Sig> bound(T self, F f, FuncMeta meta) {
+  const void* object = nullptr;
+  if constexpr (requires { self.get(); }) object = static_cast<const Object*>(self.get());
+  Func<Sig> r = func<Sig>([self = std::move(self), f = std::move(f)](auto&&... args) -> decltype(auto) {
+    return f(self, std::forward<decltype(args)>(args)...);
+  }, std::move(meta));
+  r.get()->self = object;
+  return r;
+}
+template <class F>
+Identified<F>::Identified(F f) : f_(std::move(f)), token_(object()) {}
+
+namespace detail {
+// `to` calls `from` with other types, and is the same function.
+template <class To>
+To same_function(To to, Object* from) {
+  if (const auto* f = dynamic_cast<const FuncBase*>(from)) {
+    to.get()->meta = f->meta;
+    to.get()->identity = from->py_identity();
+    to.get()->self = f->self;
+  }
+  return to;
+}
+}  // namespace detail
 
 // Any callable object can serve as a Func: calls are converted.
 template <class R, class... A>
@@ -282,10 +343,10 @@ struct AnyTraits<Func<R(A...)>> {
     if (a.is_none()) return {};
     if (auto* p = dynamic_cast<typename F::object_type*>(a.object())) return F(p);
     if (!a.is_object()) detail::no_support(a, "is not callable");
-    return F([a](A... args) -> R {
+    return detail::same_function(F([a](A... args) -> R {
       if constexpr (std::is_void_v<R>) a.call(Any(args)...);
       else return cast<R>(a.call(Any(args)...));
-    });
+    }), a.object());
   }
 };
 template <class R, class... A, class Q, class... B>
@@ -298,8 +359,7 @@ struct CastTraits<Func<R(A...)>, Func<Q(B...)>> {
       else if constexpr (std::is_void_v<Q>) return f(py::cast<B>(std::forward<A>(args))...), py::cast<R>(None);
       else return py::cast<R>(f(py::cast<B>(std::forward<A>(args))...));
     });
-    r.get()->meta = f.get()->meta;
-    return r;
+    return detail::same_function(std::move(r), f.get());
   }
 };
 // Another number of arguments: only classes and functions with defaults allow that.
