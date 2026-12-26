@@ -430,7 +430,8 @@ class BridgeMixin(EmitterBase):
         count = len(cls.dataclass_fields)
         if "__len__" not in cls.methods:
             out.append(Bridge("py::Int", "py_len", body=[f"return {count};"]))
-            out.append(Bridge("bool", "py_bool", body=[f"return {'true' if count else 'false'};"]))
+            if "__bool__" not in cls.methods:
+                out.append(Bridge("bool", "py_bool", body=[f"return {'true' if count else 'false'};"]))
         out.append(Bridge("py::Any", "py_getitem", "const py::Any& key",
                           ["return py::Any(__iter__()).getitem(key);"]))
         out.append(Bridge("py::Iter<py::Any>", "py_iter",

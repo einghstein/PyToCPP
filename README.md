@@ -116,6 +116,7 @@ generators that wait for events, and it compares planning rules on several threa
   `isinstance` with those and with your own `@runtime_checkable` protocols, classes held in
   variables (`registry[name] = cls`, then `cls.title`, `cls.create()` or `cls(x)`)
 - **Projects** of several modules and packages
+- **Installed packages** written in Python, found automatically; see [Installed packages](#installed-packages)
 - **Bytes:** `bytes` and `bytearray` with all their methods, `encode` and `decode`,
   `int.from_bytes` and `to_bytes`, `b"%d"` formatting, `__bytes__` in your own classes,
   `memoryview` (without `cast()`)
@@ -130,7 +131,27 @@ generators that wait for events, and it compares planning rules on several threa
   `types.SimpleNamespace`, `html.escape`, `xml.sax.saxutils.escape`, `zlib.crc32` and
   `zlib.adler32`. Seeded `random` gives the same numbers as
   Python.
+- `unicodedata`, `platform`, `warnings` (messages without file and line) and the `punycode` encoding
 - **pygame:** what simple 2D games use, nearly always with the same pixels as pygame; see [Games](#games)
+
+## Installed packages
+
+`import` also finds packages that are installed for `python3`, or in the active virtual environment
+(`VIRTUAL_ENV`). They are translated together with the program, so it needs no Python to run. Only
+the parts the program can reach are translated: an unsupported function that nobody calls does no
+harm. Anything unsupported in the parts that are needed gives an error with file and line.
+
+Small programs that use these packages (as installed by Debian 13) print the same as in Python:
+`packaging`, `idna`, `platformdirs`, `cycler`, `dateutil.easter`, `fontTools.misc` (rounding, boxes,
+transforms) and `pygments.util`. That covers the functions those programs call, not whole packages.
+
+- Packages with parts in C (NumPy, pandas, lxml) are refused. If a package brings a slower version
+  in Python for computers without its C part, that version is used.
+- Larger packages often need something that is missing here. `cssselect` has a class based on
+  `tuple`; others import `inspect`, `importlib` or `ast`.
+- An optional package that is not installed raises `ModuleNotFoundError` when its import runs.
+- `sys.path` holds only the folder of the translated program.
+- Big packages make compiling slower: `idna` with its tables takes about a minute.
 
 ## Games
 

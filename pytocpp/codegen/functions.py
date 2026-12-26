@@ -6,7 +6,7 @@ from typing import Optional
 
 from ..model import ClassInfo, FuncInfo, ParamInfo, VarInfo
 from ..types import ANY, NONE, FuncT, type_of
-from .analysis import Placement
+from .analysis import Placement, builds_table
 from .base import EmitterBase
 from .comments import docstring_lines, without_docstring
 from .cpptypes import slot
@@ -97,6 +97,8 @@ class FunctionMixin(EmitterBase):
         if self.gen.program.uses_threads and self._calls_itself(func) and not func.is_generator:
             lines.insert(0, "py::gil_check();")
         head = f"{self.return_type(func)} {owner}{func.cpp_name}"
+        if not func.is_generator and isinstance(func.node, ast.FunctionDef) and builds_table(func.body):
+            head = f"PYRT_TABLE {head}"
         self._write(out, wrap_signature(head, params, " {"), lines)
 
     @staticmethod

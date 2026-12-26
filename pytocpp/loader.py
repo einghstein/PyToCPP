@@ -23,6 +23,7 @@ from .abcs import add_mixins
 from .errors import TranslateError
 from .model import ModuleInfo, StubModule
 from .names import namespace_ident
+from .packages import Needed, drop_dead_branches, fail_missing_imports, find_installed, is_compiled, package_condition, plain_new_types, site_folders, split_imports
 from .stubs import StubRegistry
 
 AnyModule = Union[ModuleInfo, StubModule]
@@ -79,6 +80,8 @@ class Loader:
         self.modules: dict[str, ModuleInfo] = {}
         self.order: list[ModuleInfo] = []
         self.stub_modules: set[str] = set()
+        self.site = site_folders()
+        self.installed: Optional[dict[str, ast.Module]] = None  # the needed parts, by module
 
     def load(self) -> ModuleInfo:
         main = self._read(self.main_path.stem, self.main_path, is_main=True)
@@ -112,10 +115,76 @@ class Loader:
         module = ModuleInfo(name, str(path), tree, namespace, is_main=is_main,
                             source=source, is_package=is_package)
         module.submodules = {}                               # type: ignore[attr-defined]
-        self._settle_optional_imports(tree)
+        if self._is_installed(path):
+            tree = module.tree = self._needed_part(name, path)
+        else:
+            self._settle_optional_imports(tree)
+        plain_new_types(tree)
         add_mixins(tree)
         _mark_conditions(tree, is_main)
         return module
+
+    # -- installed packages --------------------------------------------------
+    def _is_installed(self, path: Path) -> bool:
+        """Not for a program that is in such a folder itself.  A .venv in the program's folder is fine."""
+        return any(f in path.parents and f != self.root and f not in self.root.parents for f in self.site)
+
+    def _package_tree(self, path: Path) -> ast.Module:
+        tree = ast.parse(path.read_text(encoding="utf-8-sig"), str(path))
+        drop_dead_branches(tree, lambda t: package_condition(t, lambda x: static_condition(x, False)))
+        folder = next(".".join(path.parent.relative_to(f).parts) for f in self.site if f in path.parents)
+        for node in ast.walk(tree):                          # `from ._speedups import x`, in C or left out
+            if isinstance(node, ast.ImportFrom) and node.level == 1 and node.module \
+                    and self._find(f"{folder}.{node.module}") is None:
+                node.level, node.module = 0, f"{folder}.{node.module}"
+        self._settle_optional_imports(tree)
+        split_imports(tree)
+        fail_missing_imports(tree, lambda n, tried: self._find(n) is None
+                             and n.split(".")[0] not in sys.stdlib_module_names
+                             and self.registry.module(n) is None and (tried or not is_compiled(n, self.site)))
+        return tree
+
+    def _needed_part(self, name: str, path: Path) -> ast.Module:
+        if self.installed is None:
+            self.installed = self._select()
+        if name not in self.installed:                       # reached in a way _select() did not see
+            self.installed[name] = self._package_tree(path)
+        return self.installed[name]
+
+    def _select(self) -> dict[str, ast.Module]:
+        """Which parts of which installed modules the program needs, see packages.py."""
+        trees: dict[str, ast.Module] = {}
+        kinds: dict[str, Optional[str]] = {}
+
+        def find(name: str) -> Optional[str]:
+            if name not in kinds:
+                found = self._find(name)
+                kinds[name] = None
+                if found is not None and found[0].is_file():
+                    path = found[0]
+                    if self._is_installed(path):
+                        kinds[name], trees[name] = "package", self._package_tree(path)
+                    elif LIBRARY not in path.parents:
+                        kinds[name], trees[name] = "program", ast.parse(path.read_text(encoding="utf-8-sig"))
+                        self._settle_optional_imports(trees[name])
+            return kinds[name]
+
+        def resolve(node: ast.ImportFrom, inside: str) -> str:
+            package = inside.split(".") if node.level else []
+            if node.level:
+                found = self._find(inside)
+                package = package[:len(package) - node.level + (1 if found and found[1] else 0)]
+            return ".".join(package + ([node.module] if node.module else []))
+
+        needed = Needed(resolve, find, trees.__getitem__, lambda n: n.split(".")[0] in sys.stdlib_module_names)
+        main = ast.parse(self.main_path.read_text(encoding="utf-8-sig"))
+        self._settle_optional_imports(main)
+        needed.program(main, "")
+        needed.settle()
+        for name, tree in trees.items():
+            if kinds[name] == "package":
+                needed.prune(name, tree)
+        return trees
 
     def _settle_optional_imports(self, tree: ast.Module) -> None:
         """`try: import x` / `except ImportError: ...`: decide now which one happens."""
@@ -148,7 +217,12 @@ class Loader:
         own = LIBRARY.joinpath(*name.split("."))
         if (own / "__init__.py").is_file():
             return own / "__init__.py", True
-        return (own.with_name(own.name + ".py"), False) if own.with_name(own.name + ".py").is_file() else None
+        if own.with_name(own.name + ".py").is_file():
+            return own.with_name(own.name + ".py"), False
+        top = name.split(".")[0]
+        if top in sys.stdlib_module_names or top in C_EXTENSIONS or self.registry.module(top) is not None:
+            return None
+        return find_installed(name, self.site)
 
     def _user_module(self, name: str) -> Optional[ModuleInfo]:
         """Load module ``name`` (its parents must be loaded already)."""
@@ -234,7 +308,10 @@ class Loader:
         elif top in C_EXTENSIONS:
             text = (f"module '{name}' is built on compiled C/C++/Fortran extensions, "
                     "which cannot be translated from Python source")
-            hint = "only pure Python modules next to the main file can be translated"
+            hint = "only pure Python modules can be translated"
+        elif is_compiled(name, self.site):
+            text = f"module '{name}' is written in C, which cannot be translated from Python source"
+            hint = "only the Python modules of installed packages are translated"
         elif top in sys.stdlib_module_names:
             text = f"standard library module '{name}' is not supported by the C++ runtime"
             known = [p.stem for p in self.registry.directory.glob("*.pyi")]
@@ -243,7 +320,7 @@ class Loader:
             hint = "supported: " + ", ".join(sorted(n for n in known if n != "builtins" and n[0] != "_"))
         else:
             text = f"no module named '{name}'"
-            hint = f"looked in {self.root}; installed packages are not searched"
+            hint = f"looked in {', '.join(map(str, [self.root, *self.site]))}"
         return TranslateError(text, node, module.path, hint)
 
     def _import(self, node: ast.Import, module: ModuleInfo, type_only: bool) -> None:

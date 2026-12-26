@@ -132,8 +132,8 @@ Each module offers its commonly used functions, not everything in it.
 | Data | `collections` `copy` `dataclasses` `enum` `heapq` `bisect` `queue` |
 | Functions | `functools` `itertools` `operator` `contextlib` (only `contextmanager`) |
 | Maths | `math` `random` `statistics` `fractions` |
-| Text | `re` `string` `textwrap` `json` `csv` `tomllib` `html` (only `escape`) `xml.sax.saxutils` (`escape`, `unescape`, `quoteattr`) |
-| Programs | `argparse` `logging` |
+| Text | `re` `unicodedata` `string` `textwrap` `json` `csv` `tomllib` `html` (only `escape`) `xml.sax.saxutils` (`escape`, `unescape`, `quoteattr`) |
+| Programs | `argparse` `logging` `warnings` |
 | Binary data | `struct` `io` `base64` `binascii` `hashlib` `hmac` `zlib` (only `crc32` and `adler32`) |
 | Files and system | `os` `os.path` `pathlib` `shutil` `tempfile` `sys` |
 | Time | `time` `datetime` |
@@ -172,7 +172,8 @@ including small differences in behaviour.
 - complex numbers, `memoryview.cast()`, and `re` on bytes
 - `__new__`, `__getattr__`, `__del__`, descriptors, and most uses of `__dict__`
 - classes based on `list`, `dict` or another built-in type (exceptions are fine)
-- NumPy, pandas and other installed packages, except pygame
+- NumPy, pandas and other packages written in C, except pygame. Installed packages in plain Python
+  can work, see the [README](../README.md#installed-packages)
 
 **Works differently**
 

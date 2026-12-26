@@ -112,6 +112,8 @@ class TypeSpeller:
 
     def _keeps_meta(self, ex: Ex) -> bool:
         """Does a py::Func need more than the callable: defaults, *args or its name?"""
+        if ex.meta and self.gen.compares_functions and ".same" in ex.meta:
+            return True
         return bool(ex.meta) and (self.gen.function_names or any(
             part in ex.meta for part in (".defaults", ".varargs", ".kwargs", ".kwonly", ".type")))
 

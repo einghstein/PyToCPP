@@ -15,6 +15,8 @@ X: int
 VERBOSE: int
 A: int
 ASCII: int
+U: int
+UNICODE: int
 
 class PatternError(Exception):
     msg: str

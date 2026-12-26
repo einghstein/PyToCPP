@@ -77,6 +77,8 @@ class ExprMixin(OperatorMixin):
         if isinstance(t, StubRef) and t.unbound is None and len(t.funcs) == 1 \
                 and t.funcs[0].params and t.funcs[0].params[0].kind == "vararg":
             return ANY                                        # math.gcd
+        if isinstance(t, StubRef) and t.funcs[0].cpp in ("py::zip", "py::itertools::product"):
+            return ANY                                        # any number of arguments, too
         if isinstance(t, (StubRef, ClassT)) or isinstance(t, SpecialRef) and t.special.name == "print":
             return self.stub_as_value(node, t)
         if isinstance(t, ModuleT):
@@ -284,7 +286,8 @@ class ExprMixin(OperatorMixin):
         return self.expr(item)
 
     def x_Tuple(self, node: ast.Tuple) -> Type:
-        if any(isinstance(e, ast.Starred) for e in node.elts):
+        # A long one is a table; as a py::Tuple it would have a template parameter for each item.
+        if len(node.elts) > 32 or any(isinstance(e, ast.Starred) for e in node.elts):
             return self._display(node, self.tuple_cls)
         slots = self.memo(node, "tuple", lambda: tuple(Var() for _ in node.elts))
         for item, slot in zip(node.elts, slots):

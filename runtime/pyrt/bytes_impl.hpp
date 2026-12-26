@@ -484,8 +484,108 @@ inline Str decode_bytes(std::string_view v, Codec codec, const Str& errors) {
   return Str(out += v.substr(clean));
 }
 
+// ---- Punycode (RFC 3492), for names of web sites; only with errors="strict" ----
+namespace detail {
+inline bool is_punycode(const Str& encoding, const Str& errors) {
+  if (encoding.is_none() || encoding.size() != 8) return false;
+  std::string key;
+  for (const char c : encoding.view()) key += ascii_lower(c);
+  if (key != "punycode") return false;
+  if (!errors.is_none() && errors.view() != "strict") throw_error<LookupError>("punycode with errors= is not supported by PyToCPP");
+  return true;
+}
+struct PunycodeBias {
+  std::uint64_t value = 72;
+  std::uint64_t limit(std::uint64_t k) const { return k <= value ? 1 : k >= value + 26 ? 26 : k - value; }
+  void adapt(std::uint64_t delta, bool first, std::uint64_t count) {
+    delta /= first ? 700 : 2;
+    delta += delta / count;
+    std::uint64_t k = 0;
+    for (; delta > 455; k += 36) delta /= 35;
+    value = k + 36 * delta / (delta + 38);
+  }
+};
+inline std::string punycode_encode(const Str& text) {
+  std::vector<char32_t> chars;
+  std::string out;
+  for (std::int64_t i = 0, n = text.size(); i < n; ++i) {
+    chars.push_back(text.code_point(i));
+    if (chars.back() < 0x80) out += static_cast<char>(chars.back());
+  }
+  std::uint64_t done = out.size(), delta = 0;
+  const std::uint64_t basic = done;
+  if (basic) out += '-';
+  PunycodeBias bias;
+  for (char32_t n = 0x80; done < chars.size(); ++n, ++delta) {
+    char32_t next = 0x110000;
+    for (const char32_t c : chars) if (c >= n && c < next) next = c;
+    delta += std::uint64_t(next - n) * (done + 1);
+    n = next;
+    for (const char32_t c : chars) {
+      if (c < n) ++delta;
+      if (c != n) continue;
+      std::uint64_t q = delta;
+      const auto digit = [&](std::uint64_t d) { out += static_cast<char>(d < 26 ? 'a' + d : '0' + d - 26); };
+      for (std::uint64_t k = 36;; k += 36) {
+        const std::uint64_t t = bias.limit(k);
+        if (q < t) break;
+        digit(t + (q - t) % (36 - t));
+        q = (q - t) / (36 - t);
+      }
+      digit(q);
+      bias.adapt(delta, done == basic, done + 1);
+      delta = 0;
+      ++done;
+    }
+  }
+  return out;
+}
+inline Str punycode_decode(std::string_view v) {
+  const auto fail = [&](const char* codec, std::size_t from, const std::string& reason) {
+    throw_new<UnicodeDecodeError>(Str(codec), Bytes(std::string(v)), Int(std::int64_t(from)), Int(std::int64_t(from) + 1), Str(reason));
+  };
+  const std::size_t dash = v.rfind('-');
+  std::vector<char32_t> chars;
+  for (std::size_t k = 0; dash != v.npos && k < dash; ++k) {
+    if (static_cast<signed char>(v[k]) < 0) fail("ascii", k, "ordinal not in range(128)");
+    chars.push_back(static_cast<char32_t>(v[k]));
+  }
+  PunycodeBias bias;
+  std::uint64_t code = 0x80, at = 0;
+  bool first = true;
+  for (std::size_t i = dash == v.npos ? 0 : dash + 1; i < v.size(); first = false) {
+    std::uint64_t delta = 0, weight = 1;
+    for (std::uint64_t k = 36;; k += 36) {
+      if (i == v.size()) fail("punycode", i, "incomplete punycode string");
+      const char c = ascii_lower(v[i++]);
+      if (!(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9'))
+        fail("punycode", i - 1, "Invalid extended code point '" + std::to_string(static_cast<unsigned char>(v[i - 1])) + "'");
+      const std::uint64_t digit = static_cast<std::uint64_t>(c >= 'a' ? c - 'a' : c - '0' + 26), t = bias.limit(k);
+      delta += digit * weight;
+      if (digit < t) break;
+      weight *= 36 - t;
+      if (delta > (1ull << 45) || weight > (1ull << 45)) fail("punycode", i - 1, "Invalid character");
+    }
+    at += delta;
+    code += at / (chars.size() + 1);
+    at %= chars.size() + 1;
+    if (code > 0x10FFFF) {
+      char shown[32];
+      std::snprintf(shown, sizeof shown, "Invalid character U+%llx", static_cast<unsigned long long>(code));
+      fail("punycode", i - 1, shown);
+    }
+    chars.insert(chars.begin() + static_cast<std::ptrdiff_t>(at++), static_cast<char32_t>(code));
+    bias.adapt(delta, first, chars.size());
+  }
+  std::string out;
+  for (const char32_t c : chars) out += Str::from_code_point(c).view();
+  return Str(out);
+}
+}  // namespace detail
+
 inline Bytes Str::encode(const Str& encoding, const Str& errors) const {
   need("encode");
+  if (detail::is_punycode(encoding, errors)) return Bytes(detail::punycode_encode(*this));
   return Bytes(encode_text(*this, find_codec(encoding), errors));
 }
 template <class T>
@@ -496,6 +596,7 @@ Str str_decoded(const T& bytes, const Str& encoding, const Str& errors) {
     throw_type_error("decoding str is not supported");
   }
   const detail::ByteView v(bytes, "decoding to str: need a bytes-like object, {} found");
+  if (detail::is_punycode(encoding, errors)) return detail::punycode_decode(*v);
   return decode_bytes(*v, find_codec(encoding), errors);
 }
 
@@ -964,6 +1065,7 @@ PYRT_BYTES_TEMPLATE(Self, class It)::join(const It& iterable) const {
 
 // -- text
 PYRT_BYTES_METHOD(Str)::decode(const Str& encoding, const Str& errors) const {
+  if (detail::is_punycode(encoding, errors)) return detail::punycode_decode(need("decode")->view());
   return decode_bytes(need("decode")->view(), find_codec(encoding), errors);
 }
 namespace detail {

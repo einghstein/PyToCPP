@@ -31,6 +31,14 @@ def yields(node: ast.AST) -> bool:
     return False
 
 
+def builds_table(body: list[ast.stmt]) -> bool:
+    """Code without loops that has a long list, tuple, set or dict in it."""
+    nodes = [n for s in body if not isinstance(s, (ast.FunctionDef, ast.ClassDef)) for n in ast.walk(s)]
+    return not any(isinstance(n, (ast.For, ast.While, *COMPREHENSIONS)) for n in nodes) and any(
+        len(getattr(n, "elts", None) or getattr(n, "keys", None) or ()) > 32 for n in nodes
+        if isinstance(n, (ast.List, ast.Tuple, ast.Set, ast.Dict)))
+
+
 def is_true(node: ast.expr) -> bool:
     return isinstance(node, ast.Constant) and bool(node.value)
 

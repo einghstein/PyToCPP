@@ -12,6 +12,7 @@ from .context import Generator
 from .cpptypes import needs_init, slot
 from .emitter import Emitter
 from .support import support_code
+from .analysis import builds_table
 from .writer import Writer
 
 
@@ -174,7 +175,8 @@ class ModuleWriter:
         while lines and not lines[0]:
             lines.pop(0)
         out.blank()
-        with out.block("void py_init()"):
+        table = not self.module.is_main and builds_table(body)
+        with out.block(f"{'PYRT_TABLE ' if table else ''}void py_init()"):
             if not self.module.is_main:
                 out.line("static bool done = false;")
                 out.line("if (std::exchange(done, true)) return;")

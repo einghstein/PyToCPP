@@ -275,7 +275,9 @@ class ClassMixin(EmitterBase):
 
     def is_pure_virtual(self, cls: ClassInfo, func: FuncInfo) -> bool:
         return func.is_abstract and cls.is_abstract and not self._has_real_body(func) \
-            and func.name != "__init__"
+            and func.name != "__init__" and all(              # one with more parameters is no C++ override
+                self._shape(f) == self._shape(func) for sub in cls.all_subclasses()
+                for f in self.class_functions(sub) if f.name == func.name and f.kind == func.kind)
 
     @staticmethod
     def _has_real_body(func: FuncInfo) -> bool:

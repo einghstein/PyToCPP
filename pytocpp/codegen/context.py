@@ -139,6 +139,7 @@ class Generator:
         self.read: set[VarInfo] = set()             # variables somebody reads
         self.shared: set[VarInfo] = set()           # globals used outside top-level code
         self.function_names = False                 # does anything ask for f.__name__?
+        self.compares_functions = False             # f == g, f in fs, {f: 1}
         self.asks_abcs = False                      # isinstance(x, collections.abc.Mapping) and so on
         self.record_calls: set[str] = set()         # of asdict, fields, replace: those called
         self.method_values: set[str] = set()        # methods read by name, not just called
@@ -183,6 +184,11 @@ class Generator:
                 self.effects.mutable.add(getattr(node, "sym", None))
         elif isinstance(node, ast.arg):
             self.identifiers.add(node.arg)
+        elif isinstance(node, (ast.Compare, ast.Dict, ast.Set)):
+            self.compares_functions |= any(
+                isinstance(type_of(getattr(n, "ty", None) or ANY), FuncT) for n in
+                ([node.left, *node.comparators] if isinstance(node, ast.Compare)
+                 else node.keys if isinstance(node, ast.Dict) else node.elts) if n is not None)
         elif isinstance(node, (ast.FunctionDef, ast.ClassDef)):
             self.identifiers.add(node.name)
         asked = [*getattr(node, "classes", ()), getattr(getattr(node, "cls", None), "sym", None)]

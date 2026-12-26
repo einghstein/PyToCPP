@@ -11,10 +11,10 @@
 
 namespace py::re {
 
-inline const Int NOFLAG = 0, IGNORECASE = 2, MULTILINE = 8, DOTALL = 16, VERBOSE = 64, ASCII = 256;
+inline const Int NOFLAG = 0, IGNORECASE = 2, MULTILINE = 8, DOTALL = 16, VERBOSE = 64, ASCII = 256, UNICODE = 32;
 // Generated code spells `re.I` as I_ (I is a macro in <complex.h>).
 inline const Int I_ = 2;
-inline const Int I = 2, M = 8, S = 16, X = 64, A = 256;
+inline const Int I = 2, M = 8, S = 16, X = 64, A = 256, U = 32;
 
 class PatternError : public PYRT_BASE Exception {
  public:

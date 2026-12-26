@@ -62,10 +62,20 @@ inline const Ref<_FloatInfo> float_info = make<_FloatInfo>();
 inline List<Str> argv;
 inline List<Str> argv_owner;  // a second reference: boxing then shares the list instead of moving it
 inline Str executable = "";
+inline List<Str> path;  // only the folder of the program: a translated program looks for no modules
+inline List<Str> path_owner;
 // run_main calls this before the program starts.
 inline const bool argv_is_set_at_startup = (startup_hook = [] {
   argv = List<Str>::make();
   argv_owner = argv;
+  path = List<Str>::make();
+  path_owner = path;
+  {
+    char* const whole = ::realpath("/proc/self/exe", nullptr);
+    std::string folder = whole ? whole : "";
+    std::free(whole);
+    path.append(Str(folder.substr(0, folder.rfind('/'))));
+  }
   for (int i = 0; i < main_argc; ++i) argv.append(Str(static_cast<const char*>(main_argv[i])));
 }, true);
 

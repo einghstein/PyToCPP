@@ -25,7 +25,8 @@ ROOT = Path(__file__).resolve().parent.parent
 def translate(script: Path, flags: list[str], seed: str) -> dict[str, str]:
     with tempfile.TemporaryDirectory() as out:
         done = subprocess.run([sys.executable, str(ROOT / "py2cpp"), str(script), "-o", out, *flags],
-                              capture_output=True, text=True, env={**os.environ, "PYTHONHASHSEED": seed})
+                              capture_output=True, text=True, env={**os.environ, "PYTHONHASHSEED": seed,
+                                               "PYTHONPATH": str(script.parent / "site-packages")})
         files = {p.name: p.read_text() for p in Path(out).glob("*.[ch]pp")}
         if not files:                                   # a case that must be refused: compare the error
             files["error"] = done.stderr.strip()

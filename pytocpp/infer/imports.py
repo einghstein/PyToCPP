@@ -50,7 +50,8 @@ def _origin(ref: ImportRef) -> Any:
     """The variable a chain of `from ... import x` leads to."""
     found: Any = ref
     while isinstance(found, ImportRef) and not found.module.is_stub:
-        found = found.module.scope.names.get(found.name)
+        after = found.module.scope.names.get(found.name)
+        found = None if after is found else after            # `from . import x` in the package itself
     return found if isinstance(found, VarInfo) else None
 
 

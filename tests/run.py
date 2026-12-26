@@ -173,9 +173,17 @@ def execute(command: list[str], case: Case, env: dict[str, str], argv0: str | No
     )
 
 
+def site_path(case: Case) -> list[str]:
+    """A case can bring its own installed packages."""
+    folder = case.main.parent / "site-packages"
+    return [str(folder)] if folder.is_dir() else []
+
+
 def run_python(case: Case, seed: str = "random") -> Outcome:
     env = dict(os.environ, PYTHONHASHSEED=seed, PYTHONDONTWRITEBYTECODE="1",
                PYTHONIOENCODING="utf-8")
+    if site_path(case):
+        env["PYTHONPATH"] = os.pathsep.join(site_path(case))
     if case.group == "pygame":
         env["PYTHONWARNINGS"] = PYGAME_WARNING
     got = execute([sys.executable, str(case.main), *case.args], case, env)
@@ -191,7 +199,7 @@ def translate(case: Case, work: Path) -> dict[str, str] | None:
     out = work / "cpp"
     command = [sys.executable, "-m", "pytocpp", str(case.main), "-o", str(out), "--traceback",
                *case.flags]
-    env = dict(os.environ, PYTHONPATH=str(ROOT))
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(ROOT), *site_path(case)]))
     try:
         done = subprocess.run(command, capture_output=True, text=True, errors="replace",
                               env=env, cwd=work, timeout=120)

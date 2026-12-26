@@ -46,6 +46,15 @@ struct FuncMeta {
   static Any computed();  // a default that given() works out in the callable
 };
 
+// One address for each function of the runtime: `math.sin == math.sin`, wherever it is mentioned.
+template <std::size_t N>
+struct FunctionName {
+  char text[N]{};
+  consteval FunctionName(const char (&from)[N]) { std::copy_n(from, N, text); }
+};
+template <FunctionName Name>
+inline char function_mark = 0;
+
 class FuncBase : public Object {
  public:
   Str name() const;                   // __name__

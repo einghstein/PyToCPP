@@ -709,7 +709,12 @@ class CallMixin(EmitterBase):
         else:
             recv = target()
         args = self.operands(parts)
-        return self.stub_result(f"{recv.code}{name}({', '.join(a.code for a in args)})", node)
+        code = f"{recv.code}{name}({', '.join(a.code for a in args)})"
+        if stub.name in ("get", "pop") and len(args) == 2 and self.types.cpp(args[1].ty) == "py::Any":
+            result = self.types.cpp(self.ty(node))
+            if result != "py::Any":                     # the default is a variable that only ever holds None
+                code = f"py::cast<{result}>({code})"
+        return self.stub_result(code, node)
 
     def _format_with_names(self, node: ast.Call, call: CallInfo) -> Ex:
         """"{x}".format(x=1): the names travel in a dict."""
@@ -945,6 +950,7 @@ class CallMixin(EmitterBase):
         if "{" in name:
             raise self.error(f"'{stubs[0].name}' cannot be used as a value", node,
                              "wrap it in a lambda")
+        mark = f', .same = &py::function_mark<"{name}">}}'
         meta = f'{{.name = "{stubs[0].shown}"}}'
         many = FuncT((Var(Con(self.gen.registry.cls("tuple"), (Var(ANY),))),), Var(ANY))
         if not isinstance(want, FuncT) and len(stubs) == 1 and stubs[0].params \
@@ -952,14 +958,18 @@ class CallMixin(EmitterBase):
             back = "" if isinstance(ty, FuncT) and type_of(ty.ret) is NONE else "return "
             return Ex(f"[](py::VTuple<py::Any> xs) {{ {back}{name}_star(xs); }}",
                       FuncT(many.params, ty.ret if isinstance(ty, FuncT) else Var(ANY)), raw=True,
-                      meta=meta[:-1] + ", .varargs = true}")
+                      meta=meta[:-1] + ", .varargs = true" + mark)
         own = self.ty(node)
         if isinstance(own, FuncT) and len(own.params) > 1 and not isinstance(want, FuncT):
             pass                            # inference knows how it is called
         elif name in ("py::max", "py::min") and not isinstance(want, FuncT):
             return Ex(f"[](py::VTuple<py::Any> xs) {{ return py::Any(py::len(xs) == 1 ? "
                       f"{name}(xs[0]) : {name}_star(xs)); }}", many, raw=True,
-                      meta=meta[:-1] + ", .varargs = true}")
+                      meta=meta[:-1] + ", .varargs = true" + mark)
+        elif stubs[0].shown in ("zip", "product") and ty is ANY:
+            made = "py::zip_star(xs)" if stubs[0].shown == "zip" else "py::itertools::product_repeat_star<py::Any>(1, xs)"
+            return Ex(f"[](py::VTuple<py::Any> xs) {{ return py::Any({made}); }}", many, raw=True,
+                      meta=meta[:-1] + ", .varargs = true" + mark)
         if isinstance(ty, FuncT):
             names = ["x"] if len(ty.params) == 1 else [f"x{i + 1}" for i in range(len(ty.params))]
             head = ", ".join(f"{self.types.slot(p)} {n}" for p, n in zip(ty.params, names))
@@ -975,8 +985,8 @@ class CallMixin(EmitterBase):
             back = "" if type_of(ty.ret) is NONE else "return "
             if len(stubs) == 1:
                 meta = self._stub_meta(stubs[0], len(ty.params))
-            return Ex(f"[]({head}) {{ {back}{body}; }}", ty, raw=True, meta=meta)
-        return Ex(f"[](const auto&... x) {{ return {name}(x...); }}", ty, raw=True, meta=meta)
+            return Ex(f"[]({head}) {{ {back}{body}; }}", ty, raw=True, meta=meta[:-1] + mark)
+        return Ex(f"[](const auto&... x) {{ return {name}(x...); }}", ty, raw=True, meta=meta[:-1] + mark)
 
     def _stub_meta(self, stub: StubFunc, count: int) -> str:
         """The names and defaults of the first parameters, for dynamic callers."""

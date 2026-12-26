@@ -2,6 +2,7 @@
 from _pytocpp import cpp, pure, ref, prop
 
 argv: list[str]
+path: list[str]
 maxsize: int
 maxunicode: int
 platform: str

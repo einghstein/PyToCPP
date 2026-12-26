@@ -99,7 +99,10 @@ class Lookup:
 
     def imported(self, ref: ImportRef) -> Any:
         module = ref.module
-        found = self.member(module, ref.name)
+        if not module.is_stub and module.scope.names.get(ref.name) is ref:
+            found = ref.node.submodules.get(ref.name)        # `from . import x` in the package itself
+        else:
+            found = self.member(module, ref.name)
         if found is None:
             found = ref.node.submodules.get(ref.name)        # type: ignore[attr-defined]
         if found is None:

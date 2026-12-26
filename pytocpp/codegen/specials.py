@@ -346,6 +346,9 @@ class SpecialMixin(EmitterBase):
         flag = ", true" if getattr(node, "attribute", False) and cls is None else ""
         return Ex(f"py::{name}({self.own(source).code}{flag})", self.ty(node))
 
+    def _special_typing_cast(self, node: ast.Call, call: CallInfo) -> Ex:
+        return self.value(node.args[1], self.ty(node), explicit=True)
+
     def _special_callable(self, node: ast.Call, call: CallInfo) -> Ex:
         ex = self.expr(node.args[0])
         if isinstance(ex.ty, FuncT):

@@ -427,6 +427,20 @@ has is refused (`ClassBuilder._known_hooks`).
 `pytocpp/c_macros.txt` lists the macros of the C headers; `names.py` renames Python names that
 would clash. `detail::exit_hook` (`main.hpp`) runs when the program ends, for `tempfile`.
 
+### Installed packages
+
+`packages.py` finds them and chooses what to translate; `loader.py` calls it when a module is neither
+the program's nor known to PyToCPP. `Needed` starts at the program and follows names through imports,
+module by module. Statements at the top of a package module stay if something in use names them, or if
+running them could do more than define a name. Methods go by name alone, because no types are known yet.
+Conditions on `sys.version_info`, `sys.platform` and `os.name` are decided here, only in packages.
+An import of something that is not installed becomes `raise ModuleNotFoundError(...)`, inside functions
+and `try`. A test case can have a folder `site-packages` next to its `main.py`.
+
+Tuples of more than 32 items have the type `tuple[T, ...]`: C++ would need a template parameter for
+each. Functions that only build such tables are compiled without optimisation (`PYRT_TABLE`).
+`unicode_data.hpp` and `unicode_names.hpp` are written by `tools/unicode_tables.py`.
+
 ### pygame
 
 `stubs/pygame*.pyi` describe it and `runtime/pyrt/mod_pygame*.hpp` do the work with SDL2, SDL2_image,

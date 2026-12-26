@@ -36,6 +36,12 @@
 // Slow paths (raising, reallocating) are kept out of line so that the fast
 // path inlines well.
 #define PYRT_COLD [[gnu::cold, gnu::noinline]]
+// Functions that only build a big table: optimising them takes minutes and gains nothing.
+#if defined(__GNUC__) && !defined(__clang__)
+#define PYRT_TABLE [[gnu::optimize("O0")]]
+#else
+#define PYRT_TABLE
+#endif
 #define PYRT_INLINE [[gnu::always_inline]] inline
 #ifdef PYRT_SHARED_BASES
 #define PYRT_BASE virtual
