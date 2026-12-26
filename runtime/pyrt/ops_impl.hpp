@@ -301,7 +301,7 @@ bool same_type(const A& a, const B& b) {
 }
 template <class T>
 Int id(const T& x) {
-  if constexpr (Handle<T>) return static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(static_cast<const Object*>(x.get())));
+  if constexpr (Handle<T>) return x.get() ? static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(static_cast<Object*>(x.get())->py_identity())) : 0;
   else if constexpr (detail::AnyType<T>) return x.is_object() ? id(Ref<Object>(x.object())) : x.is_str() ? id(x.as_str()) : hash(x);
   else return hash(x);
 }

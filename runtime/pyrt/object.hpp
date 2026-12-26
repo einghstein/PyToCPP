@@ -66,7 +66,7 @@ class Object {
   virtual Str py_type_name() = 0;                       // "list", "Dog"
   virtual Str py_type_qualname();                       // "Dog", "Kennel.Dog"
   virtual const ClassTag* py_class() { return nullptr; }  // the class, if this is a class used as a value
-  virtual const void* py_identity() { return this; }      // what `is` compares: differs for functions and classes
+  virtual const void* py_identity() { return this; }      // what `is` and id() go by: not `this` for functions, classes and boxed iterators
   virtual std::string_view py_module() { return "__main__"; }  // type(x).__module__
   virtual Str py_repr();                                // <__main__.Dog object at 0x..>
   virtual Str py_str();                                 // py_repr()

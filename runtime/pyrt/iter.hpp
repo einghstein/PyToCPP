@@ -235,6 +235,7 @@ class IterObj : public Object {
   virtual bool py_throw(std::exception_ptr error, T& out);
   virtual void py_close() {}
   virtual Any py_return_value() { return Any(); }  // StopIteration.value
+  IterObj<Any>* boxed = nullptr;                   // the one that stands for this in every Any
 
   Str py_type_name() override;
   bool py_is_a(std::string_view abc) override { return abc == "Iterable" || abc == "Iterator" || abc == "Hashable"; }
@@ -336,7 +337,21 @@ inline constexpr bool kIsIter<Iter<T>> = true;
 template <class T, class C>
 class CursorIter final : public IterObj<T> {
  public:
-  explicit CursorIter(C c) : cursor_(std::move(c)) {}
+  explicit CursorIter(C c) : cursor_(std::move(c)) {
+    if constexpr (kBoxes) cursor_.get()->boxed = this;
+  }
+  ~CursorIter() override {
+    if constexpr (kBoxes) cursor_.get()->boxed = nullptr;
+  }
+  Int py_hash() override {
+    if constexpr (kIsIter<C>) return cursor_.get()->py_hash();
+    return Object::py_hash();
+  }
+  const void* py_identity() override {
+    if constexpr (kIsIter<C>) return cursor_.get()->py_identity();
+    return this;
+  }
+  const C& source() const { return cursor_; }
   bool py_step(T& out) override {
     using E = typename C::value_type;
     if constexpr (std::same_as<E, T>) {
@@ -368,6 +383,7 @@ class CursorIter final : public IterObj<T> {
   }
 
  private:
+  static constexpr bool kBoxes = std::same_as<T, Any> && kIsIter<C>;
   template <class F>
   static bool converted(T& out, F step) {
     typename C::value_type e{};
@@ -389,6 +405,9 @@ Iter<T>::Iter(X&& x) {
   using C = decltype(c);
   if constexpr (std::same_as<C, Iter<T>>) {
     p_ = Ref<IterObj<T>>(c.get());
+  } else if constexpr (std::same_as<T, Any> && kIsIter<C>) {
+    IterObj<Any>* known = c.get()->boxed;
+    p_ = Ref<IterObj<Any>>(known ? known : new CursorIter<T, C>(std::move(c)));
   } else {
     p_ = Ref<IterObj<T>>(new CursorIter<T, C>(std::move(c)));
   }
@@ -979,6 +998,7 @@ struct AnyTraits<Iter<T>> {
   static bool is(const Any& x) { return dynamic_cast<IterObj<Any>*>(x.object()) || dynamic_cast<IterObj<T>*>(x.object()); }
   static Iter<T> unbox(const Any& x) {
     if (auto* p = dynamic_cast<IterObj<T>*>(x.object())) return Iter<T>(p);
+    if (auto* p = dynamic_cast<CursorIter<Any, Iter<T>>*>(x.object())) return p->source();
     return Iter<T>(x);
   }
 };

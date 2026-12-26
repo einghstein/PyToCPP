@@ -193,6 +193,8 @@ overflow as `RecursionError`, flushes, and skips static destructors.
 
 **Generators.** `py::Iter<T>` is a C++20 coroutine return type: `co_yield v;`.
 Coroutine parameters are taken by value. `it.send(v)`: `Any sent = co_yield v;`.
+In an Any, an `Iter<Int>` is a `CursorIter` that passes everything on; there is one for each iterator at a time
+(`IterObj::boxed`), with the identity and hash of the iterator, so that `is`, `==` and dictionaries work.
 Runtime loops must use `for (T x : iterable)`, which works on every iterable,
 user classes included (`__iter__` / `__next__`, `StopIteration`, or `__getitem__`).
 

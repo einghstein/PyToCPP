@@ -732,6 +732,8 @@ class CallMixin(EmitterBase):
         cls: StubClass = call.target
         stub = call.stub
         ty = self.ty(node)
+        if cls.is_object:                                     # Object itself is abstract
+            return Ex("py::object()", ty)
         if len(node.args) == 1 and isinstance(node.args[0], ast.GeneratorExp) \
                 and cls.name in ("list", "set") and isinstance(ty, Con) and ty.cls is cls:
             return self.eager_generator(node.args[0], ty)

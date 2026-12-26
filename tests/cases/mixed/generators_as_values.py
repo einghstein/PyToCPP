@@ -78,3 +78,30 @@ print(getattr(told(Point()), told("x") + "y", [told("used")]), hasattr(told(Poin
 point = Point()
 setattr(told(point), told("x"), told("new"))
 print(point.x, getattr(point, told("x")))
+
+
+# A generator stays the same object in every variable, list and dictionary
+g = numbers(3)
+a: Any = g
+b: Any = g
+mixed: list[Any] = [1, g, "x", a, numbers(1)]
+print(a is b, a == b, a is g, a == g, g == g, a != b, g != mixed[4], mixed[1] is mixed[3], mixed[4] is g)
+print(id(a) == id(g), id(b) == id(mixed[1]), hash(a) == hash(g), hash(mixed[3]) == hash(b), id(mixed[4]) == id(g))
+owners: dict[Any, str] = {1: "one", "x": "text"}
+owners[g] = "first"
+owners[a] = "again"
+padding = [object() for _ in range(50)]
+print(owners[g], owners.get(b), len(owners), g in owners, numbers(1) in owners, mixed.index(a), mixed.count(g), len(padding))
+print(len({g, a, b, mixed[1]}), len({mixed[4], g}))
+
+
+def second(gen):
+    return next(gen), gen
+
+
+value, back = second(mixed[1])
+print(value, back is g, next(a), next(b), next(g, "end"), next(back, "end"))
+floats = [x / 2 for x in range(3)]
+halves = iter(floats)
+same: Any = halves
+print(same is halves, same == halves, next(same), next(halves), list(same), list(halves))
