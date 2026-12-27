@@ -591,18 +591,20 @@ inline std::string percent_format(std::string_view s, const std::vector<FmtArg>&
       format_text(out, text, f);
       continue;
     }
-    const Any v = plain_number(arg.box(arg.value));
+    Any v = plain_number(arg.box(arg.value));
     if (type == 'c') {
       f.fill = " ";
       f.align = left ? '<' : '>';
       if (!is_integer(v) && !(v.is_str() && v.as_str().size() == 1)) throw_type_error("%c requires int or char");
       append_padded(out, f, "", v.is_str() ? v.as_str().view() : chr(v.as_int()).view(), '>');
     } else if (std::strchr("eEfFgG", type)) {
-      if (!is_number(v)) throw_type_error("must be real number, not " + type_name_std(v));
+      const bool converts = !is_number(v) && v.object() && v.object()->py_hasattr("__float__");  // a Fraction
+      if (!is_number(v) && !converts) throw_type_error("must be real number, not " + type_name_std(v));
       f.type = type;
-      format_double(out, number_as_double(v), f, "float");
+      format_double(out, converts ? v.object()->py_float() : number_as_double(v), f, "float");
     } else {
       const bool decimal = std::strchr("diu", type) != nullptr;
+      if (decimal && v.object() && !is_integer(v) && v.object()->py_hasattr("__int__")) v = v.object()->py_int();
       if (!(is_integer(v) || (decimal && v.is_float())))
         throw_type_error(std::string("%") + type + " format: " + (decimal ? "a real number is required, not " : "an integer is required, not ") +
                          type_name_std(v));

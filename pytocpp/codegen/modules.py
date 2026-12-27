@@ -219,7 +219,7 @@ def includes(gen: Generator) -> list[str]:
         lines.append("#define PYRT_SDL")                      # build.py: link with SDL2
     # io.UnsupportedOperation is an OSError and a ValueError.
     files = gen.opens_files and "ValueError" in gen.caught
-    if files or any(c.several_bases and c.stub_bases() for c in gen.program.classes):
+    if files or "mod_decimal.hpp" in gen.headers or any(c.several_bases and c.stub_bases() for c in gen.program.classes):
         lines.append("#define PYRT_SHARED_BASES")
     lines.append('#include "pyrt/pyrt.hpp"')
     lines += [f'#include "pyrt/{h}"' for h in gen.headers]

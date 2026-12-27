@@ -1,43 +1,43 @@
-"""platform: the names of the system, for Linux, and the Python version the program was translated for."""
+"""platform: what computer the program runs on.  Not here: uname(), architecture(), processor()."""
+from __future__ import annotations
+
+import os
 import sys
 
-
-def _read(name: str) -> str:
-    try:
-        with open("/proc/sys/kernel/" + name) as f:
-            return f.read().strip()
-    except OSError:
-        return ""
+from _process import libc_version
 
 
 def system() -> str:
-    return _read("ostype")
+    return os.uname().sysname
 
 
 def node() -> str:
-    return _read("hostname")
+    return os.uname().nodename
 
 
 def release() -> str:
-    return _read("osrelease")
+    return os.uname().release
 
 
 def version() -> str:
-    return _read("version")
+    return os.uname().version
 
 
 def machine() -> str:
-    return _read("arch")
+    return os.uname().machine
+
+
+def platform() -> str:
+    return f"{system()}-{release()}-{machine()}-with-glibc{libc_version()}"
 
 
 def python_version() -> str:
-    v = sys.version_info
-    return f"{v.major}.{v.minor}.{v.micro}"
+    return ".".join(python_version_tuple())
 
 
 def python_version_tuple() -> tuple[str, str, str]:
     v = sys.version_info
-    return (str(v.major), str(v.minor), str(v.micro))
+    return str(v[0]), str(v[1]), str(v[2])
 
 
 def python_implementation() -> str:

@@ -50,6 +50,12 @@ inline Str exception_text(const Any& exception) {
   text.pop_back();
   return text;
 }
+// "ValueError: message\n", for traceback.format_exception_only().
+inline Str exception_line(const Any& exception) {
+  std::string text;
+  py::detail::append_exception(text, *cast<Ref<BaseException>>(exception));
+  return text;
+}
 inline Str thread_name() {
 #ifdef PYRT_THREADS
   return threading::current_thread()->name;

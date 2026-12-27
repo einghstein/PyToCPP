@@ -555,7 +555,8 @@ class CallMixin(EmitterBase):
                     made = Ex(f"py::cast<{self.types.cpp(wanted)}>({made.code})", wanted)
                 return made
             if isinstance(ex.ty, FuncT):
-                return self._with_defaults(ex, wanted)
+                shown = ex.raw and stub.cls is not None and stub.cls.name == "defaultdict"
+                return self._factory(ex) if shown else self._with_defaults(ex, wanted)
             return ex if isinstance(ex.ty, ClassT) else self._callable_from(ex, wanted)
         if name in _PRIM_ANN:
             return self.value(node, _PRIM_ANN[name])
@@ -595,6 +596,16 @@ class CallMixin(EmitterBase):
     def _takes_callable(ann: Optional[ast.expr]) -> bool:
         return ann is not None and any(isinstance(n, ast.Name) and n.id == "Callable"
                                        for n in ast.walk(ann))
+
+    def _factory(self, ex: Ex) -> Ex:
+        """What defaultdict() calls, in a form that print() can name: `<class 'int'>`, `<function f at ...>`."""
+        made = type_of(ex.ty.ret)
+        if ".type = " not in (ex.meta or ""):
+            return ex if "<lambda>" in (ex.meta or "<lambda>") else self.types.convert(ex, ANY, explicit=False)
+        if '.module = "' in ex.meta and (made in (INT, FLOAT, BOOL, STR) or (
+                isinstance(made, Con) and made.cls.name in ("list", "dict", "set", "deque", "Counter", "OrderedDict"))):
+            return Ex(f"py::Factory<{self.types.cpp(made)}>{{}}", ex.ty, raw=True)
+        return self.types.convert(ex, ANY, explicit=False)
 
     def _with_defaults(self, ex: Ex, wanted: Optional[Type]) -> Ex:
         """A bare C++ function loses its default arguments: wrap it when they are needed."""
@@ -977,9 +988,11 @@ class CallMixin(EmitterBase):
                 taken = [p for p in stubs[0].params if p.kind == "pos"]
                 names = [self._from_any(n, param.ann, stubs[0]) if slot(p) is ANY else n
                          for n, p, param in zip(names, ty.params, taken)] + names[len(taken):]
-            elif len(stubs) == 1 and stubs[0].is_static:      # date.fromisoformat takes a str, not Any
+            elif len(stubs) == 1:                             # date.fromisoformat takes a str, time.sleep a double
                 kinds = [_PRIM_ANN.get(ann_name(p.ann)) for p in stubs[0].params if p.kind == "pos"]
-                names = [self.types.convert(Ex(n, ANY), kind).code if kind in (STR, INT) and slot(p) is ANY else n
+                taken = (STR, INT, FLOAT) if stubs[0].is_static else (FLOAT,)
+                names = [self.types.convert(Ex(n, slot(p)), kind).code
+                         if kind in taken and slot(p) in (ANY, INT, BOOL) and slot(p) is not kind else n
                          for n, p, kind in zip(names, ty.params, [*kinds, *[None] * len(names)])]
             body = f"{name}({', '.join(names)})"
             back = "" if type_of(ty.ret) is NONE else "return "

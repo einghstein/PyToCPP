@@ -28,7 +28,7 @@ SPECIAL_MEMBERS: dict[str, str] = {
         Iterator KeysView Mapping MappingView MutableMapping MutableSequence MutableSet Reversible
         Sequence Set Sized ValuesView""",
     "abc": "ABC ABCMeta abstractmethod",
-    "dataclasses": "dataclass field fields replace asdict astuple KW_ONLY",
+    "dataclasses": "dataclass field fields replace asdict astuple is_dataclass KW_ONLY",
     "__future__": "annotations division print_function",
     "contextlib": "contextmanager",
     "functools": "cache lru_cache wraps total_ordering cached_property singledispatch",

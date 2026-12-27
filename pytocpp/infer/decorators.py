@@ -25,9 +25,11 @@ from __future__ import annotations
 import ast
 import builtins
 import copy
+from pathlib import Path
 from typing import Any, Optional, Union
 
 from ..errors import TranslateError
+from ..loader import LIBRARY
 from ..model import ModuleInfo
 
 SAME = "same"                                    # the decorator returns the method itself
@@ -126,9 +128,14 @@ class _Names:
                 if alias.name == "*":
                     self.found.update(_Names(source).found)
                 else:
-                    self.found[name] = _Names(source).found.get(alias.name, ("unknown", None, None))
+                    self.found[name] = _Names(source).member(alias.name)
             else:
                 self.found[name] = ("library", None, None)
+
+    def member(self, name: str) -> Found:
+        """What another module gets when it asks for ``name``."""
+        ours = LIBRARY in Path(self.module.path).parents      # contextlib.contextmanager is not in the file
+        return self.found.get(name, ("library" if ours else "unknown", None, None))
 
     def resolve(self, node: ast.expr) -> Found:
         if isinstance(node, ast.Name):
@@ -138,7 +145,7 @@ class _Names:
         if isinstance(node, ast.Attribute):
             kind, target, _ = self.resolve(node.value)
             if kind == "module" and isinstance(target, ModuleInfo):
-                return _Names(target).found.get(node.attr, ("unknown", None, None))
+                return _Names(target).member(node.attr)
             return ("library" if kind in ("module", "library") else "unknown", None, None)
         return ("unknown", None, None)
 
@@ -147,7 +154,9 @@ class _Names:
         while isinstance(target, ast.Call):
             target = target.func
         if isinstance(target, ast.Attribute) and target.attr in ("setter", "getter", "deleter") \
-                and isinstance(target.value, ast.Name) and target.value.id not in self.found:
+                and isinstance(target.value, ast.Name) and (
+                    target.value.id not in self.found         # the property of this class comes first
+                    or any(isinstance(n, ast.FunctionDef) and n.name == target.value.id for n in cls.body)):
             return False
         return self.resolve(target)[0] != "library"
 

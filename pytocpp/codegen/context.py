@@ -50,7 +50,7 @@ def module_headers(program: Program, identifiers: set[str]) -> list[str]:
     needed = set(program.stub_modules) - {"functools"}
     if identifiers & _FUNCTOOLS or any(f.cache for f in program.functions):
         needed.add("functools")
-    if "fields" not in identifiers:
+    if not identifiers & {"fields", "is_dataclass"}:
         needed.discard("dataclasses")               # the rest is done when translating
     if not identifiers & {"deque", "defaultdict", "Counter", "OrderedDict", "ChainMap"}:
         needed.discard("collections")               # namedtuple needs no runtime support
@@ -206,6 +206,10 @@ class Generator:
                 name = getattr(node.args[1], "value", None)
                 self.method_values |= {name} if isinstance(name, str) \
                     else self.program.all_open_attrs()
+        if isinstance(node, ast.FormattedValue) or isinstance(node, ast.Call) and getattr(
+                node.func, "id", "") in ("str", "repr", "print", "ascii", "format"):         # <function f at ...>
+            self.function_names |= any(isinstance(type_of(getattr(n, "ty", None) or ANY), FuncT) for n in
+                                       (node.args if isinstance(node, ast.Call) else [node.value]))
         if isinstance(node, ast.Call):
             self._callees.add(id(node.func))
         elif isinstance(node, ast.Attribute) and getattr(node, "access", "") == "dynamic" \

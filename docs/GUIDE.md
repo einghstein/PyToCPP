@@ -129,21 +129,22 @@ Each module offers its commonly used functions, not everything in it.
 
 | Area | Modules |
 |---|---|
-| Data | `collections` `copy` `dataclasses` `enum` `heapq` `bisect` `queue` |
-| Functions | `functools` `itertools` `operator` `contextlib` (only `contextmanager`) |
-| Maths | `math` `random` `statistics` `fractions` |
-| Text | `re` `unicodedata` `string` `textwrap` `json` `csv` `tomllib` `html` (only `escape`) `xml.sax.saxutils` (`escape`, `unescape`, `quoteattr`) |
-| Programs | `argparse` `logging` `warnings` |
+| Data | `collections` `copy` `dataclasses` `enum` `heapq` `bisect` `queue` `graphlib` `pprint` |
+| Functions | `functools` `itertools` `operator` `contextlib` |
+| Maths | `math` `random` `statistics` `fractions` `decimal` `colorsys` |
+| Text | `re` `unicodedata` `codecs` `string` `textwrap` `difflib` `json` `csv` `tomllib` `configparser` `html` `html.entities` `xml.etree.ElementTree` `xml.sax.saxutils` (`escape`, `unescape`, `quoteattr`) |
+| Programs | `argparse` `getopt` `logging` `warnings` `traceback` `subprocess` `shlex` `keyword` |
 | Binary data | `struct` `io` `base64` `binascii` `hashlib` `hmac` `zlib` (only `crc32` and `adler32`) |
-| Files and system | `os` `os.path` `pathlib` `shutil` `tempfile` `sys` |
-| Time | `time` `datetime` |
+| Files and system | `os` `os.path` `pathlib` `shutil` `tempfile` `glob` `fnmatch` `stat` `errno` `sys` `platform` |
+| Time | `time` `datetime` `calendar` `sched` `timeit` |
+| Unique values | `uuid` `secrets` |
 | Network | `socket` (not `ssl`, `select`, `http` or `socketserver`) `urllib.parse` (not `urllib.request`) |
 | Threads | `threading` `concurrent.futures` (`ThreadPoolExecutor`) |
 | Games | `pygame` (the parts listed in the [README](../README.md#games)) |
 | Hints and classes | `typing` `abc` `collections.abc` `types` (only `SimpleNamespace`) |
 
-The exact list of functions is in `pytocpp/stubs/<module>.pyi`; `argparse`, `html`, `logging`,
-`shutil`, `tempfile`, `textwrap`, `tomllib`, `urllib.parse` and `xml.sax.saxutils` are Python files in `pytocpp/library/`, which are
+The exact list of functions is in `pytocpp/stubs/<module>.pyi`. Many modules, such as `argparse`, `logging`,
+`configparser` and `subprocess`, are Python files in `pytocpp/library/` instead. They are
 translated with your program, so they make compiling slower. Using something that is
 missing gives an error with the line number. A seeded `random` gives the same numbers as
 Python. `datetime` knows `timezone` and UTC offsets, but not `zoneinfo`, `fold` or `time` objects
@@ -153,6 +154,25 @@ with a time zone. `re` has no `\N{...}`; `csv` has no dialects, `escapechar` or 
 your own. `logging` has loggers, handlers, filters and formatters, also your own; not there:
 `logging.config`, `logging.handlers` and `stack_info`. `tempfile` has no `mkstemp` and no
 `SpooledTemporaryFile`.
+
+Missing in the other modules:
+
+| Module | Not there |
+|---|---|
+| `calendar` | `HTMLCalendar`, the `Locale...` classes |
+| `codecs` | stream readers and writers, `register()`, encodings that `str.encode` does not have here either |
+| `configparser` | `converters`, `dict_type`, sections without a name, `optionxform()` in a subclass |
+| `contextlib` | `ContextDecorator`, `ExitStack`, `chdir()`, everything asynchronous |
+| `decimal` | `logical_...()`, `rotate()`, `shift()`, `next_toward()`, `compare_signal()`, `max_mag()`, `min_mag()`, `pow()` with three numbers |
+| `difflib` | `HtmlDiff` |
+| `fnmatch`, `glob` | `translate()`, patterns in bytes |
+| `secrets` | `SystemRandom` |
+| `shlex` | the class `shlex()` |
+| `subprocess` | `preexec_fn`, `pass_fds`, sessions, users and groups; text is always UTF-8 |
+| `timeit` | code in strings: pass a function |
+| `traceback` | lines of the program, everything about stacks |
+| `uuid` | `UUID.int` needs `--bigint` |
+| `xml.etree.ElementTree` | `iterparse()`, your own parsers, `canonicalize()`, the tag of a comment, slices of an element: write `list(e)[1:]` |
 
 `socket` has TCP, UDP and Unix sockets, timeouts, `makefile()`, `create_connection` and
 `create_server`. Its constants are plain numbers: `sock.family == socket.AF_INET` works,

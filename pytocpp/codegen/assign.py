@@ -141,6 +141,8 @@ class AssignMixin(EmitterBase):
                 return
             place = self.attribute_place(node)
             self.out.line(f"{place.code} = {self.types.convert(ex, sym.var).code};")
+        elif access == "stream":                              # sys.stdout = x
+            self.out.line(f"py::sys::set_{node.attr}({self.types.convert(ex, ANY).code});")
         elif access == "stubset":
             ex = self.types.convert(ex, ex.ty, explicit=ex.raw)
             self.out.line(f"{self.receiver(node.value)}->set_{sym.cpp}({ex.code});")

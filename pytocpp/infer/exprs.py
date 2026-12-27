@@ -115,7 +115,8 @@ class ExprMixin(OperatorMixin):
         required = [sum(p.kind == "pos" and p.default is None for p in f.params)
                     for f in funcs or []]
         is_method = isinstance(t, StubRef) and (t.recv is not None or t.unbound is not None)
-        count = min([c for c in required if c] or [0 if is_method else 1])
+        none = is_method or not any(f.params for f in funcs or [])    # time.monotonic
+        count = min([c for c in required if c] or [0 if none else 1])
         return count + (isinstance(t, StubRef) and t.unbound is not None)
 
     # -- boolean context -----------------------------------------------------
@@ -186,6 +187,9 @@ class ExprMixin(OperatorMixin):
         if isinstance(known, (InstT, Con)) and isinstance(declared, (InstT, Con)) \
                 and declared.cls in known.cls.mro:
             return known
+        if isinstance(known, InstT) and isinstance(declared, InstT) and known.cls not in declared.cls.mro \
+                and not any(known.cls in c.mro for c in declared.cls.all_subclasses()):
+            return known                                      # never true in this program, but it must compile
         return declared
 
     # -- simple expressions --------------------------------------------------

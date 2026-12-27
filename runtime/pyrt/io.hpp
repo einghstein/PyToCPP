@@ -26,6 +26,9 @@ class StdOut {
 };
 inline StdOut out;
 
+// What sys.stdout and sys.stderr are when the program has replaced them, else None.
+inline Any print_target, error_target;
+
 void write_err(std::string_view s);        // flushes stdout first, then writes to stderr
 bool read_line(std::string& line);         // from stdin, with its newline; false at the end
 // What was read from stdin and not used yet; for sys.stdin.buffer.

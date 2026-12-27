@@ -96,6 +96,9 @@ class Object {
   // `reflected` means: other OP self.
   virtual bool py_binop(BinOp op, const Any& other, bool reflected, Any& result);
   virtual bool py_unary(UnaryOp op, Any& result);
+  // divmod(self, other), or divmod(other, self): only numbers of the runtime.
+  virtual bool py_divmod(const Any&, bool /*reflected*/, Any&) { return false; }
+  virtual bool py_has_divmod() { return false; }        // it is one of those
   // In-place operators (__iadd__...).  False: use py_binop and rebind instead.
   virtual bool py_ibinop(BinOp op, const Any& other, Any& result);
   virtual Int py_int();                                 // int(x)

@@ -509,7 +509,8 @@ class BridgeMixin(EmitterBase):
         if cls.is_dataclass and "dataclass_asdict" in self.gen.record_calls:
             reads.append(("__asdict__", self.record_dict(
                 cls, Ex("this", InstT(cls)), "py::Dict<py::Str, py::Any>", ANY)))
-        if cls.is_dataclass and "dataclass_fields" in self.gen.record_calls and self.has_relatives(cls):
+        asked = self.gen.record_calls & {"dataclass_fields", "dataclass_fields_of", "dataclass_is"}
+        if cls.is_dataclass and asked and (asked != {"dataclass_fields"} or self.has_relatives(cls)):
             reads.append(("__fields__", self.field_list(cls)))
         for name, func in sorted(own_methods.items()):
             if name in attrs and name in self.gen.method_values and not name.startswith("__"):

@@ -218,7 +218,7 @@ def cached_executable(script: Path, name: str, options: Options, config: build.C
     record = build.cache_dir() / "run" / f"{key}.json"
     try:
         saved = json.loads(record.read_text(encoding="utf-8"))
-        if os.path.exists(saved["exe"]) and saved["sources"] == fingerprint(saved["sources"]):
+        if os.path.getsize(saved["exe"]) == saved["size"] and saved["sources"] == fingerprint(saved["sources"]):
             os.utime(Path(saved["exe"]).parent)
             return saved["exe"]
     except (OSError, ValueError, KeyError):
@@ -233,7 +233,7 @@ def cached_executable(script: Path, name: str, options: Options, config: build.C
     folders = {os.path.dirname(p) for p in paths}
     record.parent.mkdir(parents=True, exist_ok=True)
     record.write_text(
-        json.dumps({"exe": exe, "sources": fingerprint([*paths, *folders])}), encoding="utf-8"
+        json.dumps({"exe": exe, "size": os.path.getsize(exe), "sources": fingerprint([*paths, *folders])}), encoding="utf-8"
     )
     build.prune_caches()
     return exe

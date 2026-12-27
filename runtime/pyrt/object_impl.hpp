@@ -13,7 +13,7 @@ namespace detail {
 inline bool in_runtime(const Object& o) { return std::string_view(typeid(o).name()).starts_with("N2py"); }
 inline std::string type_of(Object& o) {
   const std::string_view module = o.py_module();
-  const bool shown = module == "datetime" || (module.starts_with("pygame.") && in_runtime(o));
+  const bool shown = module == "datetime" || module == "decimal" || (module.starts_with("pygame.") && in_runtime(o));
   return (shown ? std::string(module) + "." : "") + o.py_type_name().to_std();
 }
 [[noreturn]] PYRT_COLD inline void no_support(Object& o, std::string_view what) {

@@ -93,6 +93,7 @@ void put_items([[maybe_unused]] std::string_view sep, [[maybe_unused]] F&& put, 
 
 template <class... A>
 void print(const A&... args) {
+  if (!print_target.is_none()) [[unlikely]] return print_to({.file = print_target}, args...);
   detail::put_items(" ", [](std::string_view s) { out.write(s); }, args...);
   out.put('\n');
 }
@@ -100,11 +101,12 @@ template <class... A>
 void print_to(const PrintOpts& opts, const A&... args) {
   const std::string_view sep = opts.sep.is_none() ? std::string_view(" ") : opts.sep.view();
   const std::string_view end = opts.end.is_none() ? std::string_view("\n") : opts.end.view();
-  if (!opts.file.is_none()) {
-    const auto put = [&](std::string_view s) { opts.file.call_method("write", Str(s)); };
+  const Any file = !opts.file.is_none() ? opts.file : opts.err ? error_target : print_target;
+  if (!file.is_none()) {
+    const auto put = [&](std::string_view s) { file.call_method("write", Str(s)); };
     detail::put_items(sep, put, args...);
     put(end);
-    if (opts.flush) opts.file.call_method("flush");
+    if (opts.flush) file.call_method("flush");
   } else if (opts.err) {
     std::string all;
     detail::put_items(sep, [&](std::string_view s) { all += s; }, args...);
@@ -147,7 +149,8 @@ inline Str input() {
 }
 template <class T>
 Str input(const T& prompt) {
-  detail::put_str(prompt, [](std::string_view s) { out.write(s); });
+  if (print_target.is_none()) detail::put_str(prompt, [](std::string_view s) { out.write(s); });
+  else print_to({.end = ""}, prompt);
   return input();
 }
 

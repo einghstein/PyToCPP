@@ -5,6 +5,7 @@
 import collections
 import concurrent.futures
 import datetime
+import decimal
 import fractions
 import io
 import pathlib
@@ -21,7 +22,7 @@ TYPES = {t.__name__: t for t in (
     type({}.values()), collections.deque, collections.Counter, collections.defaultdict, collections.OrderedDict,
     datetime.date, datetime.datetime, datetime.time, datetime.timedelta, datetime.timezone, pathlib.PosixPath,
     pathlib.PurePosixPath, re.Match, re.Pattern, io.StringIO, io.BytesIO, io.TextIOWrapper, io.BufferedReader,
-    io.BufferedWriter, fractions.Fraction, random.Random, struct.Struct, threading.Thread, threading.Event,
+    io.BufferedWriter, fractions.Fraction, decimal.Decimal, decimal.Context, random.Random, struct.Struct, threading.Thread, threading.Event,
     threading.Condition, threading.Semaphore, threading.BoundedSemaphore, threading.Barrier, threading.Timer, lock, rlock,
     queue.Queue, queue.LifoQueue, queue.PriorityQueue, queue.SimpleQueue, concurrent.futures.Future,
     concurrent.futures.ThreadPoolExecutor)}

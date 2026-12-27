@@ -219,6 +219,25 @@ def _touch(path: Path) -> None:
         os.utime(path)
 
 
+def _mark_done(done: Path, made: Path) -> None:
+    """Say that ``made`` is complete.  Its size is kept, and it is on the disk before the mark:
+    when the computer stops, files written shortly before can end up empty."""
+    with open(made, "rb") as f:
+        os.fsync(f.fileno())
+    done.write_text(f"{made.stat().st_size}\n", encoding="ascii")
+
+
+def _is_done(done: Path, made: Path) -> bool:
+    try:
+        size = made.stat().st_size
+        noted = done.read_text(encoding="ascii").strip()
+    except OSError:
+        return False
+    if noted.isdigit():
+        return size == int(noted)
+    return size > 0 and made.suffix not in (".gch", ".pch")      # older caches have no size
+
+
 def _tree_size(path: Path) -> int:
     total = 0
     for root, _, files in os.walk(path):
@@ -302,7 +321,15 @@ def snapshot_runtime() -> Runtime:
     key = _digest(*[x for item in files.items() for x in item])
     folder = cache_dir() / "runtime"
     dest = folder / key
-    if not dest.is_dir():
+
+    def whole() -> bool:                    # not cut short when the computer stopped
+        try:
+            return all((dest / "pyrt" / name).stat().st_size == len(data) for name, data in files.items())
+        except OSError:
+            return False
+
+    if not whole():
+        shutil.rmtree(dest, ignore_errors=True)
         folder.mkdir(parents=True, exist_ok=True)
         tmp = Path(tempfile.mkdtemp(prefix="tmp-", dir=folder))
         for name, data in files.items():
@@ -346,21 +373,21 @@ def _precompiled_header(
     key = _digest(comp.path, comp.version, runtime.key, *defines, "|", *flags)
     folder = cache_dir() / "pch" / key
     header = folder / "prelude.hpp"
+    made = Path(str(header) + (".gch" if comp.kind == "g++" else ".pch"))
     done = folder / "ok"
-    if done.exists():
+    if _is_done(done, made):
         _touch(folder)
         return header
     with _locked(cache_dir() / "pch" / f"{key}.lock"):
-        if done.exists():
+        if _is_done(done, made):
             return header
         folder.mkdir(parents=True, exist_ok=True)
         header.write_text("\n".join([*defines, f'#include "{RUNTIME_HEADER}"', ""]))
-        suffix = ".gch" if comp.kind == "g++" else ".pch"
         cmd = [comp.path, *flags, "-I", str(runtime.include), "-x", "c++-header", str(header)]
         if comp.kind == "clang++":
             cmd += ["-Xclang", "-fno-pch-timestamp"]
-        _run_compiler([*cmd, "-o", str(header) + suffix], config)
-        done.touch()
+        _run_compiler([*cmd, "-o", str(made)], config)
+        _mark_done(done, made)
     return header
 
 
@@ -431,10 +458,10 @@ def build_cached(
     failed = folder / "compile-errors.txt"
 
     def finished() -> bool:
-        if (folder / "ok").exists() and exe.exists():
+        if _is_done(folder / "ok", exe):
             _touch(folder)
             return True
-        if failed.exists():
+        if failed.exists() and failed.stat().st_size:
             _touch(folder)
             cmd, _, output = failed.read_text(encoding="utf-8").partition("\n")
             raise CompileFailed(shlex.split(cmd), output)
@@ -457,7 +484,7 @@ def build_cached(
             if e.returncode == 1 and not crashed:  # a real rejection, not a lack of memory
                 failed.write_text(shlex.join(e.command) + "\n" + e.output, encoding="utf-8")
             raise
-        (folder / "ok").touch()
+        _mark_done(folder / "ok", exe)
     with contextlib.suppress(OSError):
         os.unlink(cache_dir() / "build" / f"{key}.lock")
     return exe

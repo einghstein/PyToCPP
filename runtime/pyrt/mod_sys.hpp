@@ -265,9 +265,12 @@ class _StdIn : public Object {
 class _StdOut : public Object {
  public:
   explicit _StdOut(int fd) : fd_(fd), buffer_(make<_StdOutBuffer>(fd)) {}
+  _StdOut(int fd, const Any& target) : target(target), fd_(fd), buffer_(make<_StdOutBuffer>(fd)) {}
+  const Any target;  // what the program put in place of the stream; None for the real one
   Ref<_StdOutBuffer> buffer() const { return buffer_; }
 
   Int write(const Str& text) const {
+    if (!target.is_none()) return cast<Int>(target.call_method("write", text));
     if (text.is_none()) throw_type_error("write() argument must be str, not None");
     if (closed()) throw_value_error("I/O operation on closed file.");
     if (fd_ == 1) out.write(text.view());
@@ -278,11 +281,11 @@ class _StdOut : public Object {
   void writelines(const Lines& lines) const {
     for (const auto& line : lines) write(cast<Str>(line));
   }
-  void flush() const { out.flush(); }
-  bool isatty() const { return ::isatty(fd_) != 0; }
-  Int fileno() const { return fd_; }
-  bool closed() const { return fd_ == 1 ? out.closed() : closed_; }
-  void close() const { fd_ == 1 ? out.close() : void(closed_ = true); }
+  void flush() const { target.is_none() ? out.flush() : void(target.call_method("flush")); }
+  bool isatty() const { return target.is_none() ? ::isatty(fd_) != 0 : truthy(target.call_method("isatty")); }
+  Int fileno() const { return target.is_none() ? Int(fd_) : cast<Int>(target.call_method("fileno")); }
+  bool closed() const { return !target.is_none() ? truthy(target.getattr("closed")) : fd_ == 1 ? out.closed() : closed_; }
+  void close() const { !target.is_none() ? void(target.call_method("close")) : fd_ == 1 ? out.close() : void(closed_ = true); }
   Ref<_StdOut> __enter__() const {
     if (closed()) throw_value_error("I/O operation on closed file.");
     return self(const_cast<_StdOut*>(this));
@@ -316,8 +319,20 @@ class _StdOut : public Object {
 };
 
 inline const Ref<_StdIn> stdin_ = make<_StdIn>();
-inline const Ref<_StdOut> stdout_ = make<_StdOut>(1);
-inline const Ref<_StdOut> stderr_ = make<_StdOut>(2);
+inline const Ref<_StdOut> __stdout__ = make<_StdOut>(1);
+inline const Ref<_StdOut> __stderr__ = make<_StdOut>(2);
+inline Ref<_StdOut> stdout_ = __stdout__;
+inline Ref<_StdOut> stderr_ = __stderr__;
+
+// sys.stdout = x.  A stream read from sys.stdout earlier can come back.
+inline void set_stream(int fd, Ref<_StdOut>& stream, Any& target, const Any& x) {
+  if (x.is_none()) throw_type_error("sys.stdout and sys.stderr cannot be None here");
+  const auto* known = dynamic_cast<const _StdOut*>(x.object());
+  stream = known ? Ref<_StdOut>(const_cast<_StdOut*>(known)) : make<_StdOut>(fd, x);
+  target = stream == (fd == 1 ? __stdout__ : __stderr__) ? Any() : known && known->target.is_none() ? x : stream->target;
+}
+inline void set_stdout(const Any& x) { set_stream(1, stdout_, print_target, x); }
+inline void set_stderr(const Any& x) { set_stream(2, stderr_, error_target, x); }
 
 // ---- Functions -----------------------------------------------------------------------------
 [[noreturn]] inline void exit(const Any& status = None) {

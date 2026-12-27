@@ -42,4 +42,11 @@ class Field final : public Object {
   Str name_, type_;
   bool init_, repr_, compare_, kw_only_;
 };
+
+// For an object whose class is not known when translating.
+inline bool is_dataclass(const Any& x) { return x.object() && x.object()->py_hasattr("__fields__"); }
+inline Any fields_of(const Any& x) {
+  if (!is_dataclass(x)) throw_type_error("must be called with a dataclass type or instance");
+  return x.getattr("__fields__");
+}
 }  // namespace py::dataclasses

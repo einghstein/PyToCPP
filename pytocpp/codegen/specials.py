@@ -65,10 +65,12 @@ class SpecialMixin(EmitterBase):
         fields = []
         values = []
         for _, key, value in options:
-            stream = ast.unparse(value) if key == "file" else ""
-            if stream in ("sys.stderr", "stderr"):
+            stream = getattr(value, "std_stream", None) if key == "file" else None
+            if isinstance(value, ast.Name) and self.gen.program.replaces_streams:
+                stream = None                                 # `from sys import stdout`: what it was then
+            if stream == "stderr":
                 fields.append((".err = ", None))
-            elif stream in ("sys.stdout", "stdout"):
+            elif stream == "stdout":
                 continue
             else:
                 fields.append((f".{key} = ", len(values)))
@@ -533,6 +535,19 @@ class SpecialMixin(EmitterBase):
         if not isinstance(call.recv, ast.Name):
             self.temp(self.own(call.recv))
         return Ex(self.field_list(ty.cls), self.ty(node))
+
+    def _special_dataclass_fields_of(self, node: ast.Call, call: CallInfo) -> Ex:
+        """fields(x) with x of any class"""
+        return self.types.convert(Ex(f"py::dataclasses::fields_of({self.boxed(call.recv).code})", ANY), self.ty(node))
+
+    def _special_dataclass_is(self, node: ast.Call, call: CallInfo) -> Ex:
+        ty = self.ty(call.recv)
+        cls = ty.cls if isinstance(ty, (InstT, ClassT)) else None
+        if ty is ANY or isinstance(ty, InstT) and ty.cls.all_subclasses():
+            return Ex(f"py::dataclasses::is_dataclass({self.boxed(call.recv).code})", BOOL)
+        if not isinstance(ty, ClassT) and not isinstance(call.recv, ast.Name):
+            self.temp(self.own(call.recv))
+        return Ex(str(any(getattr(c, "is_dataclass", False) for c in getattr(cls, "mro", ()))).lower(), BOOL)
 
     def _holds_records(self, ty: Type) -> bool:
         """asdict() and astuple() would convert values inside this one."""

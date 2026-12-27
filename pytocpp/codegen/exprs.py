@@ -62,7 +62,20 @@ class ExpressionMixin(EmitterBase):
 
     def value(self, node: ast.expr, to: TypeLike, explicit: bool = False) -> Ex:
         """``node`` converted to the type ``to``."""
+        self._keep_type(node, slot(to))
         return self.types.convert(self.expr(node, to), to, explicit)
+
+    def _keep_type(self, node: ast.expr, to: Type) -> None:
+        """A list or dict of the runtime, such as os.environ, cannot become one of other types: C++ would copy it."""
+        sym = getattr(node, "sym", None)
+        if not isinstance(sym, StubValue) or not isinstance(sym.ann, ast.Subscript):
+            return
+        items = sym.ann.slice.elts if isinstance(sym.ann.slice, ast.Tuple) else [sym.ann.slice]    # type: ignore
+        if isinstance(to, Con) and any(getattr(item, "id", "") == "str" and type_of(arg) is not STR
+                                       for item, arg in zip(items, to.args)):
+            name, kind = f"{sym.module}.{sym.name}", ast.unparse(sym.ann.value)       # type: ignore[attr-defined]
+            raise self.error(f"{name} is always a {ast.unparse(sym.ann)}, but here it shares a variable with a "
+                             f"{kind} of other types", node, f"use a copy: {kind}({name})")
 
     def own(self, node: ast.expr) -> Ex:
         """``node`` with a C++ type template arguments can be deduced from."""
@@ -130,6 +143,8 @@ class ExpressionMixin(EmitterBase):
         if isinstance(sym, list) and sym and isinstance(sym[0], StubFunc):
             return self.stub_value(sym, node, want)
         if isinstance(sym, StubValue):
+            if isinstance(node, ast.Name) and sym.module == "sys" and sym.name in ("stdout", "stderr"):
+                return Ex(f"py::sys::__{sym.name}__", self.ty(node))   # what it was at the import
             return Ex(sym.cpp, self.ty(node))
         if isinstance(sym, Special):
             return self.special_value(sym, node)
@@ -308,6 +323,7 @@ class ExpressionMixin(EmitterBase):
     def _as_declared(self, ex: Ex, part: ast.expr) -> Ex:
         """`s.split() if x else [1]`: split() makes a List<Str> even where the program needs a
         List<Any>.  A variable converts it; both sides of `?:` have to agree by themselves."""
+        self._keep_type(part, slot(ex.ty))
         call = getattr(part, "call", None)
         made = isinstance(part, ast.Subscript) and isinstance(part.slice, ast.Slice) \
             or call is not None and call.kind in ("stub_func", "stub_method")

@@ -7,15 +7,16 @@ from typing import Any, Iterable, Optional, Union
 
 from ..model import (
     DYNAMIC_CLASS, BoundArg, CallInfo, ClassInfo, FuncInfo, ParamInfo, PropertyInfo, StarItem,
-    StubClass, StubFunc, VarInfo,
+    StubClass, StubFunc, StubValue, VarInfo,
 )
 from ..types import (
-    ANY, BOOL, BOTTOM, INT, NONE, STR, ClassT, Con, FuncT, InstT, TupleT, Type, Var,
+    ANY, BOOL, BOTTOM, INT, NONE, STR, ClassT, Con, FuncT, InstT, ModuleT, TupleT, Type, Var,
     type_of,
 )
 from .engine import REFERENCES, FuncRef, SpecialRef, StubRef
 from .patterns import PAny
 from .formats import Shape
+from .symbols import is_special
 from .stubcalls import Arg, StubCallMixin
 
 
@@ -545,9 +546,6 @@ class CallMixin(StubCallMixin):
                 recv_node, recv, args = args[0].node, self.expr(args[0].node), args[1:]  # type: ignore
                 if self.pending(recv):
                     return BOTTOM
-        if name in ("max", "min") and kind == "stub_func" and args and args[0].starred \
-                and sum(a.name is None for a in args) == 1:
-            args[0] = Arg(args[0].node.value, args[0].type)   # type: ignore[union-attr]
         if name == "zip" and any(a.starred for a in args):
             return self._zip_star(node)
         funcs = ref.funcs
@@ -627,20 +625,23 @@ class CallMixin(StubCallMixin):
         if len(node.args) not in count:
             raise self.fail(f"{name}() called with {len(node.args)} arguments", node)
 
+    def _std_stream(self, node: ast.expr) -> Optional[str]:
+        """'stdout' or 'stderr' for the streams of sys themselves."""
+        symbol = getattr(node, "sym", None)
+        if isinstance(node, ast.Attribute) and isinstance(getattr(node.value, "ty", None), ModuleT):
+            symbol = self.lookup.member(node.value.ty.mod, node.attr)
+        known = isinstance(symbol, StubValue) and symbol.module == "sys" and symbol.name in ("stdout", "stderr")
+        return symbol.name if known else None
+
     def s_print(self, node: ast.Call) -> Type:
         for a in node.args:
             self.item_type(a)
         for k in node.keywords:
             if k.arg == "file":
-                target = ast.unparse(k.value)
-                if target.rpartition(".")[2] not in ("stderr", "stdout"):
-                    self.box(self.expr(k.value))
+                self.box(self.expr(k.value))
+                k.value.std_stream = self._std_stream(k.value)   # type: ignore[attr-defined]
+                if k.value.std_stream is None:                # type: ignore[attr-defined]
                     self.by_name("write", *(["flush"] if any(o.arg == "flush" for o in node.keywords) else []))
-                    continue
-                k.value.ty = ANY                              # type: ignore[attr-defined]
-                for n in ast.walk(k.value):
-                    if isinstance(n, ast.expr):
-                        n.ty = ANY                            # type: ignore[attr-defined]
             elif k.arg in ("sep", "end", "flush"):
                 self.expr(k.value)
             else:
@@ -685,8 +686,20 @@ class CallMixin(StubCallMixin):
             return None
         return made[0] if len(made) == 1 else BOTTOM if BOTTOM in made else ANY
 
+    def _none_type(self, spec: ast.expr) -> ast.expr:
+        """`type(None)` among the classes of isinstance() is None there."""
+        if isinstance(spec, ast.Tuple):
+            spec.elts = [self._none_type(e) for e in spec.elts]
+        elif isinstance(spec, ast.BinOp):
+            spec.left, spec.right = self._none_type(spec.left), self._none_type(spec.right)
+        elif isinstance(spec, ast.Call) and len(spec.args) == 1 and isinstance(spec.args[0], ast.Constant) \
+                and spec.args[0].value is None and is_special(getattr(spec.func, "sym", None), "type"):
+            return ast.copy_location(ast.Constant(None), spec)
+        return spec
+
     def s_isinstance(self, node: ast.Call) -> Type:
         self._plain(node, (2,))
+        node.args[1] = self._none_type(node.args[1])
         self.comparable(node.args[0])
         node.classes = self.class_operand(node.args[1])       # type: ignore[attr-defined]
         if DYNAMIC_CLASS in node.classes:                     # type: ignore[attr-defined]
@@ -950,10 +963,24 @@ class CallMixin(StubCallMixin):
         call.target, call.recv = "dataclass_fields", node.args[0]
         if self.pending(t):
             return BOTTOM
-        if not isinstance(t, (InstT, ClassT)) or not getattr(t.cls, "is_dataclass", False):
+        if t is ANY or isinstance(t, InstT) and not t.cls.is_dataclass:    # the object itself knows them, or TypeError
+            self.box(t)
+            call.target = "dataclass_fields_of"
+        elif not isinstance(t, (InstT, ClassT)) or not getattr(t.cls, "is_dataclass", False):
             return self.error("fields() needs a dataclass that is known when translating", node)
         item = Con(self.registry.module("dataclasses").classes["Field"])       # type: ignore[union-attr]
         return self.memo(node, "fields", lambda: Con(self.registry.cls("tuple"), (Var(item),)))
+
+    def s_is_dataclass(self, node: ast.Call) -> Type:
+        self._plain(node, (1,))
+        call: CallInfo = node.call                            # type: ignore[attr-defined]
+        t = self.ref(node.args[0])
+        call.target, call.recv = "dataclass_is", node.args[0]
+        if isinstance(t, REFERENCES) and not isinstance(t, ClassT):
+            self.expr(node.args[0])
+        elif isinstance(t, InstT) and t.cls.all_subclasses():
+            self.box(t)
+        return BOOL
 
     def s_astuple(self, node: ast.Call) -> Type:
         return self._as_container(node, "astuple")

@@ -54,6 +54,25 @@ inline Any next_any(const Any& x) {
   throw_type_error("'" + type_name_std(x) + "' object is not an iterator");
 }
 
+// The arguments of max(a, *more).  Just one is what max() goes through, as in max([1, 2]).
+template <class T>
+List<T> _several_args(const List<T>& args, const Str& name) {
+  if (args.size() == 0) throw_type_error(std::string(name.view()) + " expected at least 1 argument, got 0");
+  if (args.size() > 1) return args;
+  if constexpr (std::same_as<T, Any> || std::same_as<T, Str>) {
+    List<T> items = List<T>::make();
+    if constexpr (std::same_as<T, Str>) {
+      for (const Str& c : args[0]) items.append(c);
+    } else {
+      for (const Any& x : iter_any(args[0])) items.append(x);
+    }
+    return items;
+  } else {
+    iter_any(Any(args[0]));                                   // TypeError: 'int' object is not iterable
+    throw_error<NotImplementedError>(std::string(name.view()) + "(*x) where x holds a single collection is not supported");
+  }
+}
+
 namespace detail {
 // The index in x[i]; TypeError "list indices must be integers or slices, not str".
 inline Int sequence_index(const Any& key, const char* type) {

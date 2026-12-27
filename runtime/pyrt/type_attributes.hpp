@@ -34,11 +34,30 @@ inline constexpr TypeAttributes kTypeAttributes[] = {
     {"Condition",
      " __enter__ __exit__ notify notifyAll notify_all wait wait_for ",
      ""},
+    {"Context",
+     " Etiny Etop __copy__ abs add canonical clear_flags clear_traps compare compare_signal compare_total "
+     "compare_total_mag copy copy_abs copy_decimal copy_negate copy_sign create_decimal create_decimal_from_float "
+     "divide divide_int divmod exp fma is_canonical is_finite is_infinite is_nan is_normal is_qnan is_signed "
+     "is_snan is_subnormal is_zero ln log10 logb logical_and logical_invert logical_or logical_xor max max_mag min "
+     "min_mag minus multiply next_minus next_plus next_toward normalize number_class plus power quantize radix "
+     "remainder remainder_near rotate same_quantum scaleb shift sqrt subtract to_eng_string to_integral "
+     "to_integral_exact to_integral_value to_sci_string ",
+     " Emax Emin capitals clamp prec rounding "},
     {"Counter",
      " __add__ __and__ __class_getitem__ __contains__ __delitem__ __getitem__ __iadd__ __iand__ __ior__ __isub__ "
      "__iter__ __len__ __missing__ __neg__ __or__ __pos__ __reversed__ __ror__ __setitem__ __sub__ clear copy "
      "elements fromkeys get items keys most_common pop popitem setdefault subtract total update values ",
      ""},
+    {"Decimal",
+     " __abs__ __add__ __bool__ __ceil__ __complex__ __copy__ __deepcopy__ __divmod__ __float__ __floor__ "
+     "__floordiv__ __int__ __mod__ __mul__ __neg__ __pos__ __pow__ __radd__ __rdivmod__ __rfloordiv__ __rmod__ "
+     "__rmul__ __round__ __rpow__ __rsub__ __rtruediv__ __sub__ __truediv__ __trunc__ adjusted as_integer_ratio "
+     "as_tuple canonical compare compare_signal compare_total compare_total_mag conjugate copy_abs copy_negate "
+     "copy_sign exp fma from_float is_canonical is_finite is_infinite is_nan is_normal is_qnan is_signed is_snan "
+     "is_subnormal is_zero ln log10 logb logical_and logical_invert logical_or logical_xor max max_mag min min_mag "
+     "next_minus next_plus next_toward normalize number_class quantize radix remainder_near rotate same_quantum "
+     "scaleb shift sqrt to_eng_string to_integral to_integral_exact to_integral_value ",
+     " imag real "},
     {"Event",
      " clear isSet is_set set wait ",
      ""},

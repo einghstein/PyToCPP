@@ -105,6 +105,10 @@ attributes by name, so most of it stays dynamic. Try
 generators that wait for events, and it compares planning rules on several threads. Try
 `./py2cpp examples/harbor/main.py --run -- run examples/harbor/scenarios/small.toml`.
 
+`examples/forge/` is a small build tool (14 files, 1,200 lines): it reads tasks from an INI file, finds out
+which of them are out of date, runs their commands on several threads and writes reports. Try
+`./py2cpp examples/forge/main.py --run -- -C examples/forge/demo run all`.
+
 ## What works
 
 - **Language:** functions, closures, decorators (on functions, methods and classes), generators, comprehensions, `match`,
@@ -124,14 +128,16 @@ generators that wait for events, and it compares planning rules on several threa
   `print(..., file=f)` (`f` can be an object of your own with a `write` method),
   `read_bytes()`, `sys.stdin.buffer` and `sys.stdout.buffer`, `io.StringIO` and `io.BytesIO`.
   Text files are in UTF-8 (with or without a byte order mark), ASCII or Latin-1
-- **Library:** `argparse base64 binascii bisect collections copy csv datetime enum fractions
-  functools hashlib heapq hmac io itertools json logging math operator os pathlib queue random
-  re shutil socket statistics string struct sys tempfile textwrap threading time tomllib`,
-  `concurrent.futures` and `urllib.parse`, each with its commonly used functions, and
-  `types.SimpleNamespace`, `html.escape`, `xml.sax.saxutils.escape`, `zlib.crc32` and
-  `zlib.adler32`. Seeded `random` gives the same numbers as
-  Python.
-- `unicodedata`, `platform`, `warnings` (messages without file and line) and the `punycode` encoding
+- **Library:** `argparse base64 binascii bisect calendar codecs collections colorsys configparser
+  contextlib copy csv datetime decimal difflib enum errno fnmatch fractions functools getopt glob
+  graphlib hashlib heapq hmac html io itertools json keyword logging math operator os pathlib
+  platform pprint queue random re sched secrets shlex shutil socket stat statistics string struct
+  subprocess sys tempfile textwrap threading time timeit tomllib traceback uuid`,
+  `concurrent.futures`, `urllib.parse` and `xml.etree.ElementTree`, each with its commonly used
+  functions, and `types.SimpleNamespace`, `xml.sax.saxutils.escape`, `zlib.crc32` and
+  `zlib.adler32`. Seeded `random` gives the same numbers as Python, and `decimal` the same digits.
+  The [guide](docs/GUIDE.md#supported-modules) says what is missing in each
+- `unicodedata`, `warnings` (messages without file and line) and the `punycode` encoding
 - **pygame:** what simple 2D games use, nearly always with the same pixels as pygame; see [Games](#games)
 
 ## Installed packages
@@ -239,10 +245,12 @@ Not there: `joystick`, `surfarray`, `sndarray`, `gfxdraw`, `freetype`, `FRect`, 
 - `f(*x)` and `[*x]` with something that cannot be looped over raise `TypeError` as in
   Python, but the message is the shorter `'NoneType' object is not iterable`.
 - `logging` shows an exception without the lines of the program that led to it.
-- Uncaught exceptions print the final error line, without the list of calls.
+- Uncaught exceptions print the final error line, without the list of calls. The text from
+  `traceback` has no lines of the program either.
+- `max(*x)` and `min(*x)` stop with `NotImplementedError` if `x` holds a single list or other collection.
 
 **Missing parts:** `re` has no `\N{...}`; `csv` has no dialects, `escapechar`
-or `strict`.
+or `strict`. For the other modules see the [guide](docs/GUIDE.md#supported-modules).
 
 A type hint is a hint: if the program passes something else, the variable becomes
 dynamic instead of being converted.

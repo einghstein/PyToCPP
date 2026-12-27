@@ -313,6 +313,7 @@ class Program:
     classes: list[ClassInfo] = field(default_factory=list)   # bases before subclasses
     functions: list[FuncInfo] = field(default_factory=list)  # every one, also nested
     uses_threads: bool = False
+    replaces_streams: bool = False          # it assigns to sys.stdout or sys.stderr
     stub_modules: set[str] = field(default_factory=set)      # e.g. {'math', 'heapq'}
     dynamic_attrs: set[str] = field(default_factory=set)     # names read/written on Any
     open_attrs: dict[ClassInfo, set[str]] = field(default_factory=dict)   # by getattr, setattr

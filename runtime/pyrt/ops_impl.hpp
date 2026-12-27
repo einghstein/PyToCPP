@@ -425,12 +425,21 @@ auto divmod(const A& a, const B& b) {
     const double x = detail::num_double(a), y = detail::num_double(b);
     if (y == 0) throw_zero_division("float divmod()");
     return Tuple<double, double>(floordiv(x, y), mod(x, y));
+  } else if constexpr (requires { a->__divmod__(b); }) {
+    return Any(a->__divmod__(b));
+  } else if constexpr (requires { b->__rdivmod__(a); }) {
+    return Any(b->__rdivmod__(a));
   } else {
     const Any x(a), y(b);
     if (detail::is_integer(x) && detail::is_integer(y)) return Any(divmod(x.as_int(), y.as_int()));
     if (detail::is_number(x) && detail::is_number(y)) return Any(divmod(detail::number_as_double(x), detail::number_as_double(y)));
     if (!x.is_object() && !y.is_object())
       throw_type_error("unsupported operand type(s) for divmod(): '" + type_name_std(x) + "' and '" + type_name_std(y) + "'");
+    Object *const left = x.object(), *const right = y.object();
+    Any result;
+    if ((left && left->py_divmod(y, false, result)) || (right && right->py_divmod(x, true, result))) return result;
+    if (left ? left->py_has_divmod() : right->py_has_divmod())
+      throw_type_error("unsupported operand type(s) for divmod(): '" + detail::shown_type(x) + "' and '" + detail::shown_type(y) + "'");
     if (x.is_object() && x.hasattr("__divmod__")) return x.call_method("__divmod__", y);
     return Any(Tuple<Any, Any>(binop(BinOp::FloorDiv, x, y), binop(BinOp::Mod, x, y)));
   }

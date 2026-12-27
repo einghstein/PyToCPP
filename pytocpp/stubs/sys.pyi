@@ -93,6 +93,8 @@ class _StdOut:
 stdin: _StdIn
 stdout: _StdOut
 stderr: _StdOut
+__stdout__: _StdOut
+__stderr__: _StdOut
 
 def exit(status: Any = None) -> NoReturn: ...
 def getrecursionlimit() -> int: ...

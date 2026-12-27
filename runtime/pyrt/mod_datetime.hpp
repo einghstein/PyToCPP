@@ -136,6 +136,14 @@ class timedelta : public Object {
   bool py_gt(const Any& other) override { return compare(other, ">") > 0; }
   bool py_ge(const Any& other) override { return compare(other, ">=") >= 0; }
   [[gnu::cold]] bool py_binop(BinOp op, const Any& other, bool reflected, Any& result) override;
+  [[gnu::cold]] bool py_divmod(const Any& other, bool reflected, Any& result) override {
+    Any quotient, rest;
+    if (!detail::as<timedelta>(other) || !py_binop(BinOp::FloorDiv, other, reflected, quotient) ||
+        !py_binop(BinOp::Mod, other, reflected, rest)) return false;
+    result = Tuple<Any, Any>(quotient, rest);
+    return true;
+  }
+  bool py_has_divmod() override { return true; }
   bool py_unary(UnaryOp op, Any& result) override {
     if (op == UnaryOp::Invert) return false;
     result = op == UnaryOp::Neg ? from_micros(-micros_) : op == UnaryOp::Abs ? __abs__() : self(this);
@@ -570,7 +578,7 @@ DeltaRef floordiv(const DeltaRef& a, const N& n) {
   return timedelta::from_micros(detail::floor_div<detail::Wide>(a->micros(), Int(n).to_i64()));
 }
 inline DeltaRef mod(const DeltaRef& a, const DeltaRef& b) {
-  if (b->micros() == 0) throw_error<ZeroDivisionError>("integer division or modulo by zero");
+  if (b->micros() == 0) throw_error<ZeroDivisionError>("integer modulo by zero");
   return timedelta::from_micros(detail::floor_mod(a->micros(), b->micros()));
 }
 

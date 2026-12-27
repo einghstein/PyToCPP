@@ -78,6 +78,13 @@ class Fraction final : public Object {
   bool py_gt(const Any& other) override { return ordered(other, [](const auto& a, const auto& b) { return a > b; }) || (!comparable(other) && Object::py_gt(other)); }
   bool py_ge(const Any& other) override { return ordered(other, [](const auto& a, const auto& b) { return a >= b; }) || (!comparable(other) && Object::py_ge(other)); }
   [[gnu::cold]] bool py_binop(BinOp op, const Any& other, bool reflected, Any& result) override;
+  [[gnu::cold]] bool py_divmod(const Any& other, bool reflected, Any& result) override {
+    Any quotient, rest;
+    if (!py_binop(BinOp::FloorDiv, other, reflected, quotient) || !py_binop(BinOp::Mod, other, reflected, rest)) return false;
+    result = Tuple<Any, Any>(quotient, rest);
+    return true;
+  }
+  bool py_has_divmod() override { return true; }
   bool py_unary(UnaryOp op, Any& result) override {
     switch (op) {
       case UnaryOp::Neg: result = Any(normalized(-n_, d_)); return true;
@@ -137,7 +144,11 @@ class Fraction final : public Object {
       return {get<0>(r), get<1>(r)};
     }
     if (only_rational) throw_type_error("both arguments should be Rational instances");
-    throw_type_error("argument should be a string or a Rational instance or have the as_integer_ratio() method");
+    if (value.is_object() && value.hasattr("as_integer_ratio")) {   // a Decimal
+      const auto r = cast<Tuple<Int, Int>>(value.call_method("as_integer_ratio"));
+      return {get<0>(r), get<1>(r)};
+    }
+    throw_type_error("argument should be a string or a Rational instance");
   }
 
   static bool comparable(const Any& x) {
@@ -241,7 +252,10 @@ inline Int floor_divided(const F& a, const F& b) {
   return divided(a, b)->floor();
 }
 inline F minus(const F& a, const F& b) { return plus(a, -b->numerator(), b->denominator()); }
-inline F remainder(const F& a, const F& b) { return minus(a, times(b, floor_divided(a, b), 1)); }
+inline F remainder(const F& a, const F& b) {
+  if (b->numerator() == Int(0)) throw_zero_division("integer modulo by zero");
+  return minus(a, times(b, floor_divided(a, b), 1));
+}
 inline F power(const F& a, const Int& n) {
   const Int k = n < Int(0) ? -n : n;
   const Int up = ipow(a->numerator(), k), down = ipow(a->denominator(), k);

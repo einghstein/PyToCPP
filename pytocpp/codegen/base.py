@@ -126,7 +126,7 @@ class EmitterBase:
             return Ex("py::None", NONE)
         name = self.names.fresh(base)
         lazy = isinstance(ex.ty, Con) and ex.ty.cls.name == "Iterator"
-        if ex.ty is NONE or ex.raw or lazy:
+        if ex.ty is NONE or ex.raw or lazy or ex.code.startswith("{"):      # {"a", f()} inside a list
             kind = self.types.slot(ex.ty)
         else:
             kind = "auto"

@@ -9,6 +9,8 @@
 // Dict<K, V> handles: they can be passed wherever a dict is expected.
 #pragma once
 
+#include <functional>
+
 #include "pyrt.hpp"
 
 namespace py {
@@ -626,12 +628,13 @@ std::string factory_name() {
   else if constexpr (std::same_as<V, bool>) name = "bool";
   else if constexpr (std::same_as<V, Str>) name = "str";
   else if constexpr (requires { V::py_name; }) name = V::py_name;
-  else return "<function <lambda>>";
+  else return "";
   if (name == "deque" || name == "defaultdict" || name == "OrderedDict" || name == "Counter") name = "collections." + name;
   return "<class '" + name + "'>";
 }
 
-// A builtin class used as a default_factory: Factory<List<Int>>{}() is [].
+// A builtin class used as a default_factory: Factory<List<Int>>{}() is [].  Other callables are
+// lambdas, or a Func that knows its name.
 template <class V>
 struct Factory {
   V operator()() const {
@@ -639,6 +642,32 @@ struct Factory {
     else if constexpr (std::same_as<V, Str>) return Str("");
     else return V{};
   }
+};
+
+template <class F>
+inline constexpr bool is_factory = false;
+template <class V>
+inline constexpr bool is_factory<Factory<V>> = true;
+inline std::string lambda_repr(const void* place) {
+  char text[64];
+  std::snprintf(text, sizeof text, "<function <lambda> at 0x%012llx>", static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(place)));
+  return text;
+}
+
+// What d.default_factory gives.
+class FactoryObj final : public Object {
+ public:
+  FactoryObj(std::function<Any()> make, std::string shown) : make_(std::move(make)), shown_(std::move(shown)) {}
+  Str py_type_name() override { return shown_.starts_with("<class") ? "type" : "function"; }
+  Str py_repr() override { return shown_; }
+  Any py_call(const Args& args) override {
+    BoundArgs("default_factory", args, {}, 0);
+    return make_();
+  }
+
+ private:
+  std::function<Any()> make_;
+  std::string shown_;
 };
 
 template <class K, class V>
@@ -668,8 +697,12 @@ class DefaultDictObj final : public DictObj<K, V> {
   Str py_type_name() override { return "defaultdict"; }
   Str py_repr() override { return detail::wrapped_repr("defaultdict(" + factory_repr + ", ", this); }
   Any py_getattr(std::string_view name) override {
-    if (name == "default_factory") return Any(factory);
+    if (name == "default_factory") return factory_value();
     return DictObj<K, V>::py_getattr(name);
+  }
+  Any factory_value() const {
+    if (factory.is_none()) return None;
+    return Any(Ref<Object>(new FactoryObj([make_value = factory] { return Any(make_value()); }, factory_repr)));
   }
 };
 
@@ -685,6 +718,7 @@ class DefaultDict : public Dict<K, V> {
   explicit DefaultDict(object_type* p) noexcept : Dict<K, V>(p) {}
 
   static DefaultDict make() { return DefaultDict(new object_type); }
+  Any default_factory() const { return this->get()->factory_value(); }
   template <class F>
   static DefaultDict make(F factory) {
     DefaultDict d = make();
@@ -697,7 +731,7 @@ class DefaultDict : public Dict<K, V> {
       if constexpr (Handle<F>) {
         o.factory_repr = repr(factory).to_std();
       } else {
-        o.factory_repr = factory_name<value_t<decltype(factory())>>();
+        o.factory_repr = is_factory<F> ? factory_name<value_t<decltype(factory())>>() : lambda_repr(&o);
       }
       o.factory = [factory]() mutable { return to_value<V>(factory()); };
     }

@@ -9,8 +9,6 @@
 
 #include "mod_os.hpp"
 
-#undef st_mtime  // a <sys/stat.h> macro, and the name of a stat_result field
-
 namespace py {
 namespace pathlib {
 
@@ -20,24 +18,7 @@ using Pure = Ref<PurePosixPath>;
 using P = Ref<Path>;
 
 // os.stat_result, the fields programs use.
-class StatResult final : public Object {
- public:
-  explicit StatResult(const struct ::stat& s) : s_(s) {}
-  Int st_size() const { return static_cast<std::int64_t>(s_.st_size); }
-  Int st_mode() const { return static_cast<std::int64_t>(s_.st_mode); }
-  double st_mtime() const { return static_cast<double>(s_.st_mtim.tv_sec) + static_cast<double>(s_.st_mtim.tv_nsec) * 1e-9; }
-  Str py_type_name() override { return "stat_result"; }
-  std::string_view py_module() override { return "os"; }
-  Any py_getattr(std::string_view name) override {
-    if (name == "st_size") return st_size();
-    if (name == "st_mode") return st_mode();
-    if (name == "st_mtime") return st_mtime();
-    return Object::py_getattr(name);
-  }
-
- private:
-  struct ::stat s_;
-};
+using StatResult = os::stat_result;
 
 namespace detail {
 using Parts = std::vector<std::string>;
@@ -442,11 +423,14 @@ class Path final : public PurePosixPath {
     struct ::stat s{};
     return ::lstat(text_.c_str(), &s) == 0 && S_ISLNK(s.st_mode);
   }
-  Ref<StatResult> stat() const {
-    struct ::stat s{};
-    if (::stat(text_.c_str(), &s) != 0) throw_os_error(str_);
-    return Ref<StatResult>(new StatResult(s));
-  }
+  Ref<StatResult> stat(bool follow_symlinks = true) const { return os::stat(str_, follow_symlinks); }
+  Ref<StatResult> lstat() const { return os::lstat(str_); }
+  void chmod(const Int& mode) const { os::chmod(str_, mode); }
+  template <class T>
+  void symlink_to(const T& target, bool = false) const { os::symlink(FsPath(target), str_); }
+  template <class T>
+  bool samefile(const T& other) const { return os_path::samefile(str_, FsPath(other)); }
+  P readlink() const { return from(os::readlink(str_).to_std()); }
   void mkdir(const Int& mode = 0777, bool parents = false, bool exist_ok = false) const {
     if (::mkdir(text_.c_str(), static_cast<mode_t>(mode.to_i64())) == 0) return;
     const int error = errno;
@@ -593,6 +577,11 @@ class Path final : public PurePosixPath {
       return open_any(a.get<Str>(0, "r"), a.get<Int>(1, -1), a.get<Str>(2, None), a.get<Str>(3, None), a.get<Str>(4, None));
     }
     if (method == "write_bytes") return write_bytes(one("data"));
+    if (method == "chmod") return chmod(cast<Int>(one("mode"))), Any();
+    if (method == "samefile") return samefile(one("other_path"));
+    if (method == "symlink_to") return symlink_to(one("target")), Any();
+    if (method == "lstat") return Any(lstat());
+    if (method == "readlink") return Any(readlink());
     static constexpr std::string_view plain[] = {"exists", "is_file", "is_dir", "is_symlink", "stat", "rmdir", "iterdir", "read_bytes", "resolve", "absolute", "expanduser"};
     if (std::ranges::find(plain, method) == std::end(plain)) return PurePosixPath::py_call_method(method, args);
     BoundArgs(method, args, {}, 0);

@@ -167,10 +167,10 @@ inline const char* binop_symbol(BinOp op) {
 namespace detail {
 
 inline std::string type_of(Object& o);  // "datetime.date", "Point"
+inline std::string shown_type(const Any& v) { return v.object() ? type_of(*v.object()) : type_name_std(v); }
 
 [[noreturn]] PYRT_COLD inline void unsupported(BinOp op, const Any& a, const Any& b, bool in_place) {
-  const auto shown = [](const Any& v) { return v.object() ? type_of(*v.object()) : type_name_std(v); };
-  const std::string x = shown(a), y = shown(b);
+  const std::string x = shown_type(a), y = shown_type(b);
   const auto byte_string = [](const std::string& name) { return name == "bytes" || name == "bytearray"; };
   const auto sequence = [&](const Any& v, const std::string& name) {
     return v.is_str() || name == "list" || name == "tuple" || byte_string(name);

@@ -57,15 +57,8 @@ inline void watch_stack(void* stack, std::size_t guard_bytes) {
 
 // ---- Uncaught exceptions ----------------------------------------------------------
 namespace detail {
-inline void append_traceback(std::string& text, BaseException& e) {
-  if (e.__cause__) {
-    append_traceback(text, *e.__cause__);
-    text += "\nThe above exception was the direct cause of the following exception:\n\n";
-  } else if (e.__context__ && !e.__suppress_context__) {
-    append_traceback(text, *e.__context__);
-    text += "\nDuring handling of the above exception, another exception occurred:\n\n";
-  }
-  if (e.py_raised) text += "Traceback (most recent call last):\n";
+// "ValueError: message" and the notes, each with a newline.
+inline void append_exception(std::string& text, BaseException& e) {
   if (const auto module = e.py_module(); module != "builtins" && module != "__main__") (text += module) += '.';
   text += e.py_type_name().view();
   std::string message;
@@ -78,6 +71,17 @@ inline void append_traceback(std::string& text, BaseException& e) {
   text += '\n';
   if (!is_none(e.__notes__))
     for (const Any& note : e.__notes__) (text += str(note).view()) += '\n';
+}
+inline void append_traceback(std::string& text, BaseException& e) {
+  if (e.__cause__) {
+    append_traceback(text, *e.__cause__);
+    text += "\nThe above exception was the direct cause of the following exception:\n\n";
+  } else if (e.__context__ && !e.__suppress_context__) {
+    append_traceback(text, *e.__context__);
+    text += "\nDuring handling of the above exception, another exception occurred:\n\n";
+  }
+  if (e.py_raised) text += "Traceback (most recent call last):\n";
+  append_exception(text, e);
 }
 }  // namespace detail
 

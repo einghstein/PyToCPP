@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import ast
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Optional, Union
 
 from ..errors import TranslateError
+from ..loader import LIBRARY
 from ..model import (
     ClassInfo, FuncInfo, ModuleInfo, Special, StubModule, StubValue, TypeAlias,
 )
@@ -120,6 +122,9 @@ class Lookup:
             return self.deref(names[name])
         if name in module.submodules:
             return module.submodules[name]
+        if LIBRARY in Path(module.path).parents:              # contextlib.contextmanager
+            specials = self.registry.module(module.name)
+            return specials.specials.get(name) if specials is not None else None
         return None
 
     def stub_member(self, module: StubModule, name: str) -> Any:

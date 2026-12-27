@@ -239,6 +239,9 @@ class Resolver(ast.NodeTransformer):
             made = self._partial(node)
             if made is not None:
                 return self.visit(made)
+        if name in ("max", "min") and isinstance(callee, list) and callee[0].module.name == "builtins" \
+                and any(isinstance(a, ast.Starred) for a in node.args):
+            self._several(node, name)
         if isinstance(callee, list) and callee[0].expands and not node.keywords and not any(
                 isinstance(a, ast.Starred) for a in node.args):
             node.func = self._expand(callee[0], node.func)
@@ -261,6 +264,17 @@ class Resolver(ast.NodeTransformer):
                                               for a in node.args):
             return self._expand_items(callee[0], node)
         return node
+
+    def _several(self, node: ast.Call, name: str) -> None:
+        """`max(a, *more)` is `max([a, *more])`, but Python treats a single argument differently."""
+        if any(k.arg == "default" for k in node.keywords):
+            raise self.fail(f"{name}(*x, default=...) is not supported", node, f"write {name}(x, default=...)")
+        values = ast.Call(ast.Name("_several_args", ast.Load()),
+                          [ast.List(node.args, ast.Load()), ast.Constant(name)], [])
+        for n in ast.walk(values):
+            if isinstance(n, ast.expr) and not hasattr(n, "lineno"):
+                ast.copy_location(n, node)
+        node.args = [values]
 
     def _partial(self, node: ast.Call) -> Optional[ast.Lambda]:
         """`partial(int, base=2)` is `lambda x: int(x, base=2)`: a function of the library may

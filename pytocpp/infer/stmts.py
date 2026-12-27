@@ -312,6 +312,12 @@ class StatementMixin(CallMixin):
         name = node.attr
         if isinstance(base, ModuleT):
             info = self.lookup.member(base.mod, name)
+            if base.mod.is_stub and base.mod.name == "sys" and name in ("stdout", "stderr"):
+                self.box(t)
+                self.by_name("write", "flush", "isatty", "fileno", "close")
+                self.program.replaces_streams = True
+                self.access(node, "stream", info)
+                return
             if not isinstance(info, VarInfo):
                 raise self.fail(f"cannot assign to '{name}' of module '{base.mod.name}'", node)
             self.access(node, "module", info)
@@ -352,6 +358,9 @@ class StatementMixin(CallMixin):
         owner = next(c for c in cls.mro if name in c.attrs)
         place = self.stub_attr_type(node, owner, (owner, attr), base)
         if place is FLOAT:                                    # what arrives is converted: v.x = 1
+            node.ty = place                                   # type: ignore[attr-defined]
+        elif cls.is_exception and name == "args":             # a tuple of any length
+            self.box(t)
             node.ty = place                                   # type: ignore[attr-defined]
 
     def _store_dynamic(self, node: ast.Attribute, base: Type, name: str, t: Type) -> None:
@@ -423,6 +432,9 @@ class StatementMixin(CallMixin):
         info = self.builder.field(cls, name, node)
         if info is None:                                      # belongs to the runtime base class
             self.access(node, "stubattr", None)
+            if cls.is_exception and name == "args":
+                self.box(t)
+                node.ty = self.memo(node, "args", lambda: Con(self.registry.cls("tuple"), (Var(ANY),)))   # type: ignore
             return
         if not getattr(info, "prepared", False):
             self.prepare_attribute(info.owner, info)
