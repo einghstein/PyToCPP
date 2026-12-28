@@ -11,7 +11,7 @@ import os
 import re
 import sys
 import time
-from typing import Any, Iterable, Mapping, Optional
+from typing import ClassVar, Any, Iterable, Mapping, Optional
 
 from _logging import LogRecord, current_exception, exception_text, thread_name
 
@@ -383,6 +383,8 @@ lastResort: Optional[Handler] = _StderrHandler(WARNING)
 
 # -- loggers ---------------------------------------------------------------------------
 class Logger(Filterer):
+    manager: ClassVar[Manager]
+
     def __init__(self, name: str, level: Any = NOTSET):
         super().__init__()
         self.name = name
@@ -574,6 +576,22 @@ root = Logger("root", WARNING)
 _loggers: dict[str, Logger] = {}
 
 
+class PlaceHolder:
+    """Stands in Manager.loggerDict for a parent nobody asked for yet."""
+
+
+class Manager:
+    def __init__(self, rootnode: Logger):
+        self.root = rootnode
+        self.loggerDict: dict[str, Any] = {}
+
+    def getLogger(self, name: str) -> Logger:
+        return getLogger(name)
+
+
+Logger.manager = Manager(root)
+
+
 def getLogger(name: Optional[str] = None) -> Logger:
     if not name or name == "root":
         return root
@@ -593,6 +611,13 @@ def getLogger(name: Optional[str] = None) -> Logger:
         if other.parent is parent and other.name.startswith(name + "."):
             other.parent = made
     _loggers[name] = made
+    known = Logger.manager.loggerDict
+    known[name] = made
+    end = name.rfind(".")
+    while end > 0:
+        if name[:end] not in known:
+            known[name[:end]] = PlaceHolder()
+        end = name.rfind(".", 0, end)
     return made
 
 

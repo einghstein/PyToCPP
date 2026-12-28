@@ -4,7 +4,7 @@ from __future__ import annotations
 import ast
 from typing import Callable, Optional
 
-from ..model import ClassInfo, FuncInfo, PropertyInfo, StubFunc, VarInfo
+from ..model import ClassInfo, FuncInfo, PropertyInfo, StubFunc, StubValue, VarInfo
 from ..names import cpp_ident
 from ..types import (ANY, BOOL, FLOAT, INT, NONE, STR, Con, InstT, TupleT, Type, TypeLike, Var,
                      type_of)
@@ -191,6 +191,10 @@ class AssignMixin(EmitterBase):
             self.out.line(f"{target.code}->set({self._index(node.slice, base).code}, {ex.code});")
         elif base.cls.name in ("bytearray", "memoryview"):  # checks the value itself
             self.out.line(f"{target.code}.set({self._index(node.slice, base).code}, {ex.code});")
+        elif self._is_dict(base) and isinstance(getattr(node.value, "sym", None), StubValue):    # os.environ
+            texts = [x.code if x.ty is STR else f"py::os::env_text({self.types.convert(x, ANY, explicit=True).code})"
+                     for x in (self.expr(node.slice), ex)]
+            self.out.line(f"{target.code}.set({', '.join(texts)});")
         elif self._is_dict(base):
             key = self.value(node.slice, base.args[0])
             self.out.line(f"{target.code}.set({key.code}, {self.types.convert(ex, elem).code});")

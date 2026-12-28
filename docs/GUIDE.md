@@ -191,7 +191,8 @@ including small differences in behaviour.
 - `async`/`await`, `eval`, `exec`, metaclasses
 - complex numbers, `memoryview.cast()`, and `re` on bytes
 - `__new__`, `__getattr__`, `__del__`, descriptors, and most uses of `__dict__`
-- classes based on `list`, `dict` or another built-in type (exceptions are fine)
+- classes based on `list`, `dict` or another built-in type (exceptions are fine, and so are a `tuple`
+  whose length `__new__` fixes and `io.BytesIO`)
 - NumPy, pandas and other packages written in C, except pygame. Installed packages in plain Python
   can work, see the [README](../README.md#installed-packages)
 

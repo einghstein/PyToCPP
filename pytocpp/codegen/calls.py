@@ -920,7 +920,7 @@ class CallMixin(EmitterBase):
     def _stub_class_value(self, cls: StubClass, node: ast.expr, want: Optional[Type]) -> Ex:
         converters = {"int": "py::int_", "float": "py::float_", "bool": "py::bool_",
                       "str": "py::str", "bytes": "py::bytes_", "bytearray": "py::bytearray_",
-                      "memoryview": "py::memoryview_"}
+                      "memoryview": "py::memoryview_", "range": "py::range"}
         ty = want if isinstance(want, FuncT) else self.ty(node)
         result = type_of(ty.ret) if isinstance(ty, FuncT) else None
         count = len(ty.params) if isinstance(ty, FuncT) else 1
@@ -948,6 +948,9 @@ class CallMixin(EmitterBase):
                 kinds = [_PRIM_ANN.get(ann_name(p.ann)) for p in init[0].params if p.kind == "pos"]
                 names = [self.types.convert(Ex(n, slot(p)), kind or slot(p)).code
                          for n, p, kind in zip(names, ty.params, [*kinds, *[None] * count])]
+            if cls.name == "range":
+                names = [f"py::to_index({n})" if slot(p) is ANY else self.types.convert(Ex(n, slot(p)), INT).code
+                         for n, p in zip(names, ty.params)]
             empty = _EMPTY.get(cls.name) if count == 1 and type_of(ty.params[0]) is ANY else None
             alone = f', .params = {{""}}, .defaults = {{{empty}}}' if empty else ""         # int()
             return Ex(f"[]({head}) {{ return {make}({', '.join(names)}); }}", ty, raw=True,
@@ -1099,6 +1102,11 @@ class CallMixin(EmitterBase):
         if isinstance(ty, FuncT):
             names = [f"x{i + 1}" for i in range(len(ty.params))]
             head = ", ".join(f"{self.types.slot(p)} {n}" for p, n in zip(ty.params, names))
+            for i, p in enumerate(ty.params):                  # pattern.sub called with values of any type
+                kinds = {_PRIM_ANN.get(ann_name(taken[i].ann)) if i < len(taken) else None for taken in
+                         ([q for q in s.params if q.kind == "pos"] for s in stubs)}
+                if self.types.slot(p) == self.types.cpp(ANY) and len(kinds) == 1 and kinds <= {STR, INT, FLOAT}:
+                    names[i] = self.types.convert(Ex(names[i], ANY), kinds.pop()).code
             args = ", ".join(names)
         else:
             head, args = "const auto&... x", "x..."

@@ -4,7 +4,7 @@ from __future__ import annotations
 import ast
 from typing import Any, Optional
 
-from ..model import ClassInfo, FuncInfo, OpCall
+from ..model import ClassInfo, FuncInfo, OpCall, StubValue
 from ..stubs import find_stub_method
 from ..types import (
     ANY, BOOL, BOTTOM, FLOAT, INT, NONE, STR, ClassT, Con, FixedVar, InstT, TupleT, Type, Var,
@@ -529,6 +529,8 @@ class OperatorMixin(EngineBase):
             if base.cls.name in ("bytearray", "memoryview") and is_slice:
                 return
             args = base.cls.base_args(base, self.dict_cls) if self.is_con(base, "dict") else None
+            if args is not None and isinstance(getattr(node.value, "sym", None), StubValue):
+                return                                       # os.environ: the runtime checks what goes in
             if args is not None:
                 self.flow(index, args[0])
                 if not isinstance(args[1], FixedVar):

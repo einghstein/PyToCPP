@@ -10,6 +10,9 @@ linesep: str
 pathsep: str
 curdir: str
 pardir: str
+SEEK_SET: int
+SEEK_CUR: int
+SEEK_END: int
 
 # A real dict, filled from the process environment at program start.
 environ: dict[str, str]

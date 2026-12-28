@@ -13,6 +13,7 @@ Annotates import statements (all plain attributes on the AST node):
 from __future__ import annotations
 
 import ast
+import os
 import re
 import sys
 import warnings
@@ -23,7 +24,11 @@ from .abcs import add_mixins
 from .errors import TranslateError
 from .model import ModuleInfo, StubModule
 from .names import namespace_ident
-from .packages import Needed, drop_dead_branches, fail_missing_imports, find_installed, is_compiled, package_condition, plain_new_types, separate_imports, site_folders, split_imports
+from .package_habits import bytes_io_check, bytes_io_classes, calling_file, callers, class_asserts, \
+    closing_finalizers, hashed_class, imports_package, listed_variables, main_module, not_frozen, \
+    pattern_methods, python_2_names, turned_on, usual_not_equal
+from .tuple_classes import plain_tuple_classes
+from .packages import Needed, drop_dead_branches, fail_missing_imports, find_installed, is_compiled, package_condition, plain_new_types, separate_imports, site_folders, spell_out_vars, split_imports
 from .stubs import StubRegistry
 
 AnyModule = Union[ModuleInfo, StubModule]
@@ -82,6 +87,9 @@ class Loader:
         self.stub_modules: set[str] = set()
         self.site = site_folders()
         self.installed: Optional[dict[str, ast.Module]] = None  # the needed parts, by module
+        self.bytes_io_class = False
+        self.switches: list[tuple[str, ast.AST, str]] = []      # see closing_finalizers()
+        self.bytes_io_check: Optional[tuple[ast.AST, str]] = None
 
     def load(self) -> ModuleInfo:
         main = self._read(self.main_path.stem, self.main_path, is_main=True)
@@ -120,6 +128,15 @@ class Loader:
         else:
             self._settle_optional_imports(tree)
         plain_new_types(tree)
+        plain_tuple_classes(tree)
+        spell_out_vars(tree)
+        listed_variables(tree)
+        self._bytes_io(tree, str(path))
+        not_frozen(tree)
+        pattern_methods(tree)
+        usual_not_equal(tree)
+        hashed_class(tree)
+        class_asserts(tree)
         add_mixins(tree)
         _mark_conditions(tree, is_main)
         return module
@@ -139,6 +156,13 @@ class Loader:
                 node.level, node.module = 0, f"{folder}.{node.module}"
         self._settle_optional_imports(tree)
         plain_new_types(tree)
+        spell_out_vars(tree)
+        python_2_names(tree)
+        listed_variables(tree)
+        main_module(tree)
+        not_frozen(tree)
+        self.switches += [(*found, str(path)) for found in closing_finalizers(tree)]
+        calling_file(tree)
         separate_imports(tree)
         split_imports(tree)
         fail_missing_imports(tree, lambda n, tried: self._find(n) is None
@@ -186,7 +210,37 @@ class Loader:
         for name, tree in trees.items():
             if kinds[name] == "package":
                 needed.prune(name, tree)
+        for name, tree in trees.items():
+            if kinds[name] == "package":
+                self._calling_files(name, tree, {"": main, **trees})
+        for attribute, node, path in self.switches:
+            if any(turned_on(tree, attribute) for tree in (main, *trees.values())):
+                raise TranslateError(f"__del__ is not supported when '{attribute}' is set: finalizers are not "
+                                     "supported", node, path)
         return trees
+
+    def _calling_files(self, name: str, tree: ast.Module, trees: dict[str, ast.Module]) -> None:
+        """A package that looks for the folder of the file that calls it."""
+        for node in callers(tree):
+            package = name.split(".")[0]
+            files = [self.main_path if not other else self._find(other)[0]           # type: ignore[index]
+                     for other, t in trees.items()
+                     if other.split(".")[0] != package and imports_package(t, package)]
+            files = [Path(os.path.abspath(f)) for f in files]
+            if len({f.parent for f in files}) != 1:
+                raise TranslateError(f"'{package}' looks for the folder of the file that calls it, and files in "
+                                     "more than one folder import it", node, str(self._find(name)[0]),  # type: ignore
+                                     hint="import it from one folder only, or pass the path yourself")
+            node.value = str(files[0])
+
+    def _bytes_io(self, tree: ast.Module, path: str) -> None:
+        check, made = bytes_io_check(tree), bytes_io_classes(tree)
+        if check is not None:
+            self.bytes_io_check = (check, path)
+        self.bytes_io_class = self.bytes_io_class or made is not None
+        if self.bytes_io_class and self.bytes_io_check is not None:
+            raise TranslateError("isinstance() with BytesIO is not supported in a program with a class based on "
+                                 "BytesIO", *self.bytes_io_check)
 
     def _settle_optional_imports(self, tree: ast.Module) -> None:
         """`try: import x` / `except ImportError: ...`: decide now which one happens."""

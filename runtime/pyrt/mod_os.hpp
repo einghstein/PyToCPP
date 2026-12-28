@@ -32,7 +32,7 @@ inline std::string c_path(const Str& path) {
 // ---- os.path ------------------------------------------------------------------------
 namespace os_path {
 
-inline const Str sep = "/";
+inline const Str sep = "/", curdir = ".", pardir = "..";
 
 template <class... P>
 Str join(const FsPath& first, const P&... rest) {
@@ -131,6 +131,7 @@ inline double getmtime(const FsPath& path) {
 // ---- os --------------------------------------------------------------------------------
 namespace os {
 
+inline const Int SEEK_SET_ = 0, SEEK_CUR_ = 1, SEEK_END_ = 2;
 inline const Str name = "posix", sep = "/", linesep = "\n", pathsep = ":", curdir = ".", pardir = "..";
 
 inline const Dict<Str, Str> environ = [] {
@@ -142,6 +143,12 @@ inline const Dict<Str, Str> environ = [] {
   }
   return variables;
 }();
+
+// A key or value for os.environ whose type is only known now.
+inline Str env_text(const Any& x) {
+  if (!x.is_str()) throw_type_error("str expected, not " + type_name_std(x));
+  return x.as_str();
+}
 
 template <class D = NoneType>
 auto getenv(const Str& key, const D& otherwise = {}) {

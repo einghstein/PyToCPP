@@ -2,6 +2,8 @@
 from _pytocpp import cpp, pure
 
 sep: str
+curdir: str
+pardir: str
 
 # Path parameters are type variables: a str or a pathlib.Path.
 @pure

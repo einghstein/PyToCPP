@@ -443,3 +443,25 @@ def separate_imports(tree: ast.Module) -> None:
                                 if hasattr(part, "lineno"):
                                     ast.copy_location(part, stmt)
                             body.insert(body.index(stmt) + 1, new)
+
+
+def spell_out_vars(tree: ast.Module) -> None:
+    """`text % vars(Names)` with a class that only holds constants: a dict of them."""
+    names: dict[str, list[str]] = {}
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and not node.bases and not node.keywords and not node.decorator_list:
+            parts = [s for s in node.body if not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant)
+                                                  or isinstance(s, ast.Pass))]
+            if all(isinstance(s, ast.Assign) and all(isinstance(t, ast.Name) for t in s.targets) for s in parts):
+                names[node.name] = [t.id for s in parts for t in s.targets]          # type: ignore[attr-defined]
+    for node in ast.walk(tree):
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod) and isinstance(node.right, ast.Call) \
+                and isinstance(node.right.func, ast.Name) and node.right.func.id == "vars" \
+                and len(node.right.args) == 1 and isinstance(node.right.args[0], ast.Name) \
+                and node.right.args[0].id in names:
+            cls = node.right.args[0].id
+            new = ast.parse("{" + ", ".join(f"{n!r}: {cls}.{n}" for n in dict.fromkeys(names[cls])) + "}").body[0]
+            for part in ast.walk(new):
+                if hasattr(part, "lineno"):
+                    ast.copy_location(part, node.right)
+            node.right = new.value                           # type: ignore[attr-defined]

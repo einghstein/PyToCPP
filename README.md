@@ -149,12 +149,15 @@ harm. Anything unsupported in the parts that are needed gives an error with file
 
 Small programs that use these packages (as installed by Debian 13) print the same as in Python:
 `packaging`, `idna`, `platformdirs`, `cycler`, `dateutil.easter`, `fontTools.misc` (rounding, boxes,
-transforms), `pygments.util` and `webencodings`. That covers the functions those programs call, not whole packages.
+transforms), `pygments.util`, `webencodings`, `distro`, `cssselect`, `dotenv` and `olefile` (reading).
+That covers the functions those programs call, not whole packages.
 
 - Packages with parts in C (NumPy, pandas, lxml) are refused. If a package brings a slower version
   in Python for computers without its C part, that version is used.
-- Larger packages often need something that is missing here. `cssselect` has a class based on
-  `tuple`; others import `inspect`, `importlib` or `ast`.
+- Larger packages often need something that is missing here. BeautifulSoup, and `soupsieve` with it,
+  has classes based on `str`; others import `inspect`, `importlib` or `ast`.
+- `dotenv` looks for `.env` from the folder of the file that calls it. That folder is fixed when
+  translating, so all files that import `dotenv` must be in one folder.
 - An optional package that is not installed raises `ModuleNotFoundError` when its import runs.
 - `sys.path` holds only the folder of the translated program.
 - Big packages make compiling slower: `idna` with its tables takes about a minute.
@@ -207,7 +210,8 @@ Not there: `joystick`, `surfarray`, `sndarray`, `gfxdraw`, `freetype`, `FRect`, 
 - `vars(x)` and `x.__dict__` where the dictionary is kept or changed instead of read at once, or
   where the order of the attributes is not certain, for example because `__init__` sets one
   of them only in some cases
-- classes based on `list`, `dict`, `bytes` or another built-in type (exceptions are fine)
+- classes based on `list`, `dict`, `str` or another built-in type (exceptions are fine, and so are a
+  `tuple` whose length `__new__` fixes and `io.BytesIO`)
 - your own decorators on methods in four cases: together with `@classmethod`; above `@property`
   or `@staticmethod` (below them they work); in a class that is inside a function or another
   class; and when the decorator is itself a class

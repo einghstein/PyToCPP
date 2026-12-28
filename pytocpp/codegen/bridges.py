@@ -381,6 +381,8 @@ class BridgeMixin(EmitterBase):
         return f"py::Tuple<{types}>{{{values}}}"
 
     def _generated(self, cls: ClassInfo, out: list[Bridge]) -> None:
+        if getattr(cls.node, "is_tuple_class", False):
+            out.append(Bridge("bool", "py_is_tuple", body=["return true;"]))
         if not (cls.is_dataclass or cls.is_namedtuple):
             return
         opts = cls.dataclass_opts
