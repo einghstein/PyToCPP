@@ -155,7 +155,7 @@ That covers the functions those programs call, not whole packages.
 - Packages with parts in C (NumPy, pandas, lxml) are refused. If a package brings a slower version
   in Python for computers without its C part, that version is used.
 - Larger packages often need something that is missing here. BeautifulSoup, and `soupsieve` with it,
-  has classes based on `str`; others import `inspect`, `importlib` or `ast`.
+  has classes based on `list` and `dict` and uses `__getattr__`; others import `inspect`, `importlib` or `ast`.
 - `dotenv` looks for `.env` from the folder of the file that calls it. That folder is fixed when
   translating, so all files that import `dotenv` must be in one folder.
 - An optional package that is not installed raises `ModuleNotFoundError` when its import runs.

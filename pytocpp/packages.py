@@ -276,7 +276,7 @@ class Needed:
     def _optional(self, stmt: ast.stmt) -> Optional[set[str]]:
         """The names a statement defines, if leaving it out changes nothing else."""
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            plain = all(_last_name(d) in _PLAIN_DECORATORS for d in stmt.decorator_list)
+            plain = all(_last_name(d) in _PLAIN_DECORATORS or self._only_wraps(d) for d in stmt.decorator_list)
             return {stmt.name} if plain else None
         if isinstance(stmt, ast.Import) and all(self.is_standard(a.name) for a in stmt.names):
             if len(stmt.names) == 1:
@@ -288,9 +288,23 @@ class Needed:
             names = {t.id for t in targets}                   # type: ignore[attr-defined]
             harmless = names == {"__all__"} or stmt.value is None or all(
                 not isinstance(n, (ast.Call, ast.NamedExpr, ast.Await)) or
-                isinstance(n, ast.Call) and _last_name(n.func) in _PLAIN_CALLS for n in ast.walk(stmt.value))
+                isinstance(n, ast.Call) and (_last_name(n.func) in _PLAIN_CALLS or self._only_wraps(n))
+                for n in ast.walk(stmt.value))
             return names if harmless else None
         return None
+
+    def _only_wraps(self, call: ast.expr) -> bool:
+        """A call of a package's function that only defines functions and returns one: nothing happens yet."""
+        func = call.func if isinstance(call, ast.Call) else call
+        if not isinstance(func, ast.Name):
+            return False
+        found = [s for m in self.modules if self.find(m) == "package" for s in self.tree_of(m).body
+                 if isinstance(s, (ast.FunctionDef, ast.ClassDef)) and s.name == func.id]
+        return len(found) == 1 and isinstance(found[0], ast.FunctionDef) and all(
+            isinstance(s, ast.FunctionDef) and all(_last_name(d) in ("property", "setter", "wraps")
+                                                   for d in s.decorator_list)
+            or isinstance(s, ast.Return) and isinstance(s.value, ast.Name)
+            or isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant) for s in found[0].body)
 
     def _keep(self, stmt: ast.stmt, module: str) -> None:
         self.kept.add(id(stmt))
@@ -303,7 +317,8 @@ class Needed:
         closed = all(_last_name(b) in _PLAIN_BASES or self._from_package(b) for b in stmt.bases)
         for part in stmt.body:
             method = isinstance(part, (ast.FunctionDef, ast.AsyncFunctionDef))
-            names = self._optional(part) if closed and method else None
+            alias = isinstance(part, ast.Assign) and isinstance(part.value, ast.Call) and self._only_wraps(part.value)
+            names = self._optional(part) if closed and (method or alias) else None
             if names is None or next(iter(names)).startswith("__"):
                 self.kept.add(id(part))
                 self._mention([part], module)
@@ -325,10 +340,21 @@ class Needed:
                 if node not in nodes and isinstance(node, ast.ImportFrom):       # prune() keeps all of it
                     for a in node.names:
                         self._want(module, a.asname or a.name)
+        own = {n.id for n in found if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+        listed: dict[str, set[str]] = {}                      # for name in ("hidden", "size"): getattr(x, name)
+        for node in found:
+            if isinstance(node, ast.For) and isinstance(node.target, ast.Name) \
+                    and isinstance(node.iter, (ast.Tuple, ast.List)) \
+                    and all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in node.iter.elts):
+                listed.setdefault(node.target.id, set()).update(e.value for e in node.iter.elts)   # type: ignore
+        for name in list(listed):
+            if sum(isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, ast.Store) for n in found) != sum(
+                    isinstance(n, ast.For) and isinstance(n.target, ast.Name) and n.target.id == name for n in found):
+                del listed[name]
         for node in found:
             if isinstance(node, ast.Name):
                 self._want(module, node.id)
-                if node.id in ("globals", "dir"):
+                if node.id in ("globals", "dir") and node.id not in own:
                     self.any_name = True
             elif isinstance(node, ast.Attribute):
                 self.attributes.add(node.attr)
@@ -342,7 +368,9 @@ class Needed:
             elif isinstance(node, ast.Call) and getattr(node.func, "id", "") in ("getattr", "hasattr") \
                     and len(node.args) > 1 and not isinstance(node.args[1], ast.Constant):
                 start = _constant_start(node.args[1])
-                if start:
+                if isinstance(node.args[1], ast.Name) and node.args[1].id in listed:
+                    self.attributes |= listed[node.args[1].id]
+                elif start:
                     self.prefixes.add(start)
                 else:
                     self.any_name = True

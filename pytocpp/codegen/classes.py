@@ -65,8 +65,8 @@ class ClassMixin(EmitterBase):
         if not cls.several_bases:
             return
         stubs = cls.stub_bases()
-        others = [b for b in stubs if not b.is_exception and b.name not in ("Thread", "Timer")]
-        roots = {(b.is_exception, b.name in ("Thread", "Timer")) for b in stubs}
+        others = [b for b in stubs if not b.is_exception and b.name not in ("Thread", "Timer", "_StrClass")]
+        roots = {(b.is_exception, b.name in ("Thread", "Timer"), b.name == "_StrClass") for b in stubs}
         if others or len(roots) > 1:
             raise self.error(f"class '{cls.name}' inherits from several runtime classes "
                              f"({', '.join(b.name for b in cls.stub_bases())}), which is not "

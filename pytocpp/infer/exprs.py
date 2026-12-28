@@ -459,7 +459,7 @@ class ExprMixin(OperatorMixin):
             return base
         if isinstance(base, InstT) and base.cls.value_kind == "str" \
                 and member(base.cls, "__getitem__") is None:  # a StrEnum member is a str
-            node.value = ast.copy_location(ast.Attribute(node.value, "value", ast.Load()), node.value)
+            node.value = ast.copy_location(ast.Attribute(node.value, base.cls.value_attr, ast.Load()), node.value)
             base = self.expr(node.value)
         return self.index(node, base, node.slice, self.expr(node.slice))
 
@@ -519,7 +519,7 @@ class ExprMixin(OperatorMixin):
         if other is not None:
             base = node.value.ty = other                      # type: ignore[attr-defined]
         if isinstance(base, InstT) and base.cls.value_kind and self._value_method(base.cls, node.attr):
-            node.value = ast.copy_location(ast.Attribute(node.value, "value", ast.Load()), node.value)
+            node.value = ast.copy_location(ast.Attribute(node.value, base.cls.value_attr, ast.Load()), node.value)
             base = self.expr(node.value)
         return self.attribute(node, base, node.attr)
 

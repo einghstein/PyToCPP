@@ -465,7 +465,7 @@ class EngineBase:
 
     @staticmethod
     def is_str_enum(t: Type) -> bool:
-        return isinstance(t, InstT) and any(c.is_stub and c.name in ("StrEnum", "_StrMixinEnum")
+        return isinstance(t, InstT) and any(c.is_stub and c.name in ("StrEnum", "_StrMixinEnum", "_StrClass")
                                             for c in t.cls.mro)
 
     def is_con(self, t: Type, *names: str) -> bool:

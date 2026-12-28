@@ -132,7 +132,7 @@ Each module offers its commonly used functions, not everything in it.
 | Data | `collections` `copy` `dataclasses` `enum` `heapq` `bisect` `queue` `graphlib` `pprint` |
 | Functions | `functools` `itertools` `operator` `contextlib` |
 | Maths | `math` `random` `statistics` `fractions` `decimal` `colorsys` |
-| Text | `re` `unicodedata` `codecs` `string` `textwrap` `difflib` `json` `csv` `tomllib` `configparser` `html` `html.entities` `xml.etree.ElementTree` `xml.sax.saxutils` (`escape`, `unescape`, `quoteattr`) |
+| Text | `re` `unicodedata` `codecs` `string` `textwrap` `difflib` `json` `csv` `tomllib` `configparser` `html` `html.entities` `html.parser` `xml.etree.ElementTree` `xml.sax.saxutils` (`escape`, `unescape`, `quoteattr`) |
 | Programs | `argparse` `getopt` `logging` `warnings` `traceback` `subprocess` `shlex` `keyword` |
 | Binary data | `struct` `array` `io` `base64` `binascii` `hashlib` `hmac` `zlib` (only `crc32` and `adler32`) |
 | Files and system | `os` `os.path` `pathlib` `shutil` `tempfile` `glob` `fnmatch` `stat` `errno` `sys` `platform` |
@@ -191,8 +191,8 @@ including small differences in behaviour.
 - `async`/`await`, `eval`, `exec`, metaclasses
 - complex numbers, `memoryview.cast()`, and `re` on bytes
 - `__new__`, `__getattr__`, `__del__`, descriptors, and most uses of `__dict__`
-- classes based on `list`, `dict` or another built-in type (exceptions are fine, and so are a `tuple`
-  whose length `__new__` fixes and `io.BytesIO`)
+- classes based on `list`, `dict` or another built-in type (exceptions are fine, and so are `str`
+  if `__new__` only builds one new object, a `tuple` whose length `__new__` fixes, and `io.BytesIO`)
 - NumPy, pandas and other packages written in C, except pygame. Installed packages in plain Python
   can work, see the [README](../README.md#installed-packages)
 

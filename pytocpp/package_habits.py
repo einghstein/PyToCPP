@@ -447,3 +447,51 @@ def python_2_names(tree: ast.Module) -> None:
                 and first.value.id in _PYTHON_2 - bound and handler.name is None \
                 and (handler.type is None or ast.unparse(handler.type) in ("NameError", "Exception")):
             tree.body[i:i + 1] = handler.body
+
+
+def deleted_imports(tree: ast.Module) -> None:
+    """`del re` at the end of the part of a module that uses it."""
+    imported = {(a.asname or a.name) for s in tree.body if isinstance(s, ast.Import) for a in s.names}
+    for i, stmt in enumerate(tree.body):
+        if not isinstance(stmt, ast.Delete):
+            continue
+        later = {n.id for s in tree.body[i + 1:] for n in ast.walk(s) if isinstance(n, ast.Name)} \
+            | {n.id for f in ast.walk(tree) if isinstance(f, (ast.FunctionDef, ast.Lambda)) for n in ast.walk(f)
+               if isinstance(n, ast.Name)}
+        stmt.targets = [t for t in stmt.targets
+                        if not (isinstance(t, ast.Name) and t.id in imported and t.id not in later)]
+    tree.body[:] = [s for s in tree.body if not isinstance(s, ast.Delete) or s.targets]
+
+
+def method_aliases(tree: ast.Module) -> None:
+    """`starts = text.startswith` / `starts("<", i)`: the call goes to the method, with its optional arguments."""
+    for func in [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]:
+        inside = [n for s in func.body for n in ast.walk(s)]
+        if any(isinstance(n, (ast.FunctionDef, ast.Lambda, ast.Global, ast.Nonlocal, ast.ClassDef)) for n in inside):
+            continue
+        params = {a.arg for a in ast.walk(func.args) if isinstance(a, ast.arg)}
+        stores = [n.id for n in inside if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load)] \
+            + [n.name for n in inside if isinstance(n, ast.ExceptHandler) and n.name]
+        outer = {n.id for s in func.body if isinstance(s, ast.Assign) for t in s.targets for n in ast.walk(t)
+                 if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+        for body in _bodies(func):
+            for i in range(len(body) - 1, -1, -1):
+                stmt = body[i]
+                if not (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
+                        and isinstance(stmt.targets[0], ast.Name) and isinstance(stmt.value, ast.Attribute)
+                        and isinstance(stmt.value.value, ast.Name)):
+                    continue
+                name, owner, attr = stmt.targets[0].id, stmt.value.value.id, stmt.value.attr
+                calls = [n for n in inside if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+                         and n.func.id == name]
+                loads = sum(isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, ast.Load) for n in inside)
+                if stores.count(name) != 1 or name in params or stores.count(owner) + (owner in params) != 1 \
+                        or len(calls) != loads or not calls or attr not in ("startswith", "endswith") \
+                        or not (owner in params or owner in outer) \
+                        or not {id(n) for n in calls} <= {id(n) for s in body[i + 1:] for n in ast.walk(s)}:
+                    continue
+                for call in calls:
+                    new = ast.Attribute(ast.Name(owner, ast.Load()), attr, ast.Load())
+                    _place(new, call.func)
+                    call.func = new
+                body[i] = ast.copy_location(ast.Pass(), stmt)

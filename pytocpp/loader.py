@@ -25,8 +25,9 @@ from .errors import TranslateError
 from .model import ModuleInfo, StubModule
 from .names import namespace_ident
 from .package_habits import bytes_io_check, bytes_io_classes, calling_file, callers, class_asserts, \
-    closing_finalizers, hashed_class, imports_package, listed_variables, main_module, not_frozen, \
+    closing_finalizers, deleted_imports, hashed_class, imports_package, listed_variables, main_module, method_aliases, not_frozen, \
     pattern_methods, python_2_names, turned_on, usual_not_equal
+from .str_classes import plain_str_classes
 from .tuple_classes import plain_tuple_classes
 from .packages import Needed, drop_dead_branches, fail_missing_imports, find_installed, is_compiled, package_condition, plain_new_types, separate_imports, site_folders, spell_out_vars, split_imports
 from .stubs import StubRegistry
@@ -36,6 +37,8 @@ AnyModule = Union[ModuleInfo, StubModule]
 C_EXTENSIONS = set("""numpy scipy pandas matplotlib torch tensorflow sklearn cv2 PIL jax numba
 cython lxml psycopg2 pygame h5py sympy networkx""".split())
 LIBRARY = Path(__file__).resolve().parent / "library"        # standard modules written in Python
+STANDARD = Path(os.__file__).resolve().parent
+FROM_PYTHON = ("html.parser", "_markupbase")                 # translated like an installed package, from Python's own file
 _NEVER_SHADOWED = {"sys", "time", "builtins", "typing", "abc"}
 
 
@@ -129,11 +132,13 @@ class Loader:
             self._settle_optional_imports(tree)
         plain_new_types(tree)
         plain_tuple_classes(tree)
+        plain_str_classes(tree)
         spell_out_vars(tree)
         listed_variables(tree)
         self._bytes_io(tree, str(path))
         not_frozen(tree)
         pattern_methods(tree)
+        method_aliases(tree)
         usual_not_equal(tree)
         hashed_class(tree)
         class_asserts(tree)
@@ -144,18 +149,21 @@ class Loader:
     # -- installed packages --------------------------------------------------
     def _is_installed(self, path: Path) -> bool:
         """Not for a program that is in such a folder itself.  A .venv in the program's folder is fine."""
-        return any(f in path.parents and f != self.root and f not in self.root.parents for f in self.site)
+        return STANDARD in path.parents and path.relative_to(STANDARD).parts[0] != "site-packages" or \
+            any(f in path.parents and f != self.root and f not in self.root.parents for f in self.site)
 
     def _package_tree(self, path: Path) -> ast.Module:
         tree = ast.parse(path.read_text(encoding="utf-8-sig"), str(path))
         drop_dead_branches(tree, lambda t: package_condition(t, lambda x: static_condition(x, False)))
-        folder = next(".".join(path.parent.relative_to(f).parts) for f in self.site if f in path.parents)
+        folder = next(".".join(path.parent.relative_to(f).parts) for f in (*self.site, STANDARD)
+                      if f in path.parents)
         for node in ast.walk(tree):                          # `from ._speedups import x`, in C or left out
             if isinstance(node, ast.ImportFrom) and node.level == 1 and node.module \
                     and self._find(f"{folder}.{node.module}") is None:
                 node.level, node.module = 0, f"{folder}.{node.module}"
         self._settle_optional_imports(tree)
         plain_new_types(tree)
+        deleted_imports(tree)
         spell_out_vars(tree)
         python_2_names(tree)
         listed_variables(tree)
@@ -202,7 +210,7 @@ class Loader:
                 package = package[:len(package) - node.level + (1 if found and found[1] else 0)]
             return ".".join(package + ([node.module] if node.module else []))
 
-        needed = Needed(resolve, find, trees.__getitem__, lambda n: n.split(".")[0] in sys.stdlib_module_names)
+        needed = Needed(resolve, find, trees.__getitem__, lambda n: n.split(".")[0] in sys.stdlib_module_names and n not in FROM_PYTHON)
         main = ast.parse(self.main_path.read_text(encoding="utf-8-sig"))
         self._settle_optional_imports(main)
         needed.program(main, "")
@@ -276,6 +284,8 @@ class Loader:
         if own.with_name(own.name + ".py").is_file():
             return own.with_name(own.name + ".py"), False
         top = name.split(".")[0]
+        if name in FROM_PYTHON and (STANDARD / f"{name.replace('.', '/')}.py").is_file():
+            return STANDARD / f"{name.replace('.', '/')}.py", False
         if top in sys.stdlib_module_names or top in C_EXTENSIONS or self.registry.module(top) is not None:
             return None
         return find_installed(name, self.site)

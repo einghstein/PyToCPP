@@ -227,7 +227,18 @@ def includes(gen: Generator) -> list[str]:
 
 
 def file_stem(module: ModuleInfo) -> str:
-    return module.name.replace(".", "_")
+    return getattr(module, "stem", None) or module.name.replace(".", "_")
+
+
+def name_files(modules: list[ModuleInfo], main: ModuleInfo) -> None:
+    """html.parser next to a program called html_parser.py: each module needs files of its own."""
+    taken = {main.name.lower(), f"{main.name.lower()}_fwd"}   # the program keeps its name
+    for module in sorted((m for m in modules if m is not main), key=lambda m: ("." in m.name, m.name)):
+        stem = module.name.replace(".", "_")
+        while stem.lower() in taken:
+            stem += "_"
+        taken.add(stem.lower())
+        module.stem = stem                                    # type: ignore[attr-defined]
 
 
 def _banner(module: ModuleInfo, out: Writer) -> None:
@@ -297,6 +308,7 @@ def write_several(gen: Generator) -> dict[str, str]:
     writers = {m: ModuleWriter(gen, m) for m in program.modules}
     for writer in writers.values():
         writer.mark_constants()
+    name_files(program.modules, program.main)
     main = file_stem(program.main)
     files: dict[str, str] = {}
     fwd = Writer()

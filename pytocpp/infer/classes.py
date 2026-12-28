@@ -212,6 +212,8 @@ class ClassBuilder:
             if isinstance(symbol, StubClass):
                 if symbol.is_object:
                     continue
+                if symbol.module == "builtins" and symbol.name == "str" and getattr(cls.node, "is_str_class", False):
+                    symbol = self.lookup.registry.module("enum").classes["_StrClass"]    # type: ignore
                 if not symbol.subclassable:
                     raise self.fail(f"subclassing '{symbol.name}' is not supported", expr, cls,
                                     f"keep a {symbol.name} in a field instead")

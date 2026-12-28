@@ -121,7 +121,7 @@ class FuncInfo:
 
 
 VALUE_ENUMS = {"IntEnum": "int", "IntFlag": "int", "_IntMixinEnum": "int",
-               "StrEnum": "str", "_StrMixinEnum": "str"}
+               "StrEnum": "str", "_StrMixinEnum": "str", "_StrClass": "str"}
 
 
 @dataclass(eq=False)
@@ -219,6 +219,11 @@ class ClassInfo:
             if c.is_stub and c.module == "enum" and c.name in VALUE_ENUMS:
                 return VALUE_ENUMS[c.name]
         return None
+
+    @property
+    def value_attr(self) -> str:
+        """Where the value of value_kind is: in a member's `value`, or in the text of a `class Name(str)`."""
+        return "value" if self.is_enum else "_str_value"
 
     def all_subclasses(self) -> list["ClassInfo"]:
         out: list[ClassInfo] = []

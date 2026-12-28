@@ -122,3 +122,10 @@ def auto() -> int: ...
 
 # Class decorator: codegen emits Color::py_check_unique() after the members.
 def unique(cls: T) -> T: ...
+
+# What `class Name(str)` stands for (not an enum): an object with attributes that is a str as well.
+@ref
+@subclassable
+@cpp("py::StrClass")
+class _StrClass:
+    _str_value: str

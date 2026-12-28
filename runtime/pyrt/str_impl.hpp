@@ -301,6 +301,8 @@ inline char32_t Str::code_point(std::int64_t i) const {
   const char* p = p_->data() + byte_offset(i);
   return utf8_decode(p);
 }
+template <std::same_as<Any> A>
+Str Str::operator[](const A& key) const { return cast<Str>(Any(*this).getitem(key)); }
 inline Str Str::operator[](const Int& index) const {
   const StrObj& s = *need("[]");
   const auto n = static_cast<std::int64_t>(s.length);

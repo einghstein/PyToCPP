@@ -367,6 +367,8 @@ class ExpressionMixin(EmitterBase):
     def binary(self, op: ast.operator, left: Ex, right: Ex, ty: Type,
                plain_division: bool = False) -> Ex:
         """A runtime operator applied to two evaluated operands."""
+        left, right = (Ex(f"py::cast<py::Str>({e.code})", STR) if isinstance(e.ty, InstT) and not e.ty.cls.is_stub
+                       and e.ty.cls.value_kind == "str" and not e.ty.cls.is_enum else e for e in (left, right))
         if type(op) in _INFIX or (isinstance(op, ast.Div) and plain_division):
             sign, prec = _INFIX.get(type(op), ("/", P_MUL))
             builtin = [e.raw or e.ty is BOOL for e in (left, right)]
@@ -710,7 +712,7 @@ class ExpressionMixin(EmitterBase):
                                                        "bytearray", "memoryview"):
             return self.value(node, INT)
         if base is STR:
-            return self.value(node, INT)
+            return self.own(node) if self.ty(node) is ANY else self.value(node, INT)
         ex = self.own(node)
         kind = ex.ty.cls.value_kind if isinstance(ex.ty, InstT) and not ex.ty.cls.is_stub else None
         if kind and isinstance(base, Con) and len(base.args) == 2:       # {3: "x"}[Level.LOW]

@@ -101,6 +101,8 @@ class Str {
   std::size_t byte_offset(std::int64_t i) const;   // of code point i, 0 <= i <= size()
 
   Str operator[](const Int& i) const;              // IndexError
+  template <std::same_as<Any> A>
+  Str operator[](const A& key) const;              // an int or a slice
   Str slice(const OptInt& start, const OptInt& stop = None, const OptInt& step = None) const;
   StrIterator begin() const;
   StrIterator end() const;

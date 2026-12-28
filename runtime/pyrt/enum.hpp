@@ -73,9 +73,52 @@ namespace detail {
 template <class T, class Base>
 concept EnumClass = std::derived_from<T, Base>;
 
+inline Any enum_plain(const Any& x);
+
+}  // namespace detail
+
+// What `class Name(str)` stands for: an object with attributes that is a str everywhere else.
+class StrClass : public virtual Object {
+ public:
+  Str _str_value = "";
+  Any py_text() const { return Any(_str_value); }
+
+  Str py_type_name() override { return "str"; }
+  Str py_str() override { return _str_value; }
+  Str py_repr() override { return repr(_str_value); }
+  Str py_format(const Str& spec) override { return format(py_str(), spec); }
+  Int py_hash() override { return hash(_str_value); }
+  bool py_bool() override { return truthy(_str_value); }
+  Int py_len() override { return len(_str_value); }
+  Int py_int() override { return int_(py_text()); }
+  double py_float() override { return float_(py_text()); }
+  bool py_eq(const Any& other) override { return eq(py_text(), detail::enum_plain(other)); }
+  bool py_lt(const Any& other) override { return lt(py_text(), detail::enum_plain(other)); }
+  bool py_le(const Any& other) override { return le(py_text(), detail::enum_plain(other)); }
+  bool py_gt(const Any& other) override { return gt(py_text(), detail::enum_plain(other)); }
+  bool py_ge(const Any& other) override { return ge(py_text(), detail::enum_plain(other)); }
+  bool py_contains(const Any& item) override { return contains(py_text(), detail::enum_plain(item)); }
+  Any py_getitem(const Any& key) override { return py_text().getitem(key); }
+  Iter<Any> py_iter() override { return Iter<Any>(py_text()); }
+  Iter<Str> __iter__() { return Iter<Str>(_str_value); }
+  [[gnu::cold]] Any py_call_method(std::string_view name, const Args& args) override {
+    return py_text().call_method_args(name, args);
+  }
+  [[gnu::cold]] bool py_binop(BinOp op, const Any& other, bool reflected, Any& result) override {
+    const Any x = detail::enum_plain(other);
+    result = reflected ? binop(op, x, py_text()) : binop(op, py_text(), x);
+    return true;
+  }
+};
+
+namespace detail {
+
 inline Any enum_plain(const Any& x) {
+  if (!x.object()) return x;
   const auto* member = dynamic_cast<Enum*>(x.object());
-  return member && member->py_acts_as_value() ? member->value : x;
+  if (member) return member->py_acts_as_value() ? member->value : x;
+  const auto* text = dynamic_cast<StrClass*>(x.object());
+  return text ? text->py_text() : x;
 }
 
 // enum.bin(): "0b0 0101"
@@ -441,7 +484,8 @@ inline constexpr bool is_int_enum<Ref<T>> =
 template <class T>
 inline constexpr bool is_str_enum = false;
 template <class T>
-inline constexpr bool is_str_enum<Ref<T>> = std::derived_from<T, StrEnum> || std::derived_from<T, StrMixinEnum>;
+inline constexpr bool is_str_enum<Ref<T>> = std::derived_from<T, StrEnum> || std::derived_from<T, StrMixinEnum> ||
+                                                std::derived_from<T, StrClass>;
 
 template <class T>
 decltype(auto) int_enum_value(const T& x) {
@@ -513,7 +557,10 @@ struct CastTraits<double, Ref<T>> {
 template <class T>
   requires detail::is_str_enum<Ref<T>>
 struct CastTraits<Str, Ref<T>> {
-  static Str cast(const Ref<T>& x) { return x ? py::cast<Str>(x->value) : Str(); }
+  static Str cast(const Ref<T>& x) {
+    if constexpr (std::derived_from<T, StrClass>) return x ? static_cast<const StrClass&>(*x)._str_value : Str();
+    else return x ? py::cast<Str>(x->value) : Str();
+  }
 };
 
 namespace detail {

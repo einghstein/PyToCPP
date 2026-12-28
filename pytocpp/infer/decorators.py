@@ -65,7 +65,7 @@ def rewrite_decorated_classes(modules: list[ModuleInfo]) -> None:
                 body = getattr(parent, part, None)
                 for node in list(body) if isinstance(body, list) else []:
                     if isinstance(node, ast.ClassDef) and node.decorator_list:
-                        names = names or _Names(module)
+                        names = names or _Names.of(module)
                         at = body.index(node) + 1
                         body[at:at] = _class_calls(node, names)
 
@@ -89,13 +89,33 @@ def _class_calls(node: ast.ClassDef, names: _Names) -> list[ast.stmt]:
     return calls
 
 
+class _Lazy(dict):                                          # type: ignore[type-arg]
+    """`from m import x` is only followed when somebody asks for x."""
+
+    def get(self, name, otherwise=None):                      # type: ignore[no-untyped-def]
+        found, seen = super().get(name, otherwise), set()
+        while found is not None and found[0] == "from":
+            if (found[1], found[2].name) in seen:
+                return ("unknown", None, None)
+            seen.add((found[1], found[2].name))
+            names = _Names.of(found[2])
+            found = dict.get(names.found, found[1]) or names.member(found[1])
+        return found
+
+
 class _Names:
     """What the names of a module stand for, as far as the source text tells."""
 
     def __init__(self, module: ModuleInfo):
         self.module = module
-        self.found: dict[str, Found] = {}
+        self.found: dict[str, Found] = _Lazy()
+        module.names_in_text = self                           # type: ignore[attr-defined]
         self._collect(module.tree.body)
+
+    @staticmethod
+    def of(module: ModuleInfo) -> _Names:
+        """Made once: modules may import each other in a circle."""
+        return getattr(module, "names_in_text", None) or _Names(module)
 
     def _collect(self, body: list[ast.stmt]) -> None:
         for node in body:
@@ -126,9 +146,9 @@ class _Names:
                 self.found[name] = ("module", inner[alias.name], None)
             elif isinstance(source, ModuleInfo):
                 if alias.name == "*":
-                    self.found.update(_Names(source).found)
+                    self.found.update(_Names.of(source).found)
                 else:
-                    self.found[name] = _Names(source).member(alias.name)
+                    self.found[name] = ("from", alias.name, source)
             else:
                 self.found[name] = ("library", None, None)
 
@@ -140,12 +160,12 @@ class _Names:
     def resolve(self, node: ast.expr) -> Found:
         if isinstance(node, ast.Name):
             if node.id in self.found:
-                return self.found[node.id]
+                return self.found.get(node.id)               # type: ignore[return-value]
             return ("library" if hasattr(builtins, node.id) else "unknown", None, None)
         if isinstance(node, ast.Attribute):
             kind, target, _ = self.resolve(node.value)
             if kind == "module" and isinstance(target, ModuleInfo):
-                return _Names(target).member(node.attr)
+                return _Names.of(target).member(node.attr)
             return ("library" if kind in ("module", "library") else "unknown", None, None)
         return ("unknown", None, None)
 
@@ -199,7 +219,7 @@ class _Names:
         if kind == "def" and not node.decorator_list:
             return node
         if kind == "value" and module is not None:
-            return (self if module is self.module else _Names(module))._maker(node)
+            return (self if module is self.module else _Names.of(module))._maker(node)
         return None
 
 

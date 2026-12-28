@@ -89,7 +89,7 @@ class Writer {
     else if (x.is<VTuple<Any>>()) write_array(py::detail::tuple_items(x));
     else if (auto* counts = dynamic_cast<DictObj<Any, Int>*>(x.object())) write_object(Dict<Any, Int>(counts));  // a Counter
     else if (x.is<Dict<Any, Any>>()) write_object(cast<Dict<Any, Any>>(x));
-    else if (const auto* member = dynamic_cast<Enum*>(x.object()); member && member->py_acts_as_value()) write(member->value);
+    else if (const Any plain = py::detail::enum_plain(x); !plain.is_object()) write(plain);
     else if (format_.fallback) {
       const Nested guard(*this, x.object());
       write(format_.fallback(x));
@@ -217,8 +217,7 @@ class Writer {
     if (key.is_bool()) return key.as_bool() ? "true" : "false";
     if (key.is_none()) return "null";
     if (key.is_int()) return repr(key).to_std();
-    if (const auto* member = dynamic_cast<Enum*>(key.object()); member && member->py_acts_as_value())
-      return key_text(member->value);
+    if (const Any plain = py::detail::enum_plain(key); !plain.is_object()) return key_text(plain);
     if (format_.skipkeys) return std::nullopt;
     throw_type_error("keys must be str, int, float, bool or None, not " + type_name_std(key));
   }

@@ -412,6 +412,8 @@ class OperatorMixin(EngineBase):
             if found is not None:
                 result = self.stub_with_types(node, found[1], t, [], key=(key, "iter"))
                 return result.args[0].type if isinstance(result, Con) else BOTTOM
+        if cls.value_kind == "str" and not cls.is_enum:
+            return STR                                       # its characters
         return self.error(f"'{cls.name}' object is not iterable", node)
 
     # -- subscripts ----------------------------------------------------------
