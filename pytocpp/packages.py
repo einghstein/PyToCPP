@@ -403,10 +403,43 @@ def fail_missing_imports(tree: ast.Module, missing: Callable[[str, bool], bool])
 
 
 def plain_new_types(tree: ast.Module) -> None:
-    """`Name = NewType("Name", str)`: another name of str, which is what Name(x) gives back."""
-    for stmt in tree.body:
+    """`Name = NewType("Name", str)`: another name of str, which is what Name(x) gives back.
+    `from typing import Pattern`: the class is in `re`."""
+    for stmt in list(tree.body):
         if isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Call) and len(stmt.value.args) == 2 \
                 and _last_name(stmt.value.func) == "NewType":
             of = stmt.value.args[1]
             if isinstance(of, ast.Subscript) or isinstance(of, ast.Name) and of.id in ("str", "int", "float", "bytes"):
                 stmt.value = of
+        if isinstance(stmt, ast.ImportFrom) and stmt.module == "__future__":      # the others are always on
+            stmt.names = [a for a in stmt.names if a.name == "annotations"]
+            if not stmt.names:
+                tree.body.remove(stmt)
+        if isinstance(stmt, ast.ImportFrom) and stmt.module == "typing" and not stmt.level:
+            regex = [a for a in stmt.names if a.name in ("Match", "Pattern")]
+            if regex:
+                stmt.names = [a for a in stmt.names if a not in regex]
+                tree.body.insert(tree.body.index(stmt), ast.copy_location(ast.ImportFrom("re", regex, 0), stmt))
+                if not stmt.names:
+                    tree.body.remove(stmt)
+
+
+def separate_imports(tree: ast.Module) -> None:
+    """`if a: from m import x` / `else: x = f()` in a function: the import gets a name of its own."""
+    for func in ast.walk(tree):
+        if not isinstance(func, ast.FunctionDef):
+            continue
+        assigned = {n.id for n in ast.walk(func) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)}
+        for node in ast.walk(func):
+            for field in ("body", "orelse", "finalbody"):
+                body = getattr(node, field, None)
+                for stmt in list(body) if isinstance(body, list) else []:
+                    for a in stmt.names if isinstance(stmt, ast.ImportFrom) else []:
+                        name = a.asname or a.name
+                        if name in assigned:
+                            a.asname = f"imported_{name}"
+                            new = ast.parse(f"{name} = imported_{name}").body[0]
+                            for part in ast.walk(new):
+                                if hasattr(part, "lineno"):
+                                    ast.copy_location(part, stmt)
+                            body.insert(body.index(stmt) + 1, new)

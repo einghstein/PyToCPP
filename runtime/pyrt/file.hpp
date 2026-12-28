@@ -394,7 +394,7 @@ class TextFile final : public FileBase {
       return true;
     }
     std::size_t size = 1;
-    if (codec_ != Codec::Latin1 && codec_ != Codec::Ascii && lead >= 0xC2) size = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : 2;
+    if (codec_ != Codec::Latin1 && codec_ != Codec::Cp1252 && codec_ != Codec::Ascii && lead >= 0xC2) size = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : 2;
     while (pos_ + size > buffer_.size() && fill()) {}
     size = std::min(size, buffer_.size() - pos_);
     out.append(buffer_, pos_, size);

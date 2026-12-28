@@ -350,6 +350,7 @@ inline void setrecursionlimit(const Int& limit) {
 
 inline Str intern(const Str& s) { return s; }
 inline Str getdefaultencoding() { return "utf-8"; }
+inline Str getfilesystemencoding() { return "utf-8"; }
 inline void set_int_max_str_digits(const Int&) {}
 
 #ifdef PYRT_THREADS

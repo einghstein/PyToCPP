@@ -127,9 +127,9 @@ which of them are out of date, runs their commands on several threads and writes
 - **Files:** `open()` in every text and binary mode, `with`, reading line by line, `seek`,
   `print(..., file=f)` (`f` can be an object of your own with a `write` method),
   `read_bytes()`, `sys.stdin.buffer` and `sys.stdout.buffer`, `io.StringIO` and `io.BytesIO`.
-  Text files are in UTF-8 (with or without a byte order mark), ASCII or Latin-1
-- **Library:** `argparse base64 binascii bisect calendar codecs collections colorsys configparser
-  contextlib copy csv datetime decimal difflib enum errno fnmatch fractions functools getopt glob
+  Text files are in UTF-8 (with or without a byte order mark), ASCII, Latin-1 or Windows-1252
+- **Library:** `argparse array base64 binascii bisect calendar codecs collections colorsys configparser
+  contextlib copy copyreg csv datetime decimal difflib enum errno fnmatch fractions functools getopt glob
   graphlib hashlib heapq hmac html io itertools json keyword logging math operator os pathlib
   platform pprint queue random re sched secrets shlex shutil socket stat statistics string struct
   subprocess sys tempfile textwrap threading time timeit tomllib traceback uuid`,
@@ -149,7 +149,7 @@ harm. Anything unsupported in the parts that are needed gives an error with file
 
 Small programs that use these packages (as installed by Debian 13) print the same as in Python:
 `packaging`, `idna`, `platformdirs`, `cycler`, `dateutil.easter`, `fontTools.misc` (rounding, boxes,
-transforms) and `pygments.util`. That covers the functions those programs call, not whole packages.
+transforms), `pygments.util` and `webencodings`. That covers the functions those programs call, not whole packages.
 
 - Packages with parts in C (NumPy, pandas, lxml) are refused. If a package brings a slower version
   in Python for computers without its C part, that version is used.
@@ -235,7 +235,7 @@ Not there: `joystick`, `surfarray`, `sndarray`, `gfxdraw`, `freetype`, `FRect`, 
 - Sets of strings may print in another order (Python's own order changes on every run).
 - `IntFlag | int` gives a plain int.
 - With `--bigint`, `range()` is still limited to 64 bits.
-- Encodings other than UTF-8, UTF-16, UTF-32, ASCII and Latin-1 raise `LookupError`, and so does
+- Encodings other than UTF-8, UTF-16, UTF-32, ASCII, Latin-1 and Windows-1252 raise `LookupError`, and so does
   a text file in UTF-16 or UTF-32.
 - Bytes written to `sys.stdout.buffer` always appear in the order of the program. Python can show
   them before earlier `print` output that was not flushed.

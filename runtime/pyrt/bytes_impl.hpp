@@ -251,6 +251,7 @@ inline const char* codec_name(Codec codec) {
     case Codec::Utf8Sig: return "utf-8";
     case Codec::Ascii: return "ascii";
     case Codec::Latin1: return "latin-1";
+    case Codec::Cp1252: return "charmap";
     case Codec::Utf16: return "utf-16";
     case Codec::Utf16LE: return "utf-16-le";
     case Codec::Utf16BE: return "utf-16-be";
@@ -260,6 +261,10 @@ inline const char* codec_name(Codec codec) {
   }
   return "utf-32-be";
 }
+// Windows-1252: Latin-1, but with other characters at 0x80 to 0x9F.  0: this byte means nothing.
+inline constexpr char32_t kCp1252[32] = {
+    0x20ac, 0, 0x201a, 0x192, 0x201e, 0x2026, 0x2020, 0x2021, 0x2c6, 0x2030, 0x160, 0x2039, 0x152, 0, 0x17d, 0,
+    0, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x2dc, 0x2122, 0x161, 0x203a, 0x153, 0, 0x17e, 0x178};
 inline bool wide(Codec codec) { return codec >= Codec::Utf16; }
 
 // Adds one character to encoded text; false if this encoding has no such character.
@@ -269,6 +274,16 @@ inline bool encode_char(std::string& out, char32_t c, Codec codec) {
   };
   if (codec == Codec::Ascii || codec == Codec::Latin1) {
     if (c >= (codec == Codec::Ascii ? 0x80u : 0x100u)) return false;
+    out += static_cast<char>(c);
+    return true;
+  }
+  if (codec == Codec::Cp1252) {
+    if (c >= 0x80 && c < 0xA0) return false;
+    if (c >= 0x100) {
+      const auto* const at = std::find(std::begin(kCp1252), std::end(kCp1252), c);
+      if (at == std::end(kCp1252)) return false;
+      c = static_cast<char32_t>(0x80 + (at - kCp1252));
+    }
     out += static_cast<char>(c);
     return true;
   }
@@ -383,6 +398,7 @@ inline Codec find_codec(const Str& encoding) {
       {"ascii", Codec::Ascii}, {"us_ascii", Codec::Ascii}, {"646", Codec::Ascii},
       {"latin_1", Codec::Latin1}, {"latin1", Codec::Latin1}, {"latin", Codec::Latin1}, {"l1", Codec::Latin1},
       {"iso_8859_1", Codec::Latin1}, {"iso8859_1", Codec::Latin1}, {"8859", Codec::Latin1}, {"cp819", Codec::Latin1},
+      {"cp1252", Codec::Cp1252}, {"windows_1252", Codec::Cp1252}, {"1252", Codec::Cp1252},
       {"utf_16", Codec::Utf16}, {"utf16", Codec::Utf16}, {"u16", Codec::Utf16},
       {"utf_16_le", Codec::Utf16LE}, {"utf_16le", Codec::Utf16LE}, {"utf_16_be", Codec::Utf16BE}, {"utf_16be", Codec::Utf16BE},
       {"utf_32", Codec::Utf32}, {"utf32", Codec::Utf32}, {"u32", Codec::Utf32},
@@ -390,7 +406,7 @@ inline Codec find_codec(const Str& encoding) {
   for (const auto& [name, codec] : kNames)
     if (name == key) return codec;
   throw_error<LookupError>("encoding " + encoding.quoted().to_std() + " is not supported by PyToCPP "
-                           "(use utf-8, ascii, latin-1, utf-16 or utf-32)");
+                           "(use utf-8, ascii, latin-1, cp1252, utf-16 or utf-32)");
 }
 
 inline std::string encode_text(const Str& text, Codec codec, const Str& errors) {
@@ -418,6 +434,7 @@ inline std::string encode_text(const Str& text, Codec codec, const Str& errors) 
       throw_new<UnicodeEncodeError>(Str(detail::codec_name(codec)), text, Int(position), Int(stop),
                                     Str(codec == Codec::Ascii    ? "ordinal not in range(128)"
                                         : codec == Codec::Latin1 ? "ordinal not in range(256)"
+                                        : codec == Codec::Cp1252 ? "character maps to <undefined>"
                                                                  : "surrogates not allowed"));
     }
     std::string shown;
@@ -465,6 +482,15 @@ inline Str decode_bytes(std::string_view v, Codec codec, const Str& errors) {
     out.reserve(v.size() + v.size() / 2);
     for (const char c : v) utf8_append(out, static_cast<unsigned char>(c));
     return detail::str_piece(out, v.size());
+  }
+  if (codec == Codec::Cp1252) {
+    for (i = 0; i < v.size(); ++i) {
+      const auto byte = static_cast<unsigned char>(v[i]);
+      const char32_t c = byte >= 0x80 && byte < 0xA0 ? detail::kCp1252[byte - 0x80] : byte;
+      if (c == 0 && byte != 0) detail::replace_bad_bytes(out, codec, v, i, {1, "character maps to <undefined>"}, errors);
+      else utf8_append(out, c);
+    }
+    return Str(out);
   }
   std::size_t clean = 0;  // everything before it is in `out`
   while (i < v.size()) {

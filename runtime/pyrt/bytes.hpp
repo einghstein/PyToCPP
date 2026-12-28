@@ -396,7 +396,7 @@ Int ord(const A& c);
 template <ByteHandle T> Int int_(const T& digits, const Int& base);
 
 // ---- Text <-> bytes, also used by files -----------------------------------------------------
-enum class Codec { Utf8, Utf8Sig, Ascii, Latin1, Utf16, Utf16LE, Utf16BE, Utf32, Utf32LE, Utf32BE };
+enum class Codec { Utf8, Utf8Sig, Ascii, Latin1, Cp1252, Utf16, Utf16LE, Utf16BE, Utf32, Utf32LE, Utf32BE };
 Codec find_codec(const Str& encoding);  // LookupError
 std::string encode_text(const Str& text, Codec codec, const Str& errors);    // UnicodeEncodeError
 Str decode_bytes(std::string_view bytes, Codec codec, const Str& errors);    // UnicodeDecodeError

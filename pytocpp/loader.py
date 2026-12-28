@@ -23,7 +23,7 @@ from .abcs import add_mixins
 from .errors import TranslateError
 from .model import ModuleInfo, StubModule
 from .names import namespace_ident
-from .packages import Needed, drop_dead_branches, fail_missing_imports, find_installed, is_compiled, package_condition, plain_new_types, site_folders, split_imports
+from .packages import Needed, drop_dead_branches, fail_missing_imports, find_installed, is_compiled, package_condition, plain_new_types, separate_imports, site_folders, split_imports
 from .stubs import StubRegistry
 
 AnyModule = Union[ModuleInfo, StubModule]
@@ -138,6 +138,8 @@ class Loader:
                     and self._find(f"{folder}.{node.module}") is None:
                 node.level, node.module = 0, f"{folder}.{node.module}"
         self._settle_optional_imports(tree)
+        plain_new_types(tree)
+        separate_imports(tree)
         split_imports(tree)
         fail_missing_imports(tree, lambda n, tried: self._find(n) is None
                              and n.split(".")[0] not in sys.stdlib_module_names

@@ -4,6 +4,7 @@ from tidy import Box, make_label, stats
 from tidy.optional import describe
 from oddities import VERSION, shout
 import single_file
+from old_habits import find_words, pick
 
 print(tidy.__version__, make_label("a  b"), VERSION, shout("hey"))
 box = Box([3, 1, 2])
@@ -17,3 +18,4 @@ try:
 except ModuleNotFoundError as e:
     print(type(e).__name__, e)
 print([tidy.visit(n) for n in ("num", "text", "other")])
+print(find_words("one, two"), pick("inside"), pick("other"))
