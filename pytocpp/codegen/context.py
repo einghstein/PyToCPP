@@ -9,7 +9,7 @@ from typing import Iterator, Optional
 
 from ..abcs import TESTS
 from ..errors import TranslateError
-from ..model import ClassInfo, ModuleInfo, Program, Special, StubFunc, VarInfo
+from ..model import ClassInfo, ModuleInfo, Program, SharedField, Special, StubFunc, VarInfo
 from ..types import ANY, FuncT, type_of
 from .comments import Comments
 from .cpptypes import TypeSpeller
@@ -181,7 +181,8 @@ class Generator:
             self._use(getattr(node, "sym", None), node.ctx, False)
             if not isinstance(node.ctx, ast.Load) and not (
                     self._in_init and getattr(node.value, "is_self", False)):
-                self.effects.mutable.add(getattr(node, "sym", None))
+                sym = getattr(node, "sym", None)
+                self.effects.mutable |= {i for _, i in sym.parts} if isinstance(sym, SharedField) else {sym}
         elif isinstance(node, ast.arg):
             self.identifiers.add(node.arg)
         elif isinstance(node, (ast.Compare, ast.Dict, ast.Set)):

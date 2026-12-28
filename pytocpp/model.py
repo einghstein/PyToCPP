@@ -17,6 +17,7 @@ from .types import NONE, Con, FuncT, InstT, Type, Var
 class Options:
     bigint: bool = False       # py::Int has unlimited size
     fast_float: bool = False   # int joined with float becomes float, not Any
+    trust_annotations: bool = False    # `x: Frame` stays a Frame when a value of unknown type is stored
 
 
 # --------------------------------------------------------------------------
@@ -37,6 +38,7 @@ class VarInfo:
     needs_cell: bool = False        # captured by an escaping closure AND rebound
                                     # after capture: lives in a py::Cell<T>
     default: Optional[ast.expr] = None  # field/classattr initial value, if any
+    remote: bool = False            # a global that a function or another module assigns: any call can change it
     # classattr only:
     overridden: bool = False        # a subclass redefines it -> virtual accessor
     # field only: also a class attribute of the same name gives its first value
@@ -310,6 +312,13 @@ class ModuleInfo:
     is_stub = False
 
 
+class SharedField:
+    """`x.left` for an x that is an A or a B: both have a field of that name and one type."""
+
+    def __init__(self, parts: list[tuple[ClassInfo, VarInfo]]):
+        self.parts = parts
+
+
 @dataclass(eq=False)
 class Program:
     main: ModuleInfo
@@ -319,10 +328,13 @@ class Program:
     functions: list[FuncInfo] = field(default_factory=list)  # every one, also nested
     uses_threads: bool = False
     replaces_streams: bool = False          # it assigns to sys.stdout or sys.stderr
+    attribute_facts: Any = None             # see codegen/attribute_order.py
     stub_modules: set[str] = field(default_factory=set)      # e.g. {'math', 'heapq'}
     dynamic_attrs: set[str] = field(default_factory=set)     # names read/written on Any
     open_attrs: dict[ClassInfo, set[str]] = field(default_factory=dict)   # by getattr, setattr
     dynamic_methods: set[str] = field(default_factory=set)   # names called on Any
+    runtime_names: set[str] = field(default_factory=set)     # names the C++ runtime looks up itself
+    reachable: set[ClassInfo] = field(default_factory=set)   # an Any can hold their objects (EngineBase.reach)
     listed_classes: set[ClassInfo] = field(default_factory=set)   # vars(x) is used on their objects
     class_reads: set[str] = field(default_factory=set)       # `type(x).name`
     value_classes: set[ClassInfo] = field(default_factory=set)    # held in variables: `kinds = [Cat, Dog]`

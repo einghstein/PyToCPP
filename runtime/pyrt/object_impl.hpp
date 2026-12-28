@@ -107,6 +107,12 @@ inline Any Object::py_call_method(std::string_view name, const Args& args) {
       detail::no_method(detail::type_of(*this), name);
   return value.call_args(args);
 }
+// An object that the translator thought no Any could hold is asked for one of its attributes.
+inline void unreachable(const char* cls, std::string_view name, std::initializer_list<std::string_view> names) {
+  for (std::string_view n : names)
+    if (n == name)
+      throw_error<SystemError>("PyToCPP did not expect a dynamic use of " + std::string(cls) + "." + std::string(name) + " (please report it)");
+}
 inline Any Object::py_getattr(std::string_view name) {
   if (detail::in_runtime(*this)) return detail::type_attribute(Any(this), detail::type_of(*this), name);
   throw_attribute_error(detail::type_of(*this), name);

@@ -46,6 +46,7 @@ Your own imported modules are found and translated automatically.
 |---|---|
 | `--bigint` | integers of unlimited size; slower |
 | `--fast-float` | a variable that holds both ints and floats becomes a float; faster, but `1` may print as `1.0` |
+| `--trust-annotations` | `x: Frame` stays a `Frame` in C++ also when values of unknown type are stored in it; a value of another type raises `TypeError` where Python would go on. For your classes, lists, dicts and sets, not for numbers and texts |
 
 **Output and compiling**
 

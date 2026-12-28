@@ -4,6 +4,7 @@ from __future__ import annotations
 import ast
 import re
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any, Iterator, Optional
 
 from ..errors import TranslateError
@@ -18,6 +19,8 @@ from ..types import (
 from .classes import ClassBuilder
 from .patterns import PatternSource
 from .symbols import Lookup
+
+_LIBRARY = Path(__file__).resolve().parents[1] / "library"
 
 
 # --------------------------------------------------------------------------
@@ -88,6 +91,8 @@ class EngineBase:
         self.settling = False      # BOTTOM will not become anything better any more
         self.in_try = 0            # inside a `try` body: mistakes may be on purpose
         self.final = False         # the last pass: report type errors
+        self._reach_state: Any = None
+        self._own: dict[ModuleInfo, bool] = {}
         self.dynamic_writes: set[str] = set()                 # x.name = value, x: Any
         self.constant_loops: dict[VarInfo, frozenset[str]] = {}   # for name in ("x", "y")
         self.one_of: dict[VarInfo, frozenset[str]] = {}       # inside `if name in ("x", "y")`
@@ -168,7 +173,17 @@ class EngineBase:
     def seed(self, annotation: Optional[ast.expr], var: Var, scope: Any,
              cls: Optional[ClassInfo] = None) -> None:
         if annotation is not None:
-            self.flow(self.patterns.seed(self.patterns.user(annotation, scope, cls)), var)
+            seed = self.patterns.seed(self.patterns.user(annotation, scope, cls))
+            self.flow(seed, var)
+            if self.program.options.trust_annotations and isinstance(type_of(seed), (InstT, Con)) \
+                    and not self.in_library(scope.module):    # `x: Any` promises nothing
+                var.find().promised = True
+
+    def in_library(self, module: ModuleInfo) -> bool:
+        """Is it one of the standard modules that are written in Python?"""
+        if module not in self._own:
+            self._own[module] = _LIBRARY in Path(module.path).resolve().parents
+        return self._own[module]
 
     def prepare_function(self, func: FuncInfo) -> None:
         if getattr(func, "prepared", False):
@@ -279,6 +294,22 @@ class EngineBase:
                     self.function_body(func)                  # type: ignore[attr-defined]
         self.implicit_flows()
 
+    def reach(self) -> set[ClassInfo]:
+        """The classes whose objects a py::Any can hold: only they can be meant by `x.name` for an x of unknown type.
+        Too many only cost speed; an object of any other class raises SystemError there (py::unreachable)."""
+        p = self.program
+        state = (len(self.solver.boxed), len(p.value_classes), len(p.runtime_names), len(p.classes))
+        if state != self._reach_state:
+            self._reach_state = state
+            found = [c for c in p.classes if c in self.solver.boxed or c in p.value_classes
+                     or any(b.is_stub and not b.is_object and b.name not in ("ABC", "Generic", "Protocol")
+                            for b in c.mro)                   # `except Exception as e: e.name`
+                     or any(n in table for n in p.runtime_names
+                            for table in (c.methods, c.fields, c.properties, c.class_attrs))]
+            found += [s for c in found for s in c.all_subclasses()]
+            p.reachable = {b for c in found for b in c.mro if not b.is_stub}
+        return p.reachable
+
     # -- calls the runtime makes behind the program's back ---------------------
     def implicit_flows(self) -> None:
         for cls in self.program.classes:
@@ -305,10 +336,12 @@ class EngineBase:
                     if func is not None and func.kind == "classmethod":
                         self.cloner.for_class(self, func, cls)
         for cls in self.program.classes:
+            if cls not in self.reach():
+                continue
             attrs = self.program.attrs_of(cls)
             for name in sorted(self.program.dynamic_methods | attrs):
                 if name in cls.methods:
-                    self.make_dynamic(cls.methods[name])
+                    self.make_dynamic(cls.methods[name], as_value=name in attrs)
                 if name in cls.properties:
                     prop = cls.properties[name]
                     self.box(prop.getter.ret)
@@ -338,20 +371,20 @@ class EngineBase:
         root = users[-1] if users else cls
         return root if all(root in c.mro for c in users) else cls
 
-    def make_dynamic(self, func: FuncInfo) -> None:
+    def make_dynamic(self, func: FuncInfo, as_value: bool = False) -> None:
         """``func`` can be called with anything, and its result goes into a py::Any."""
         for p in func.params:
-            self.open_param(p)
+            self.open_param(p, as_value)
         self.box(func.ret)
 
-    def open_param(self, p: ParamInfo) -> None:
+    def open_param(self, p: ParamInfo, as_value: bool = False) -> None:
         t = p.info.var.type
         if p.kind == "vararg" and isinstance(t, Con):
             self.solver.set_any(t.args[0])
         elif p.kind == "kwarg" and isinstance(t, Con):
             self.solver.set_any(t.args[1])
         elif t is not ANY:
-            self.solver.set_any(p.info.var)
+            self.solver.set_any(p.info.var, force=as_value)
 
     # -- finalisation --------------------------------------------------------
     def all_slots(self) -> Iterator[Var]:

@@ -470,6 +470,11 @@ class BridgeMixin(EmitterBase):
         attrs = self.gen.program.attrs_of(cls)
         methods = self.gen.program.dynamic_methods
         fields, properties, class_attrs, own_methods = self._members(cls)
+        lost: list[str] = []                    # the types of these were not made ready for dynamic use
+        if cls not in self.gen.program.reachable:
+            lost = sorted((attrs | methods) & {*fields, *properties, *class_attrs, *own_methods})
+            attrs, methods = set(), set()
+        guard = [f'py::unreachable("{cls.name}", name, {{{", ".join(string_literal(n) for n in lost)}}});'] * bool(lost)
         reads: list[tuple[str, str]] = []
         writes: list[str] = []
         not_callable: list[str] = []            # x.items(), where x.items is a dict
@@ -525,25 +530,24 @@ class BridgeMixin(EmitterBase):
             base = next((self.class_ref(b) for b in cls.stub_bases()
                          if b.name in OWN_ATTRIBUTES or not b.is_exception),
                         "py::BaseException" if cls.is_exception else "py::Object")
-        if reads:
-            body = [f'if (name == "{n}") return {code};' for n, code in reads]
+        if reads or guard:
+            body = guard + [f'if (name == "{n}") return {code};' for n, code in reads]
             out.append(Bridge("py::Any", "py_getattr", "std::string_view name",
                               [*body, f"return {base}::py_getattr(name);"]))
         by_name = "dataclass_replace_by_name" in self.gen.record_calls
         copies = cls.is_dataclass and (by_name or "dataclass_replace" in self.gen.record_calls and self.has_relatives(cls))
         known = ["__replace__"] * copies + [n for n, _ in reads] + ["__call__"] * ("__call__" in own_methods)      # for callable(x)
         known += [n for n in sorted(own_methods) if n in attrs and n.startswith("__") and n not in known]
-        if known:
-            test = " || ".join(f'name == "{n}"' for n in known)
-            out.append(Bridge("bool", "py_hasattr", "std::string_view name",
-                              [f"return {test} || {base}::py_hasattr(name);"]))
-        if writes:
+        if known or guard:
+            test = " || ".join([*(f'name == "{n}"' for n in known), f"{base}::py_hasattr(name)"])
+            out.append(Bridge("bool", "py_hasattr", "std::string_view name", [*guard, f"return {test};"]))
+        if writes or guard:
             out.append(Bridge("void", "py_setattr", "std::string_view name, const py::Any& value",
-                              [*writes, f"{base}::py_setattr(name, value);"]))
+                              [*guard, *writes, f"{base}::py_setattr(name, value);"]))
         calls = [f'if (name == "{n}") return {self._bound_call(f)};'
                  for n, f in sorted(own_methods.items()) if n in methods
                  and f.kind in ("method", "staticmethod", "classmethod")]
-        calls += not_callable
+        calls = guard + calls + not_callable
         if cls.is_namedtuple:
             calls += self._namedtuple_calls(cls, methods)
         if copies:

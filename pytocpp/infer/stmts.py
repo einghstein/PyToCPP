@@ -322,12 +322,19 @@ class StatementMixin(CallMixin):
                 raise self.fail(f"cannot assign to '{name}' of module '{base.mod.name}'", node)
             self.access(node, "module", info)
             self.flow(t, info.var)
+            if not info.remote:
+                info.remote = self.solver.changed = True
             return
         if isinstance(base, ClassT):
             self._store_class_attribute(node, base.cls, name, t)
             return
         if self.pending(base):
             node.access, node.sym = "dynamic", None           # type: ignore[attr-defined]
+            return
+        shared = self.shared_field(node, base, store=True)
+        if shared is not None:
+            self.access(node, "shared", shared)
+            self.flow(t, shared.parts[0][1].var)
             return
         if base is ANY or base is NONE:                       # None: AttributeError at run time
             self._store_dynamic(node, base, name, t)
@@ -616,8 +623,26 @@ class StatementMixin(CallMixin):
         subject = self.expr(node.subject)
         for case in node.cases:
             self.pattern_match(case.pattern, subject)
-            facts = self.cond(case.guard) if case.guard is not None else {}
+            rebound = stored_variables([case.pattern] + ([case.guard] if case.guard is not None else []))
+            facts = {v: t for v, t in self.pattern_facts(node.subject, case.pattern).items() if v not in rebound}
+            if case.guard is not None:
+                with self.assuming(facts):
+                    facts = {**facts, **self.cond(case.guard)}
             self.branch(case.body, facts)
+
+    def pattern_facts(self, subject: ast.expr, p: ast.pattern) -> dict[VarInfo, Type]:
+        """`match x: case C(...)` proves that x is a C, just as isinstance() does."""
+        while isinstance(p, ast.MatchAs) and p.pattern is not None:
+            p = p.pattern
+        if isinstance(subject, ast.Tuple) and isinstance(p, ast.MatchSequence) \
+                and len(subject.elts) == len(p.patterns) \
+                and not any(isinstance(e, (ast.Starred, ast.MatchStar)) for e in [*subject.elts, *p.patterns]):
+            return {v: t for e, sub in zip(subject.elts, p.patterns) for v, t in self.pattern_facts(e, sub).items()}
+        if not isinstance(subject, ast.Name):
+            return {}
+        choices = p.patterns if isinstance(p, ast.MatchOr) else [p]
+        classes = [getattr(c, "cls_info", None) for c in choices if isinstance(c, ast.MatchClass)]
+        return self.class_fact(subject, classes) if len(classes) == len(choices) else {}
 
     def pattern_match(self, p: Any, t: Type) -> None:
         """Flow the parts of the subject into the captures; ``p.ty`` is what it meets."""

@@ -236,6 +236,11 @@ class ClassBuilder:
         cls.is_namedtuple |= any(not c.is_stub and c.is_namedtuple for c in cls.mro[1:])
         if cls.is_enum:
             cls.enum_value = Var()
+            for stmt in cls.node.body if cls.value_kind else ():
+                if isinstance(stmt, ast.FunctionDef) and stmt.name in ("__eq__", "__ne__"):
+                    raise self.fail(f"an enum whose members are also {cls.value_kind} values cannot have "
+                                    f"its own {stmt.name}", stmt, cls, "derive from Enum, or give the "
+                                    "comparison a name of its own")
 
     def _merge(self, lists: list[list], cls: ClassInfo) -> list:
         """C3 linearisation; ``object`` always comes last."""

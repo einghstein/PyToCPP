@@ -96,6 +96,21 @@ class FuncT(Type):
         return f"({', '.join(map(show, self.params))}) -> {show(self.ret)}"
 
 
+class OneOf(Type):
+    """Only a fact about a variable, never the type of a value: an object of one of these
+    classes, after `isinstance(x, (A, B))` or `case A() | B():`."""
+
+    __slots__ = ("classes", "common")
+
+    def __init__(self, classes: tuple[PyAny, ...]):
+        self.classes = classes  # model.ClassInfo
+        shared = [c for c in classes[0].mro if not c.is_stub and all(c in o.mro for o in classes)]
+        self.common = InstT(shared[0]) if shared else None
+
+    def __repr__(self) -> str:
+        return " | ".join(c.name for c in self.classes)
+
+
 class InstT(Type):
     """An instance of a user class (py::Ref<C>)."""
 
@@ -136,13 +151,14 @@ class ModuleT(Type):
 class Var:
     """A union-find node holding the current type of one slot."""
 
-    __slots__ = ("_parent", "_type", "id")
+    __slots__ = ("_parent", "_type", "id", "promised")
     _ids = itertools.count()
 
     def __init__(self, type: Type = BOTTOM):
         self._parent: Optional[Var] = None
         self._type = type
         self.id = next(Var._ids)
+        self.promised = False         # an annotation to trust (--trust-annotations)
 
     def find(self) -> "Var":
         root = self
@@ -201,6 +217,19 @@ def children(t: Type) -> Iterator[Var]:
         yield t.ret
 
 
+def alike(a: Type, b: Type) -> bool:
+    """The same type in every part."""
+    if a is b:
+        return True
+    if isinstance(a, InstT) and isinstance(b, InstT):
+        return a.cls is b.cls
+    if isinstance(a, Con) and isinstance(b, Con):
+        return a.cls is b.cls and all(alike(x.type, y.type) for x, y in zip(a.args, b.args))
+    if isinstance(a, TupleT) and isinstance(b, TupleT):
+        return len(a.elems) == len(b.elems) and all(alike(x.type, y.type) for x, y in zip(a.elems, b.elems))
+    return False
+
+
 def nullable(t: Type) -> bool:
     """Can the C++ representation of ``t`` hold None as a null handle?"""
     if t in (STR, NONE, ANY):
@@ -241,6 +270,8 @@ class Solver:
         if isinstance(s, ClassT):
             s = s.cls.as_func_type() or ANY
         root = dst.find()
+        if s is ANY and root.promised and self._keeps_promise(root._type):
+            return                                            # the value is checked where it is stored
         joined = self.join(root._type, s)
         # join() may have unified dst with something else; re-find.
         root = dst.find()
@@ -253,8 +284,21 @@ class Solver:
             return
         self._assign(root, joined)
 
-    def set_any(self, v: Var) -> None:
+    def set_any(self, v: Var, force: bool = False) -> None:
+        if force:
+            v.find().promised = False
         self.flow(ANY, v)
+
+    def _keeps_promise(self, t: Type) -> bool:
+        """Not for numbers and texts: converting could change them, as in True -> 1."""
+        if isinstance(t, InstT):
+            return True
+        if isinstance(t, Con) and t.cls.cpp in ("py::List", "py::Dict", "py::Set"):
+            for v in t.args:                                  # inside an Any they hold Any
+                if v.type is not ANY:
+                    self.set_any(v, force=True)
+            return True
+        return False
 
     def unify(self, a: Var, b: Var) -> None:
         """Make two slots one slot (used for the insides of containers)."""
@@ -263,6 +307,7 @@ class Solver:
             return
         ta, tb = a._type, b._type
         b._parent = a
+        a.promised |= b.promised
         self.changed = True
         joined = self.join(ta, tb)
         self._assign(a.find(), joined)
@@ -285,7 +330,7 @@ class Solver:
         elif isinstance(t, FuncT):
             for v in (*t.params, *t.rest):
                 if v.type is not ANY:
-                    self.set_any(v)
+                    self.set_any(v, force=True)
             self.widen_inner(t.ret)
         elif isinstance(t, InstT):
             if t.cls not in self.boxed:

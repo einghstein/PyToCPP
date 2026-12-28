@@ -896,6 +896,14 @@ class ExpressionMixin(EmitterBase):
     def _is_ref(t: Type) -> bool:
         return isinstance(t, InstT) or (isinstance(t, Con) and t.cls.is_ref)
 
+    def _attr_shared(self, node: ast.Attribute, want: Optional[Type]) -> Ex:
+        """After `isinstance(x, (A, B))`: A's field or B's field, something that can be assigned to."""
+        subject = self._x_Name(node.value, None)              # type: ignore[arg-type]
+        classes = ", ".join(self.class_ref(cls) for cls, _ in node.sym.parts)
+        info = node.sym.parts[0][1]
+        return Ex(f"py::either<{classes}>({subject.code}, [](auto& it) -> auto& {{ return it.{info.cpp_name}; }})",
+                  slot(info.var))
+
     def _attr_dynamic(self, node: ast.Attribute, want: Optional[Type]) -> Ex:
         target = self.types.convert(self.expr(node.value), ANY, explicit=True)
         found = Ex(f'{target.paren(P_PRIMARY)}.getattr("{node.attr}")', ANY)

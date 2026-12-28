@@ -252,6 +252,9 @@ class OperatorMixin(EngineBase):
         for t, other, wanted, reflected in ((left, right, name, False), (right, left, mirrored, True)):
             if not isinstance(t, InstT):
                 continue
+            if reflected and not equality and isinstance(left, InstT) and left.cls.value_kind \
+                    and left.cls.value_kind == right.cls.value_kind:
+                continue                                 # the comparison of int or str answers first
             func = self.dunder(t, wanted)
             if func is None and wanted == "__ne__":
                 func = self.dunder(t, "__eq__")

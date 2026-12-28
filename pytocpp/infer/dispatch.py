@@ -1,4 +1,4 @@
-"""functools.singledispatch, rewritten before anything else looks at the program.
+"""functools.singledispatch and singledispatchmethod, rewritten before anything else looks at the program.
 
     @singledispatch                      def show_default(x, depth=0): ...
     def show(x, depth=0): ...            def show_Circle(x, depth=0): ...
@@ -12,32 +12,55 @@
                                              return show_default(x, depth)
 
 Python takes the function of the class nearest to the object's own, so subclasses are tested
-before their bases.  Everything has to be known here: functions are registered at the top level
-of the module of the generic function, before anything there runs.
+before their bases, wherever those classes come from.  Everything has to be known here: functions
+are registered at the top level of the module of the generic function, before anything there runs.
+
+Methods work the same way, in the class of the generic method.  The new ``visit`` calls
+``Visitor.visit_int(self, x)`` and not ``self.visit_int(x)``: a subclass cannot replace a
+registered method by giving its own the same name.
 """
 from __future__ import annotations
 
 import ast
+import builtins
+import importlib
+import inspect
+import sys
+from typing import Optional, Union
 
 from ..errors import TranslateError
 from ..model import ModuleInfo
+from .decorators import _Names
 
-# Built-in classes that are subclasses of others (numbers.Number and ABCs are refused).
-_BASES = {"bool": ["int"], "OrderedDict": ["dict"], "Counter": ["dict"], "defaultdict": ["dict"]}
+_PARTS = ("register", "dispatch", "registry")
 
 
-def rewrite_dispatchers(module: ModuleInfo) -> None:
-    body = module.tree.body
-    names = _names_of("singledispatch", module.tree)
+def rewrite_dispatchers(modules: list[ModuleInfo]) -> None:
+    for module in modules:
+        _rewrite(module, modules, "singledispatch", [(None, module.tree.body)], "functions of a module")
+
+
+def rewrite_dispatch_methods(modules: list[ModuleInfo]) -> None:
+    """Before the decorators of the program: `@visit.register` looks like one of them."""
+    for module in modules:
+        _rewrite(module, modules, "singledispatchmethod",
+                 [(n, n.body) for n in module.tree.body if isinstance(n, ast.ClassDef)],
+                 "methods of a class at the top level of a module")
+
+
+def _rewrite(module: ModuleInfo, modules: list[ModuleInfo], member: str,
+             places: list[tuple[Optional[ast.ClassDef], list[ast.stmt]]], where: str) -> None:
+    names = _names_of(member, module.tree)
     if not names:
         return
+    found = [(cls, body, n) for cls, body in places for n in body
+             if isinstance(n, ast.FunctionDef) and any(_is(d, names) for d in n.decorator_list)]
+    known = [generic for _, _, generic in found]
     for node in ast.walk(module.tree):
-        if isinstance(node, ast.FunctionDef) and node not in body \
-                and any(_is(d, names) for d in node.decorator_list):
-            raise _fail(module, "singledispatch is supported only for functions of a module", node)
-    for generic in [n for n in body if isinstance(n, ast.FunctionDef)
-                    and any(_is(d, names) for d in n.decorator_list)]:
-        _Dispatcher(module, generic, names).run()
+        if isinstance(node, ast.FunctionDef) and node not in known and any(_is(d, names) for d in node.decorator_list):
+            raise _fail(module, f"{member} is supported only for {where}", node)
+    for cls, body, generic in found:
+        _Dispatcher(module, modules, generic, cls, body, member).run()
 
 
 def _names_of(member: str, tree: ast.Module) -> set[str]:
@@ -59,20 +82,55 @@ def _fail(module: ModuleInfo, text: str, node: ast.AST, hint: str = "") -> Trans
     return TranslateError(text, node, module.path, hint or "test the type with isinstance() instead")
 
 
+Key = Union[ast.ClassDef, type, str]
+
+
+def _of_python(text: str, tree: ast.Module) -> object:
+    """What `Fraction` or `datetime.date` is, for names from Python's own library."""
+    first, _, rest = text.partition(".")
+    path = f"builtins.{text}" if hasattr(builtins, first) else ""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            for a in node.names:
+                if (a.asname or a.name) == first:
+                    path = f"{node.module}.{a.name}.{rest}".rstrip(".")
+        elif isinstance(node, ast.Import):
+            for a in node.names:
+                if (a.asname or a.name.split(".")[0]) == first:
+                    path = f"{a.name if a.asname else first}.{rest}"
+    parts = path.split(".")
+    if parts[0] not in sys.stdlib_module_names:
+        return None
+    found: object = importlib.import_module(parts[0])
+    for i, part in enumerate(parts[1:], 2):
+        if not hasattr(found, part) and inspect.ismodule(found):
+            try:
+                importlib.import_module(".".join(parts[:i]))
+            except ImportError:
+                return None
+        found = getattr(found, part, None)
+    return found
+
+
 class _Dispatcher:
-    def __init__(self, module: ModuleInfo, generic: ast.FunctionDef, names: set[str]) -> None:
+    def __init__(self, module: ModuleInfo, modules: list[ModuleInfo], generic: ast.FunctionDef,
+                 cls: Optional[ast.ClassDef], body: list[ast.stmt], member: str) -> None:
         self.module = module
+        self.modules = modules
         self.generic = generic
-        self.names = names
+        self.cls = cls                                        # of a method
+        self.body = body
+        self.member = member
         self.name = generic.name
+        self.classes = [(n, m) for m in modules for n in ast.walk(m.tree) if isinstance(n, ast.ClassDef)]
         self.chosen: list[tuple[ast.expr, str, ast.FunctionDef]] = []   # class, function
         self.taken = {n.name for n in ast.walk(module.tree)
                       if isinstance(n, (ast.FunctionDef, ast.ClassDef))}
 
     def run(self) -> None:
-        body = self.module.tree.body
+        body = self.body
         if len(self.generic.decorator_list) != 1:
-            raise _fail(self.module, "other decorators next to singledispatch are not supported",
+            raise _fail(self.module, f"other decorators next to {self.member} are not supported",
                         self.generic)
         start = body.index(self.generic)
         last = start
@@ -80,21 +138,27 @@ class _Dispatcher:
             if isinstance(node, ast.FunctionDef) and self._register(node):
                 last = i
         for node in body[start:last]:
-            if not isinstance(node, (ast.FunctionDef, ast.ClassDef, ast.Import, ast.ImportFrom)) \
+            if self.cls is None and not isinstance(node, (ast.FunctionDef, ast.ClassDef, ast.Import, ast.ImportFrom)) \
                     and any(isinstance(n, ast.Call) for n in ast.walk(node)):
                 raise _fail(self.module, f"code that runs before all functions of {self.name}() "
                             "are registered is not supported", node,
                             "move it below the last register")
-        for node in ast.walk(self.module.tree):
-            if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) \
-                    and node.value.id == self.name \
-                    and node.attr in ("register", "dispatch", "registry"):
-                raise _fail(self.module, f"{self.name}.{node.attr} is supported only as a decorator "
-                            "at the top level", node)
+        for module in self.modules:
+            for node in ast.walk(module.tree):
+                if isinstance(node, ast.Attribute) and node.attr in _PARTS and self._means_generic(node.value, module):
+                    raise _fail(module, f"{self.name}.{node.attr} is supported only as a decorator "
+                                + ("in the class of the method" if self.cls else "at the top level"), node)
         default = self._fresh("default")
         body.insert(last + 1, self._dispatch(default))
         self.generic.decorator_list = []
         self.generic.name = default
+
+    def _means_generic(self, node: ast.expr, module: ModuleInfo) -> bool:
+        if self.cls is not None and isinstance(node, ast.Attribute) and node.attr == self.name:
+            return True                                       # self.visit, Visitor.visit
+        if self.cls is not None:
+            return isinstance(node, ast.Name) and node.id == self.name and any(node is n for n in ast.walk(self.cls))
+        return _Names.of(module).resolve(node)[1] is self.generic
 
     def _register(self, node: ast.FunctionDef) -> bool:
         """Takes `@show.register` and `@show.register(int)` off a function."""
@@ -108,7 +172,7 @@ class _Dispatcher:
                     raise _fail(self.module, "register() takes one class here", d)
                 classes.append(d.args[0])
             else:
-                first = (node.args.posonlyargs + node.args.args)[:1]
+                first = (node.args.posonlyargs + node.args.args)[self.cls is not None:][:1]
                 if not first or first[0].annotation is None:
                     raise _fail(self.module, f"@{self.name}.register needs a class, or a function "
                                 "whose first parameter has an annotation", node,
@@ -119,12 +183,12 @@ class _Dispatcher:
                 classes += _members(annotation)
         node.decorator_list = [d for d in node.decorator_list if d not in ours]
         if node.name == "_" or sum(isinstance(n, ast.FunctionDef) and n.name == node.name
-                                   for n in self.module.tree.body) > 1:
+                                   for n in self.body) > 1:
             node.name = self._fresh(ast.unparse(classes[0]).replace(".", "_"))
         self._same_defaults(node)
         for c in classes:
-            text = ast.unparse(c)
-            self.chosen = [e for e in self.chosen if ast.unparse(e[0]) != text]    # the later one wins
+            key = self._key(c, self.module)
+            self.chosen = [e for e in self.chosen if self._key(e[0], self.module) != key]    # the later one wins
             self.chosen.append((c, node.name, node))
         return True
 
@@ -146,60 +210,101 @@ class _Dispatcher:
                         "with the same defaults", node)
 
     # -- the dispatching function ------------------------------------------------
-    def _bases(self, name: str) -> list[str]:
-        for node in ast.walk(self.module.tree):
-            if isinstance(node, ast.ClassDef) and node.name == name:
-                return [ast.unparse(b) for b in node.bases]
-        return _BASES.get(name.rpartition(".")[2], [])
+    def _key(self, node: ast.expr, module: ModuleInfo, seen: int = 0) -> Key:
+        """The class an expression stands for: a class of the program, a class of Python or, at worst, its text."""
+        kind, target, home = _Names.of(module).resolve(node)
+        if kind == "class":
+            return target
+        if kind == "value" and seen < 20:                     # Number = int
+            return self._key(target, home, seen + 1)
+        if isinstance(node, ast.Attribute):                   # Outer.Inner
+            outer = self._key(node.value, module, seen + 1) if seen < 20 else ""
+            if isinstance(outer, ast.ClassDef):
+                for inner in outer.body:
+                    if isinstance(inner, ast.ClassDef) and inner.name == node.attr:
+                        return inner
+        text = ast.unparse(node)
+        if text in ("None", "type(None)", "NoneType", "types.NoneType"):
+            return type(None)
+        found = _of_python(text.split("[")[0], module.tree)
+        return found if inspect.isclass(found) else text
 
-    def _above(self, name: str) -> set[str]:
-        found: set[str] = set()
-        todo = self._bases(name)
-        while todo:
-            base = todo.pop()
-            if base not in found:
-                found.add(base)
-                todo += self._bases(base)
+    def _above(self, cls: Key) -> list[Key]:
+        """All classes a class is based on."""
+        if inspect.isclass(cls):
+            return list(cls.__mro__[1:])
+        found: list[Key] = []
+        if isinstance(cls, ast.ClassDef):
+            home = next((m for c, m in self.classes if c is cls), self.module)
+            for base in cls.bases:
+                key = self._key(base.value if isinstance(base, ast.Subscript) else base, home)
+                found += [k for k in (key, *self._above(key)) if not any(k is f for f in found)]
         return found
 
     def _ordered(self) -> list[tuple[ast.expr, str]]:
         """Subclasses first.  Two classes with a common subclass have no fixed order."""
-        texts = [ast.unparse(c) for c, _, _ in self.chosen]
-        above = {t: self._above(t) for t in texts}
-        for node in ast.walk(self.module.tree):
-            if isinstance(node, ast.ClassDef) and node.name not in texts:
-                over = [t for t in texts if t in self._above(node.name)]
-                nearest = [t for t in over if not any(t in above[o] for o in over if o != t)]
-                if len(nearest) > 1:
-                    raise _fail(self.module, f"{self.name}() has a function for each of {nearest[0]} and "
-                                f"{nearest[1]}, and class {node.name} is both", node,
-                                f"register a function for {node.name}")
+        keys = [self._key(c, self.module) for c, _, _ in self.chosen]
+        for key, (c, _, _) in zip(keys, self.chosen):
+            if isinstance(key, str) and len(keys) > 1:
+                raise _fail(self.module, f"it is not clear which class {key} is", c)
+        aboves = [self._above(k) for k in keys]
+
+        def is_above(a: int, b: int) -> bool:
+            """Whether class ``a`` has to wait until ``b`` was tested."""
+            one, other = keys[a], keys[b]
+            if one is object or any(one is k for k in aboves[b]):
+                return a != b
+            if inspect.isclass(one) and inspect.isabstract(one):    # Iterable: also classes that do not name it
+                return not inspect.isclass(other) or not inspect.isabstract(other) or issubclass(other, one)
+            return False
+
+        for a, (c, _, _) in enumerate(self.chosen):
+            for b in range(a):
+                if all(inspect.isclass(k) and inspect.isabstract(k) for k in (keys[a], keys[b])) \
+                        and not is_above(a, b) and not is_above(b, a):
+                    raise _fail(self.module, f"{self.name}() has a function for each of {ast.unparse(self.chosen[b][0])} "
+                                f"and {ast.unparse(c)}, and an object can be both", c)
+        for node, module in self.classes:
+            if len(node.bases) > 1 and not any(node is k for k in keys):
+                self._check_order(node, module, keys, is_above)
         out: list[tuple[ast.expr, str]] = []
-        rest = list(self.chosen)
+        rest = list(range(len(keys)))
         while rest:
-            for entry in rest:
-                text = ast.unparse(entry[0])
-                if not any(text in above[ast.unparse(o[0])] for o in rest if o is not entry):
-                    break
-            out.append(entry[:2])
+            entry = next((a for a in rest if not any(is_above(a, b) for b in rest if b != a)), rest[0])
+            out.append(self.chosen[entry][:2])
             rest.remove(entry)
         return out
 
+    def _check_order(self, node: ast.ClassDef, module: ModuleInfo, keys: list[Key], is_above) -> None:    # type: ignore[no-untyped-def]
+        above = self._above(node)
+        over = [i for i, k in enumerate(keys) if any(k is a for a in above)]
+        nearest = [i for i in over if not any(is_above(i, o) for o in over if o != i)]
+        if len(nearest) > 1:
+            first, second = (ast.unparse(self.chosen[i][0]) for i in nearest[:2])
+            raise _fail(module, f"{self.name}() has a function for each of {first} and {second}, and class "
+                        f"{node.name} is both", node, f"register a function for {node.name}")
+
+    # -- the new function ----------------------------------------------------------
     def _dispatch(self, default: str) -> ast.FunctionDef:
         args = self.generic.args
         plain = args.posonlyargs + args.args
-        if not plain:
+        own = self.cls is not None                            # self comes first
+        if len(plain) <= own:
             raise _fail(self.module, f"{self.name}() needs a positional parameter", self.generic)
         given = [a.arg for a in plain] + ([f"*{args.vararg.arg}"] if args.vararg else [])
         given += [f"{a.arg}={a.arg}" for a in args.kwonlyargs] + ([f"**{args.kwarg.arg}"] if args.kwarg else [])
         call = f"({', '.join(given)})"
-        lines = [f"def {self.name}({ast.unparse(_without_annotations(args))}):"]
+        owner = f"{self.cls.name}." if self.cls is not None else ""
+        shown = _without_annotations(args)
+        while len(shown.posonlyargs) <= own:                  # Python refuses show(x=1)
+            shown.posonlyargs.append(shown.args.pop(0))
+        lines = [f"def {self.name}({ast.unparse(shown)}):"]
         for cls, name in self._ordered():
             text = ast.unparse(cls)
-            test = f"{given[0]} is None" if text in ("None", "type(None)", "NoneType") else \
-                f"isinstance({given[0]}, {text})"
-            lines += [f"    if {test}:", f"        return {name}{call}"]
-        lines.append(f"    return {default}{call}")
+            test = f"{given[own]} is None" if text in ("None", "type(None)", "NoneType") else \
+                f"isinstance({given[own]}, {text})"
+            lines += [f"    if {test}:", f"        return {owner}{name}{call}"]
+        lines.append(f"    return {owner}{default}{call}")
         made = ast.parse("\n".join(lines)).body[0]
         for node in ast.walk(made):
             if hasattr(node, "lineno"):

@@ -1057,6 +1057,7 @@ class _Reader:
         if action._is_deprecated(name):
             self.parser._warning(f"command '{name}' is deprecated")
         inner, rest = parser.parse_known_args(words[1:], None)
+        assert isinstance(inner, Namespace)     # else vars() could mean any class of the program
         for key, value in vars(inner).items():
             setattr(self.result, key, value)
             self.own.discard(key)

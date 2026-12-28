@@ -31,7 +31,7 @@ SPECIAL_MEMBERS: dict[str, str] = {
     "dataclasses": "dataclass field fields replace asdict astuple is_dataclass KW_ONLY",
     "__future__": "annotations division print_function",
     "contextlib": "contextmanager",
-    "functools": "cache lru_cache wraps total_ordering cached_property singledispatch",
+    "functools": "cache lru_cache wraps total_ordering cached_property singledispatch singledispatchmethod",
     "collections": "namedtuple",
 }
 SPECIAL_MEMBERS["typing_extensions"] = SPECIAL_MEMBERS["typing"]

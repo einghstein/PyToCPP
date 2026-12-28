@@ -62,6 +62,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     lang.add_argument("--fast-float", action="store_true",
                       help="a variable holding both int and float becomes float "
                            "(faster, but 1 may print as 1.0)")
+    lang.add_argument("--trust-annotations", action="store_true",
+                      help="annotations naming your classes, lists, dicts and sets are promises: faster, "
+                           "but a value of another type raises TypeError where Python goes on")
     comp = p.add_argument_group("compiling")
     comp.add_argument("--cxx", metavar="COMPILER", help="g++, clang++ or a path (default: first found)")
     comp.add_argument("--debug", action="store_true",
@@ -116,7 +119,7 @@ def main(argv: Optional[list[str]] = None) -> int:
 
 def run(args: argparse.Namespace) -> int:
     script = find_script(args.script)
-    options = Options(bigint=args.bigint, fast_float=args.fast_float)
+    options = Options(bigint=args.bigint, fast_float=args.fast_float, trust_annotations=args.trust_annotations)
     name = program_name(script)
     if args.run:
         exe = cached_executable(script, name, options, config_of(args))

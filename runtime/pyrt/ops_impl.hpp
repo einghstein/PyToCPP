@@ -527,6 +527,19 @@ To cast(From&& x) {
   else static_assert(detail::always_false<To>, "py::cast: no conversion between these types");
 }
 
+// x.left after isinstance(x, (A, B)), where A and B each have such a field: either<A, B>(x, [](auto& it) -> auto& { return it.left; }).
+template <class C, class... Rest, class X, class F>
+auto& either(const X& x, const F& field) {
+  if constexpr (sizeof...(Rest) == 0) return field(*cast<Ref<C>>(x).operator->());
+  else {
+    Object* object;
+    if constexpr (detail::AnyType<X>) object = x.object();
+    else object = x.get();
+    if (C* found = detail::object_cast<C>(object)) return field(*found);
+    return either<Rest...>(x, field);
+  }
+}
+
 // ---- int(), float(), round(), bin() ----------------------------------------------------------------
 template <class T>
 Int int_(const T& x) {

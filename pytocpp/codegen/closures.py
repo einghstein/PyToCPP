@@ -17,6 +17,24 @@ Body = Callable[[], None]
 class ClosureMixin(EmitterBase):
 
     # -- loops -------------------------------------------------------------
+    def loop_source(self, node: ast.expr) -> Ex:
+        """What a loop goes over.  `for (x : f()->items)` would read an object that is gone: C++ keeps
+        the result of the whole expression for the loop, but not what it is a part of."""
+        ex = self.own(node)
+        parts = [node.body, node.orelse] if isinstance(node, ast.IfExp) else [node]
+        if ex.raw or all(not isinstance(p, (ast.Attribute, ast.Subscript)) or self._stays(p.value) for p in parts):
+            return ex
+        return Ex(f"py::keep({ex.code})", ex.ty)
+
+    def _stays(self, node: ast.expr) -> bool:
+        """Is it a variable, or a part of one that is not made just now?"""
+        if isinstance(node, ast.Attribute):
+            return getattr(node, "access", None) in ("field", "classattr", "module", "shared") and self._stays(node.value)
+        if isinstance(node, ast.Subscript):
+            return not isinstance(node.slice, ast.Slice) and isinstance(self.ty(node.value), (Con, TupleT)) \
+                and self._stays(node.value)
+        return isinstance(node, ast.Name)
+
     def loop_header(self, target: ast.expr, iterable: Ex, elem: TypeLike,
                     fresh: Callable[[VarInfo], bool]) -> tuple[str, Optional[Body]]:
         """``for (...)`` plus code that binds the target when the header cannot.
@@ -76,7 +94,7 @@ class ClosureMixin(EmitterBase):
         for info in cells:                  # lambdas created by the loop share the variable
             self.declare(info)
         own = own - set(cells)
-        iterable = first or self.own(gen.iter)
+        iterable = first or self.loop_source(gen.iter)
         header, prologue = self.loop_header(gen.target, iterable, gen.elem_ty, own.__contains__)
 
         def tests(conditions: list[ast.expr]) -> None:

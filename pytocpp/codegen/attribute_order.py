@@ -7,7 +7,7 @@ of __init__ one after the other, also through super().__init__() and methods cal
 from __future__ import annotations
 
 import ast
-from typing import Iterable, Iterator, Optional
+from typing import Iterable, Optional
 
 from ..model import ClassInfo, FuncInfo, Program, StubClass, StubFunc, VarInfo
 
@@ -22,9 +22,33 @@ def attribute_order(program: Program, cls: ClassInfo) -> list[tuple[str, VarInfo
     return _Walk(program, cls).run()
 
 
-def _nodes(program: Program) -> Iterator[ast.AST]:
-    for module in program.modules:
-        yield from ast.walk(module.tree)
+class _Facts:
+    """What the whole program does to attributes; found in one walk, asked for every class."""
+
+    def __init__(self, program: Program) -> None:
+        self.with_types: set[str] = set()                     # Box[int](1)
+        self.deleted: dict[str, None] = {}                    # del x.name, in this order
+        self.stored: set[str] = set()                         # x.name = 1, where x is not self
+        self.adds_notes = False
+        self.uses_setattr = False
+        for module in program.modules:
+            for node in ast.walk(module.tree):
+                if isinstance(node, ast.Call):
+                    self.uses_setattr |= _is_name(node.func, "setattr")
+                    if isinstance(node.func, ast.Subscript):
+                        self.with_types.add(_last_name(node.func.value))
+                elif isinstance(node, ast.Delete):
+                    self.deleted.update((t.attr, None) for t in node.targets if isinstance(t, ast.Attribute))
+                elif isinstance(node, ast.Attribute):
+                    self.adds_notes |= node.attr == "add_note"
+                    if isinstance(node.ctx, ast.Store) and not getattr(node.value, "is_self", False):
+                        self.stored.add(node.attr)
+
+    @staticmethod
+    def of(program: Program) -> _Facts:
+        if program.attribute_facts is None:
+            program.attribute_facts = _Facts(program)
+        return program.attribute_facts
 
 
 def _self_name(func: FuncInfo) -> Optional[str]:
@@ -73,16 +97,14 @@ class _Walk:
             for prop in c.properties.values():
                 if prop.cached:
                     raise Unordered(f"'{c.name}' has a cached_property, which is added when it is first used")
-        for node in _nodes(self.program):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Subscript) \
-                    and _last_name(node.func.value) in names:
-                raise Unordered(f"'{cls.name}' is created with type arguments, which adds __orig_class__")
-            if isinstance(node, ast.Delete):
-                for target in node.targets:
-                    if isinstance(target, ast.Attribute) and target.attr in self.fields:
-                        self.fail(target.attr, "is deleted somewhere")
-            if cls.is_exception and isinstance(node, ast.Attribute) and node.attr == "add_note":
-                raise Unordered("the program uses add_note(), which adds __notes__ to exceptions")
+        facts = _Facts.of(self.program)
+        if names & facts.with_types:
+            raise Unordered(f"'{cls.name}' is created with type arguments, which adds __orig_class__")
+        for name in facts.deleted:
+            if name in self.fields:
+                self.fail(name, "is deleted somewhere")
+        if cls.is_exception and facts.adds_notes:
+            raise Unordered("the program uses add_note(), which adds __notes__ to exceptions")
 
     # -- what runs -----------------------------------------------------------
     def _constructor(self, start: int, name: str = "__init__") -> None:
@@ -268,13 +290,8 @@ class _Walk:
             for func in [] if c.is_stub else c.methods.values():
                 if func.name not in ("__init__", "__post_init__"):
                     out |= self._stores(func)
-        for node in _nodes(self.program):
-            if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store) \
-                    and not getattr(node.value, "is_self", False):
-                out.add(node.attr)
-            elif isinstance(node, ast.Call) and _is_name(node.func, "setattr"):
-                return set(self.fields)
-        return out
+        facts = _Facts.of(self.program)
+        return set(self.fields) if facts.uses_setattr else out | facts.stored
 
 
 def _is_name(node: ast.AST, name: Optional[str]) -> bool:

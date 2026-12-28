@@ -371,7 +371,7 @@ class StatementMixin(EmitterBase):
             self.block(node.orelse)
 
     def _s_For(self, node: ast.For) -> None:
-        iterable = self.own(node.iter)
+        iterable = self.loop_source(node.iter)
         fresh = self.is_fresh
         header, prologue = self.loop_header(node.target, iterable, node.elem_ty, fresh)
 

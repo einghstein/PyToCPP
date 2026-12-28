@@ -11,7 +11,7 @@ import ast
 from typing import Any, NamedTuple, Optional
 
 from ..model import VarInfo
-from ..types import ANY, BOOL, FLOAT, INT, Con, TupleT, Type, Var
+from ..types import ANY, BOOL, BOTTOM, FLOAT, INT, Con, TupleT, Type, Var, type_of
 from .engine import EngineBase
 
 COUNT = "\0"                      # stands for a number only the running program knows
@@ -120,7 +120,14 @@ class FormatMixin(EngineBase):
             if isinstance(info, VarInfo) and info.kind in ("local", "global") \
                     and len(stores) == info.assign_count and None not in stores \
                     and (info.kind == "local" or len(found.attributes[node.id]) == len(stores)):
-                return [s for value in stores for s in self.shapes(value, depth + 1)] or _UNKNOWN
+                return [s for value in stores for s in self.shapes(value, depth + 1)] if stores else _UNKNOWN
+        if isinstance(node, ast.Attribute) and node.attr == "name":
+            of = type_of(getattr(node.value, "ty", None) or BOTTOM)
+            if of is BOTTOM and not self.settling:
+                return []                                     # a later pass knows more
+            if isinstance(of, Con) and of.cls.cpp == "py::dataclasses::Field":
+                return [Shape(name, name, True) for name in
+                        dict.fromkeys(p.name for c in self.program.classes for p in c.dataclass_fields if c.is_dataclass)]
         return _UNKNOWN
 
     def _ends(self, first: ast.expr, last: ast.expr, whole: bool, depth: int) -> list[Shape]:

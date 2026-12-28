@@ -45,6 +45,7 @@ You need Python 3.13 and g++ 14 or clang++ 19. There is nothing to install.
 |---|---|
 | `--bigint` | integers of unlimited size. Without it they are 64-bit, and a result that is too large raises `OverflowError` |
 | `--fast-float` | a variable that holds both ints and floats becomes a float: faster, but `1` may print as `1.0` |
+| `--trust-annotations` | annotations that name your classes, lists, dicts and sets are promises: somewhat faster where such values come out of mixed containers (Pebble: 10 to 40 %). A value of another type raises `TypeError` where Python would go on |
 | `--cxx clang++` | choose the compiler |
 | `--debug` | compile with checks for memory errors instead of optimisation |
 
@@ -109,13 +110,17 @@ generators that wait for events, and it compares planning rules on several threa
 which of them are out of date, runs their commands on several threads and writes reports. Try
 `./py2cpp examples/forge/main.py --run -- -C examples/forge/demo run all`.
 
+`examples/pebble/` is a small programming language (17 files, 3,400 lines): lexer, parser, a compiler to
+bytecode, a virtual machine, a formatter, a profiler and a prompt, with nine programs written in it. Try
+`./py2cpp examples/pebble/main.py --run -- run examples/pebble/programs/life.pb`.
+
 ## What works
 
 - **Language:** functions, closures, decorators (on functions, methods and classes), generators, comprehensions, `match`,
   exceptions with `finally`, `with`, f-strings, slicing, unpacking, `*args`/`**kwargs`
 - **Classes:** inheritance (also multiple), properties, operator overloading,
   dataclasses, enums (also `class Kind(str, Enum)`), named tuples, abstract classes,
-  iterators, context managers, private `__names`, `functools.singledispatch`, base classes from
+  iterators, context managers, private `__names`, `functools.singledispatch` (also for methods), base classes from
   `collections.abc` (`class Env(Mapping[str, int])` gets `get`, `items`, `in` and so on),
   `isinstance` with those and with your own `@runtime_checkable` protocols, classes held in
   variables (`registry[name] = cls`, then `cls.title`, `cls.create()` or `cls(x)`)
@@ -218,7 +223,8 @@ Not there: `joystick`, `surfarray`, `sndarray`, `gfxdraw`, `freetype`, `FRect`, 
 - class decorators that return something other than the class they were given
 - `Set`, `Generator` and the views of `collections.abc` as base classes
 - two unrelated parents that set the same field
-- enums with several bases, except `(str, Enum)` and `(int, Enum)`; `auto()` in `(str, Enum)`
+- enums with several bases, except `(str, Enum)` and `(int, Enum)`; `auto()` in `(str, Enum)`;
+  `__eq__` of your own in an `IntEnum`, `StrEnum` or another enum of numbers or strings
 - `id()` of a function or class; attributes of your own on a function (`f.calls = 0`)
 - in `argparse`, `Action` classes of your own; in `logging`, `logging.config` and
   `logging.handlers`. In a class derived from one of these modules, overriding a method that

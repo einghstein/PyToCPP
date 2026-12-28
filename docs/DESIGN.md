@@ -64,6 +64,10 @@ compatible change and say so in your report.
   sites plus its annotation. Annotations are *seeds*, not promises: if the program
   passes something else the slot widens. `Any`, `object`, TypeVars and Protocols
   add no seed.
+* `--trust-annotations` (`Var.promised`): a value of type `Any` does not widen a slot annotated with a user class,
+  list, dict or set; `py::cast` checks it where it is stored. Not for numbers and texts, which a conversion could
+  change (`True` to `1`). A value whose known type contradicts the annotation still widens the slot. The modules in
+  `library/` are not included, and a function that is itself put into an `Any` takes `Any`.
 * **Boxing invariant.** Mutable containers inside a `py::Any` are always the
   `<Any>` instantiation (`List<Any>`, `Dict<Any,Any>`, `Set<Any>`, `Deque<Any>`).
   Inference guarantees it (`Solver.widen`), so boxing shares the object, never
@@ -276,7 +280,7 @@ cannot express. Prefer stubs with overloads wherever possible.
 | `private_names.py` | `self.__x` in class `A` becomes `_A__x`, as in CPython; messages keep the written name (`shown_name`, `class_name`) |
 | `abcs.py` (in the loader) | `class C(Sequence[T])` gets a class `_C_Sequence` in front of it, see below |
 | `decorators.py` | your own decorators on methods and classes, see section 6 |
-| `dispatch.py` | `functools.singledispatch` becomes one function with an `isinstance` chain, most special class first |
+| `dispatch.py` | `functools.singledispatch` becomes one function with an `isinstance` chain, most special class first; so does `singledispatchmethod`, before `decorators.py` |
 | `instance_dict.py` | `x.__dict__` becomes `vars(x)`; refused unless the dictionary is read and forgotten at once |
 | `rewrite_statements` | `object.__setattr__(self, "x", v)` is an assignment; `return x if ok else NotImplemented` is an `if` |
 
@@ -298,6 +302,11 @@ cannot express. Prefer stubs with overloads wherever possible.
   `isinstance` uses `py::is_value<Int>(x)`. In programs with such a str enum,
   `isinstance(x, str)` does not turn `x` into a `py::Str`, which would lose the member.
   Methods of str called on a member go to its `value`.
+* Two members of one such class are compared by identity (`py::eq` in `enum.hpp`), because a name
+  for a value that exists already is the same member. An interpreter's `if op == Op.ADD ... elif`
+  chain depends on it: comparing the values made such loops seven times slower. For this reason,
+  and because `!=` would still be that of `int`, these enums cannot have an `__eq__` or `__ne__`
+  of their own. Their own `__lt__` and the like work, also in `sorted()`.
 * A named tuple is a user class. `py_is_tuple()` makes it a tuple for `isinstance`, json and `%`.
   `py_is_dict()` does the same for a `Counter` in an Any, which cannot be cast to `Dict<Any, Any>`
   because its values are ints.
@@ -315,10 +324,22 @@ cannot express. Prefer stubs with overloads wherever possible.
   `==` compares its object and name, so `listeners.remove(self.show)` works.
 * A class method that uses `cls` is also copied for each class that is held in variables and called
   by name (`kind.create()`); the copies share the default values of the original.
+* `isinstance(x, C)` in a condition, and `match x: case C(...)`, make `x` a `C` in the branch (`Engine.narrow`),
+  as long as nothing there assigns `x` and it is not a global that some function or another module assigns
+  (`VarInfo.remote`). After `isinstance(x, (A, B))` or `case A() | B()` the fact is a
+  `OneOf`: `x` gets the common base, and a field both classes have is read and written with
+  `py::either<A, B>(x, ...)` (`access == "shared"`). An attribute such as `isinstance(self.x, C)` proves nothing:
+  a call could change it.
 * `isinstance(x, SomeProtocol)` asks `hasattr` for every member; `x` is dynamic in the branch if its
   class does not have them all.
 * `cls.name`, where the variable `cls` holds a class, goes through `ClassTag::attribute` to the generated
   `py_class_attribute`. Only classes that are used as values have one (`Program.value_classes`).
+* `x.name` with an unknown `x` can only mean classes whose objects some `Any` can hold (`EngineBase.reach`,
+  `Program.reachable`); all others keep their exact types. Should that ever be wrong, their bridges raise SystemError
+  (`py::unreachable`). The names the runtime itself looks up, like `write` and `rect`, are in `Program.runtime_names`.
+* `getattr(x, f.name)` with an `f` from `dataclasses.fields()` can only read fields of dataclasses (`shapes()`).
+  A `getattr` with a name about which nothing is known opens every attribute and method of every reachable class,
+  so one such line can cost a whole program its speed. The same is true of `vars(x)` with an unknown `x`.
 * `hasattr(x, name)` of a built-in object asks `type_attributes.hpp`, a table made from CPython by
   `tools/type_attributes.py`. A name in it that the runtime does not offer raises NotImplementedError.
 * `vars(x)` calls the generated `py_var(i, name, value)` for i = 0, 1, ... The order comes from
@@ -356,6 +377,9 @@ where Python would import it. Module variables are namespace variables.
   their own line or trailing a statement (use `tokenize`), docstrings as comments,
   declarations at first assignment when that dominates all uses, no needless
   casts, temporaries or parentheses.
+* `for x in f().items` keeps the object of `f()` alive in the head of the loop
+  (`for (x : py::keep(f()->items))`, `loop_source` in `closures.py`): C++20 destroys the
+  temporaries in a range-for's source, except the last one, before the first round.
 * Parameters by value. `self.x` -> `x` when unambiguous, else `this->x`;
   `self` as a value -> `py::self(this)`.
 * C++ does not order function arguments or operands. When two or more operands

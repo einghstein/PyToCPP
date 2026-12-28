@@ -7,12 +7,12 @@ from typing import Any, Optional
 from ..abcs import class_abcs
 from ..errors import TranslateError
 from ..model import (
-    ClassInfo, FuncInfo, ModuleInfo, ParamInfo, PropertyInfo, Special, StubClass, StubFunc,
+    ClassInfo, FuncInfo, ModuleInfo, ParamInfo, PropertyInfo, SharedField, Special, StubClass, StubFunc,
     StubModule, StubValue, TypeAlias, VarInfo,
 )
 from ..stubs import find_stub_attr, find_stub_method
 from ..types import (
-    ANY, BOOL, BOTTOM, FLOAT, INT, NONE, STR, ClassT, Con, FuncT, InstT, ModuleT, TupleT, Type, Var,
+    ANY, BOOL, BOTTOM, FLOAT, INT, NONE, STR, ClassT, Con, FuncT, InstT, ModuleT, OneOf, TupleT, Type, Var, alike,
 )
 from .classes import member
 from .engine import REFERENCES, FuncRef, SpecialRef, StubRef
@@ -21,6 +21,15 @@ from .reach import is_rebound
 
 _CONSTANTS = {int: INT, float: FLOAT, bool: BOOL, str: STR, type(None): NONE}
 _CLASS_NAMES = ("__name__", "__qualname__")
+
+
+def _class_symbols(node: ast.expr) -> list[Any]:
+    """The classes of `C`, `(A, B)` and `A | B`."""
+    if isinstance(node, ast.Tuple):
+        return [s for e in node.elts for s in _class_symbols(e)]
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        return _class_symbols(node.left) + _class_symbols(node.right)
+    return [getattr(node, "sym", None)]
 
 
 def module_docstring(tree: ast.Module) -> Optional[str]:
@@ -143,16 +152,24 @@ class ExprMixin(OperatorMixin):
         return self.class_test(node)
 
     def class_test(self, node: ast.expr) -> dict[VarInfo, Type]:
-        """`isinstance(x, C)` for a plain variable x and one user class or safe builtin."""
+        """`isinstance(x, C)` for a plain variable x and user classes or one safe builtin."""
         if not (isinstance(node, ast.Call) and len(node.args) == 2 and not node.keywords
                 and isinstance(node.args[0], ast.Name)
                 and isinstance(getattr(node.func, "sym", None), Special)
                 and node.func.sym.name == "isinstance"):      # type: ignore[attr-defined]
             return {}
-        info = getattr(node.args[0], "sym", None)
-        target = getattr(node.args[1], "sym", None)
-        if not isinstance(info, VarInfo) or info.captured and info.assign_count > 1:
+        return self.class_fact(node.args[0], _class_symbols(node.args[1]))
+
+    def class_fact(self, subject: ast.expr, targets: list[Any]) -> dict[VarInfo, Type]:
+        """What `isinstance(subject, targets)` proves about a variable."""
+        info = getattr(subject, "sym", None)
+        if not isinstance(info, VarInfo) or info.captured and info.assign_count > 1 or info.remote:
             return {}
+        if len(targets) != 1:
+            if targets and all(isinstance(c, ClassInfo) and not c.is_protocol for c in targets):
+                return {info: OneOf(tuple(targets))}
+            return {}
+        target = targets[0]
         if isinstance(target, ClassInfo) and target.is_protocol:
             known = self.narrowed(info, info.var.type)        # its members are found at run time
             return {} if not isinstance(known, InstT) or all(
@@ -180,6 +197,8 @@ class ExprMixin(OperatorMixin):
 
     def narrowed(self, info: VarInfo, declared: Type) -> Type:
         known = self.narrow.get(info)
+        if isinstance(known, OneOf):
+            known = known.common
         if known is None or declared is BOTTOM or declared is known:
             return declared
         if declared is ANY or known is ANY:
@@ -521,7 +540,37 @@ class ExprMixin(OperatorMixin):
         if isinstance(base, InstT) and base.cls.value_kind and self._value_method(base.cls, node.attr):
             node.value = ast.copy_location(ast.Attribute(node.value, base.cls.value_attr, ast.Load()), node.value)
             base = self.expr(node.value)
+        shared = self.shared_field(node, base)
+        if shared is not None:
+            self.access(node, "shared", shared)
+            return shared.parts[0][1].var.type
         return self.attribute(node, base, node.attr)
+
+    def shared_field(self, node: ast.Attribute, base: Type, store: bool = False) -> Optional[SharedField]:
+        """The field ``node`` means after `isinstance(x, (A, B))`, when A and B do not have it from a common base."""
+        sym = getattr(node.value, "sym", None) if isinstance(node.value, ast.Name) else None
+        known = self.narrow.get(sym) if isinstance(sym, VarInfo) else None
+        if not isinstance(known, OneOf) or getattr(node, "called", False) or getattr(node.value, "is_self", False) \
+                or not (base is ANY or isinstance(base, InstT)):
+            return None
+        if isinstance(base, InstT) and (member(base.cls, node.attr) or ("dynamic",))[0] != "dynamic":
+            return None
+        parts: list[tuple[ClassInfo, VarInfo]] = []
+        for cls in known.classes:
+            found = member(cls, node.attr)
+            if found is None or found[0] != "field" or found[1].inherits \
+                    or store and cls.dataclass_opts.get("frozen"):
+                return None
+            parts.append((cls, found[1]))
+        first = parts[0][1].var
+        if len({info.cpp_name for _, info in parts}) > 1:
+            return None
+        for _, info in parts[1:]:
+            if first.type is not BOTTOM and info.var.type is not BOTTOM and not alike(first.type, info.var.type):
+                return None
+        for _, info in parts[1:]:
+            self.solver.unify(first, info.var)                # C++ needs one type, also later
+        return SharedField(parts)
 
     def _value_method(self, cls: ClassInfo, name: str) -> bool:
         """`member.upper()` in a StrEnum: a method of str that the enum class does not have."""

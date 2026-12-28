@@ -158,6 +158,7 @@ class Resolver(ast.NodeTransformer):
         if bind:
             info.assign_count += 1
             info.bindings.append(self.site())                 # type: ignore[attr-defined]
+            info.remote |= info.kind == "global" and self.scope.func is not None
         func = self.scope.func
         for lazy in self.active_lazy:
             if info.owner is lazy.site.func and info.kind != "global" \

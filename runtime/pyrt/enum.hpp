@@ -525,11 +525,31 @@ PYRT_INT_ENUM_FUNCTION(pow_)
 PYRT_INT_ENUM_FUNCTION(lshift)
 PYRT_INT_ENUM_FUNCTION(rshift)
 PYRT_INT_ENUM_FUNCTION(eq)
-PYRT_INT_ENUM_FUNCTION(lt)
-PYRT_INT_ENUM_FUNCTION(le)
-PYRT_INT_ENUM_FUNCTION(gt)
-PYRT_INT_ENUM_FUNCTION(ge)
 #undef PYRT_INT_ENUM_FUNCTION
+// The order too, unless the class has a method of its own for it: sorted() and max() must call that.
+#define PYRT_OWN_ORDER(method)                \
+  template <class T>                          \
+  inline constexpr bool own##method = false;  \
+  template <class T>                          \
+    requires requires { &T::method; }         \
+  inline constexpr bool own##method<Ref<T>> = true;
+namespace detail {
+PYRT_OWN_ORDER(__lt__)
+PYRT_OWN_ORDER(__le__)
+PYRT_OWN_ORDER(__gt__)
+PYRT_OWN_ORDER(__ge__)
+}  // namespace detail
+#undef PYRT_OWN_ORDER
+#define PYRT_INT_ENUM_ORDER(name, method, reflected)                                                     \
+  template <class A, class B>                                                                            \
+    requires(detail::IntEnumOperands<A, B> && !detail::own##method<A> &&                                 \
+             !(Number<A> && detail::own##reflected<B>))                                                  \
+  auto name(const A& a, const B& b) { return name(detail::int_enum_value(a), detail::int_enum_value(b)); }
+PYRT_INT_ENUM_ORDER(lt, __lt__, __gt__)
+PYRT_INT_ENUM_ORDER(le, __le__, __ge__)
+PYRT_INT_ENUM_ORDER(gt, __gt__, __lt__)
+PYRT_INT_ENUM_ORDER(ge, __ge__, __le__)
+#undef PYRT_INT_ENUM_ORDER
 template <class T>
   requires detail::is_int_enum<Ref<T>>
 Int neg(const Ref<T>& x) { return -detail::int_enum_value(x); }
@@ -541,6 +561,29 @@ Int operator-(const Ref<T>& x) { return neg(x); }
 template <class T>
   requires(std::derived_from<T, Enum> && !detail::is_int_enum<Ref<T>> && !detail::is_str_enum<Ref<T>> &&
            requires { &T::py_check_unique; } && !requires { &T::__eq__; })
+bool eq(const Ref<T>& a, const Ref<T>& b) { return a.get() == b.get(); }
+
+// Members of IntEnum and StrEnum equal their value too, but two members of one class are equal
+// only if they are the same one: a name for a value that exists already is that member again.
+// This is what a chain of `if op == Op.ADD` runs, so it must not cast and copy the values.
+namespace detail {
+inline bool any_eq(const Any& a, const Any& b);
+template <class T>
+concept ValueMember = (std::derived_from<T, IntEnum> || std::derived_from<T, IntMixinEnum> || std::derived_from<T, StrEnum> ||
+                       std::derived_from<T, StrMixinEnum>) &&
+                      requires { &T::py_check_unique; } && !requires { &T::__eq__; };
+}  // namespace detail
+template <detail::ValueMember T>
+bool eq(const Any& a, const Ref<T>& b) {
+  if (const Object* x = a.object(); x && b.get()) {
+    if (x == b.get()) return true;
+    if (typeid(*x) == typeid(T)) return false;
+  }
+  return detail::any_eq(a, Any(b));
+}
+template <detail::ValueMember T>
+bool eq(const Ref<T>& a, const Any& b) { return eq(b, a); }
+template <detail::ValueMember T>
 bool eq(const Ref<T>& a, const Ref<T>& b) { return a.get() == b.get(); }
 
 // ---- py::cast of int-like and str-like members ------------------------------------------

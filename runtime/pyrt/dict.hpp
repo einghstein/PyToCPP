@@ -428,7 +428,7 @@ class Dict {
   // ---- Methods ----
   template <class Q>
   optional_t<V> get(const Q& key) const {
-    if (Entry* e = obj("get").find(as_key(key))) return e->value;
+    if (Entry* e = obj("get").find(as_key(key))) return to_value<optional_t<V>>(e->value);
     return None;
   }
   template <class Q, class D>

@@ -253,14 +253,17 @@ class CallMixin(StubCallMixin):
         self.box_arguments(node)
         self.box(recv.ty)                                     # type: ignore[attr-defined]
         node.call = CallInfo("dynamic_method", name, recv=recv)    # type: ignore[attr-defined]
-        self.by_name(name)
+        if name not in self.program.dynamic_methods:
+            self.program.dynamic_methods.add(name)
+            self.solver.changed = True
         return ANY
 
     def by_name(self, *names: str) -> None:
-        """Methods the running program looks up by name."""
+        """Methods the C++ runtime looks up by name."""
         for name in names:
-            if name not in self.program.dynamic_methods:
+            if name not in self.program.dynamic_methods or name not in self.program.runtime_names:
                 self.program.dynamic_methods.add(name)
+                self.program.runtime_names.add(name)
                 self.solver.changed = True
 
     # -- user functions and methods ------------------------------------------
@@ -754,7 +757,7 @@ class CallMixin(StubCallMixin):
         for cls in self.program.classes:
             if isinstance(t, InstT) and t.cls not in cls.mro and cls not in t.cls.mro:
                 continue
-            if t is ANY or isinstance(t, InstT):
+            if t is ANY and cls in self.reach() or isinstance(t, InstT):
                 self.program.listed_classes.add(cls)
                 known = self.program.open_attrs.setdefault(cls, set())
                 if not set(cls.fields) <= known:
@@ -801,7 +804,7 @@ class CallMixin(StubCallMixin):
             if not names <= known:
                 known |= names
                 self.solver.changed = True
-            if value is not None and not self.pending(value):
+            if value is not None and not self.pending(value) and cls in self.reach():
                 for name in sorted(names):
                     if name in cls.class_attrs:
                         self.own_field(cls, name)

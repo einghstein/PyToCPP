@@ -78,6 +78,17 @@ template <class A>
 struct join_type<NoneType, A> {
   using type = A;
 };
+// (x, y) or None: only a tuple of any length has a null handle.
+template <class T, class... Ts>
+  requires(!std::same_as<T, NoneType> && (std::same_as<T, Ts> && ...))
+struct join_type<Tuple<T, Ts...>, NoneType> {
+  using type = VTuple<T>;
+};
+template <class T, class... Ts>
+  requires(!std::same_as<T, NoneType> && (std::same_as<T, Ts> && ...))
+struct join_type<NoneType, Tuple<T, Ts...>> {
+  using type = VTuple<T>;
+};
 #ifdef PYRT_FAST_FLOAT
 template <>
 struct join_type<Int, double> {
@@ -93,7 +104,7 @@ using join_t = typename join_type<value_t<A>, value_t<B>>::type;
 
 // `T | None` as returned by d.get(k): T when a null handle can say None.
 template <class T>
-using optional_t = std::conditional_t<is_nullable<T>, T, Any>;
+using optional_t = typename join_type<T, NoneType>::type;
 
 // ---- Iterators and iterables -----------------------------------------------
 struct IterEnd {};  // the end() of every Python iterator
