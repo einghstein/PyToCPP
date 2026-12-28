@@ -22,13 +22,16 @@ EXIT_COMPILE = 4        # the C++ compiler rejected the generated code
 
 MARKER = ".pytocpp.json"
 
-EPILOG = """\
+# The command goes by two names; help and messages use the one that was typed.
+COMMAND = "pytocpp" if os.path.basename(sys.argv[0]) == "pytocpp" else "py2cpp"
+
+EPILOG = f"""\
 examples:
-  py2cpp game.py                    write game_cpp/game.cpp, print how to compile it
-  py2cpp game.py --build            also compile it to game_cpp/game
-  py2cpp game.py --run              translate, compile and run (cached)
-  py2cpp game.py --run -- 10 fast   the same, with arguments for the program
-  py2cpp game.py --types            show the inferred type of every variable
+  {COMMAND} game.py                    only translate: write game_cpp/game.cpp, compile nothing
+  {COMMAND} game.py --build            also compile it to game_cpp/game
+  {COMMAND} game.py --run              translate, compile and run (cached)
+  {COMMAND} game.py --run -- 10 fast   the same, with arguments for the program
+  {COMMAND} game.py --types            show the inferred type of every variable
 """
 
 
@@ -42,7 +45,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         cut = argv.index("--")
         argv, program_args = argv[:cut], argv[cut + 1 :]
     p = argparse.ArgumentParser(
-        prog="py2cpp",
+        prog=COMMAND,
         description="Translate a Python 3.13 program (and the modules it imports) into C++20.",
         epilog=EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -97,7 +100,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             raise
         return EXIT_TRANSLATE
     except (UsageError, build.BuildError) as e:
-        print(f"py2cpp: {e}", file=sys.stderr)
+        print(f"{COMMAND}: {e}", file=sys.stderr)
         return EXIT_USAGE
     except build.CompileFailed as e:
         report_compile_failure(e)
@@ -111,7 +114,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         if args.traceback:
             raise
         what = f"{type(e).__name__}: {e}".strip(": ")
-        print(f"py2cpp: internal error: {what}\n"
+        print(f"{COMMAND}: internal error: {what}\n"
               "  This is a bug in PyToCPP, not in your program. "
               "Run again with --traceback for details.", file=sys.stderr)
         return EXIT_CRASH
@@ -371,7 +374,7 @@ def report_compile_failure(e: build.CompileFailed) -> None:
     except OSError:
         where = ""
     print(
-        "py2cpp: the C++ compiler rejected the generated code.\n"
+        f"{COMMAND}: the C++ compiler rejected the generated code.\n"
         "  This is a bug in PyToCPP, not in your program.\n\n"
         f"{build.summarize_errors(e.output)}\n\n"
         f"  command: {command}\n{where}",

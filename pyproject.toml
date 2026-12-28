@@ -11,6 +11,7 @@ dependencies = []
 
 [project.scripts]
 py2cpp = "pytocpp.cli:main"
+pytocpp = "pytocpp.cli:main"
 
 [tool.setuptools]
 # The C++ headers live in runtime/ in the source tree and are installed as

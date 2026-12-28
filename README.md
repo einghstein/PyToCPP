@@ -33,9 +33,16 @@ New here? [docs/QUICKSTART.md](docs/QUICKSTART.md) is the one-page version.
 
 You need Python 3.13 and g++ 14 or clang++ 19. There is nothing to install.
 
+To call it as `pytocpp` from any folder, make a link to it once, from the folder of this README
+(`~/.local/bin` must be on your `PATH`, as it is on most systems):
+
+```bash
+ln -s "$PWD/py2cpp" ~/.local/bin/pytocpp
+```
+
 | Command | What it does |
 |---|---|
-| `./py2cpp game.py` | writes `game_cpp/game.cpp` and prints how to compile it |
+| `./py2cpp game.py` | only translates: writes `game_cpp/game.cpp`, compiles nothing and prints how you can |
 | `./py2cpp game.py --build` | also compiles it to `game_cpp/game` |
 | `./py2cpp game.py --run` | translates, compiles and runs (put program arguments after `--`) |
 | `./py2cpp game.py --types` | shows the type found for every variable |
