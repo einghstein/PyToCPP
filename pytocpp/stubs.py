@@ -272,6 +272,7 @@ class _StubParser:
             cls.mro.append(root)
         cls.is_exception = any(c.name == "BaseException" for c in cls.mro)
         cls.is_ref = "ref" in deco or cls.is_exception
+        cls.elementwise = "elementwise" in deco
         cls.subclassable = "subclassable" in deco or cls.is_exception
         cls.is_open = "open" in deco
         self.scope[name] = cls

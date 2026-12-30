@@ -1,0 +1,31 @@
+import math
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+x = [i * 0.25 for i in range(41)]
+plt.figure(figsize=(9, 9))
+plt.subplot(3, 2, 1)
+plt.fill_between(x, [math.sin(v) for v in x], [math.cos(v) for v in x], alpha=0.3, color="purple")
+plt.plot(x, [math.sin(v) for v in x], color="purple", linewidth=2)
+plt.xlim(0, 10)
+plt.subplot(3, 2, 2)
+plt.errorbar([1, 2, 3, 4], [10, 12, 9, 15], yerr=[1, 2, 0.5, 1.5], fmt="o-", capsize=4, label="measured")
+plt.axhspan(9, 11, color="yellow", alpha=0.4)
+plt.legend(loc="upper left")
+plt.subplot(3, 2, 3)
+plt.boxplot([[1, 2, 3, 4, 5, 15], [2, 4, 4, 5, 6], [3, 3, 8, 9]], tick_labels=["a", "b", "c"])
+plt.subplot(3, 2, 4)
+plt.step([1, 2, 3, 4], [1, 4, 2, 3], where="mid")
+plt.stem([1, 2, 3, 4], [0.5, 1, 1.5, 1])
+plt.xticks([1, 2, 3, 4], ["one", "two", "three", "four"], rotation=45, ha="right")
+plt.subplot(3, 2, 5)
+plt.stackplot([0, 1, 2, 3], [1, 2, 3, 4], [2, 2, 1, 3], labels=["A", "B"])
+plt.legend()
+plt.margins(x=0)
+plt.subplot(3, 2, 6)
+plt.plot([0, 1, 2, 3], [0, 1000000, 4000000, 9000000], "s:", label="big")
+plt.annotate("peak", xy=(3, 9000000), xytext=(1, 7000000), arrowprops=dict(arrowstyle="->"))
+plt.text(0.5, 0.1, "boxed", transform=plt.gca().transAxes, bbox=dict(boxstyle="round", facecolor="wheat", alpha=0.5))
+plt.tight_layout()
+plt.savefig("d.png", dpi=80)

@@ -427,6 +427,7 @@ Python syntax, parsed with `ast`; the only description of the runtime inference 
   `@cpp("...")` overrides. Constructor of a handle class: `Cls<T>::make(args...)`; of a `@ref` class:
   `py::make<Cls>(args...)`.
 * Any single uppercase-initial name that is not a class (`T K V R U A B S`) is a type variable.
+  `*args: Z` is special: the arguments keep their types and are not joined with one another.
   In `list[T]` it is the *same* slot as the argument's elements; as plain `T` a value
   flows into it. `Iterable[T]` matches anything iterable and only reads. `Callable[[T], R]`: the
   argument is called with T and its result flows into R; codegen passes the bare lambda.
@@ -490,6 +491,45 @@ the package itself is C++ (`loader.py` allows Python modules inside such a packa
 * `v += w` changes a vector for everybody who holds it. A stub says so with `__iadd__` and the like;
   codegen writes the C++ operator, `py::ifloordiv` or, for a `py::Any` on the right, `py::inplace_object`.
 
+### numpy
+
+`stubs/numpy*.pyi` describe it and `runtime/pyrt/mod_numpy*.hpp` do the work.
+
+* One class, `ndarray`, whose element type (`Kind`) is known when the program runs. numpy's numbers
+  (`a[0]`, `a.sum()`, `np.float64(1)`) are the same class with the flag `scalar`: so an index or a sum has one
+  static type and needs no `Any`. `repr`, `hash`, `float()` and `isinstance` look at the flag.
+* `Operand` is one side of an operation. A Python `int` or `float` in it is "weak" and takes the type of
+  the array, as numpy 2 decides types (NEP 50).
+* A stub class marked `@elementwise` has slices and tuples as keys, and comparing it gives an array.
+  `infer/operators.py` and `codegen/exprs.py` ask `cls.elementwise`, not for the name "numpy".
+* The classes are in the inner namespace `py::numpy::types`. Otherwise the runtime's own calls of `add(...)` or
+  `max(...)` with an array would also find numpy's functions, by the namespace of the argument.
+* Sums add in numpy's order (pairwise, in pieces of 8192, the innermost axis first), so that the last
+  digit is the same. `every_line` walks through the axes; only the innermost loop is a template.
+* `np.random` has both of numpy's generators, MT19937 and PCG64, and its tables for normal numbers
+  (`numpy_ziggurat.hpp`, with numpy's licence): the numbers for a seed are the same.
+* `np.add.at(...)` is written as `np.add_at(...)` by `loader.py`; the stub has a function for each.
+* `apply` is a shorter way for two single numbers, and `(a + b) * c` puts the product into the memory of
+  the sum (`apply_spare`), which is safe because nobody else holds a value with one reference.
+* The larger functions take minutes to compile, for eleven types and 29 operators. Their bodies are in
+  `mod_numpy_*_impl.hpp`. `build.py` compiles these once into three object files next to the precompiled
+  header and compiles programs with `PYRT_NUMPY_OBJECT=0`, which leaves only the declarations. Without
+  that macro everything is in the headers, so `g++ -I runtime program.cpp` still works. A new function
+  that is not a template and has a body worth the while is declared `PYRT_NP` and defined there.
+* Catching `IndexError` in a program defines `PYRT_SHARED_BASES`: numpy's `AxisError` has two bases.
+
+### matplotlib
+
+`stubs/matplotlib*.pyi`; the C++ is new, not matplotlib's: `mod_matplotlib_canvas.hpp` (paths, text, pixels, PNG, SVG),
+`_figure.hpp` (arguments, artists, ticks), `_axes.hpp` (charts, legend, layout) and `_pyplot.hpp` (the functions, `show()`).
+
+* Every function takes `*args: Z, **kwargs: Any`. `read` turns the values into `Arg` trees, and `Call` hands them out by name;
+  `Call::end` complains about whatever nobody took, so an unsupported argument is never ignored silently.
+* `StubCallMixin.pyplot_variant` chooses between `subplots`, `subplots_row` and `subplots_grid`, whose results have different types.
+* `show()` opens SDL2 with `dlopen`, so programs are linked without it.
+* `tools/matplotlib_data.py` writes the letters (outlines of DejaVu Sans), color names and colormaps.
+* `tests/pictures.py` compares pictures with the installed matplotlib.
+
 ### Decorated methods
 
 `infer/decorators.py` rewrites your own decorators on methods before names are declared: the
@@ -549,6 +589,8 @@ fail with it), `# expect-stderr: skip`. Run: `python3 tests/run.py [filter] [-j 
 Translating a program twice must give the same C++, whatever the hash seed and the memory addresses:
 `python3 tests/same_twice.py` checks it for every case. So sort a set before its order can matter, and
 keep the node next to anything remembered under its `id()`, because a freed node gives its id away.
+
+The group `numpy` compares with the installed numpy, which must be version 2; warnings are switched off there.
 
 The group `pygame` runs with SDL's "dummy" drivers, so no window opens and nothing is heard. It compares
 with the installed pygame, so another version of SDL or pygame may show differences that are not mistakes here.

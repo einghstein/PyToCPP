@@ -43,6 +43,7 @@ from pytocpp import build  # noqa: E402
 
 # pygame programs: no window and no sound, the same for Python and C++.
 os.environ.update(SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy", PYGAME_HIDE_SUPPORT_PROMPT="1")
+os.environ["MPLBACKEND"] = "Agg"
 PYGAME_WARNING = "ignore:Your system is avx2 capable:RuntimeWarning"
 PHASES = ["translate", "compile", "run", "output"]  # plus 'python': the case is broken
 MEMORY_KB = 6 << 20  # address space limit of a test program (1 GiB is its stack)
@@ -146,6 +147,24 @@ def without_pygame(cases: list[Case]) -> str:
     return "" if found.returncode == 0 else "python3 has no pygame to compare with"
 
 
+def without_numpy(cases: list[Case]) -> str:
+    """Why the numpy cases cannot run here, or ''."""
+    if not any(c.group == "numpy" for c in cases):
+        return ""
+    found = subprocess.run([sys.executable, "-c", "import numpy; print(numpy.__version__)"], capture_output=True, text=True)
+    if found.returncode != 0:
+        return "python3 has no numpy to compare with"
+    return "" if int(found.stdout.split(".")[0]) >= 2 else f"numpy {found.stdout.strip()} prints differently, version 2 is needed"
+
+
+def without_matplotlib(cases: list[Case]) -> str:
+    """Why the matplotlib cases cannot run here, or ''."""
+    if not any(c.group == "matplotlib" for c in cases):
+        return ""
+    found = subprocess.run([sys.executable, "-c", "import matplotlib"], capture_output=True, text=True)
+    return "" if found.returncode == 0 else "python3 has no matplotlib to compare with"
+
+
 # --------------------------------------------------------------------------
 # Running one case
 # --------------------------------------------------------------------------
@@ -186,6 +205,8 @@ def run_python(case: Case, seed: str = "random") -> Outcome:
         env["PYTHONPATH"] = os.pathsep.join(site_path(case))
     if case.group == "pygame":
         env["PYTHONWARNINGS"] = PYGAME_WARNING
+    if case.group == "numpy":
+        env["PYTHONWARNINGS"] = "ignore"                     # "RuntimeWarning: divide by zero": not printed in C++
     got = execute([sys.executable, str(case.main), *case.args], case, env)
     if got.timed_out:
         raise Failure("python", f"python3 takes longer than {case.timeout:g} s")
@@ -406,10 +427,11 @@ def main() -> int:
         except (OSError, ValueError):
             names = set()
         cases = [c for c in cases if c.name in names]
-    reason = "" if args.list else without_pygame(cases)
-    if reason:
-        print(f"pygame cases skipped: {reason}")
-        cases = [c for c in cases if c.group != "pygame"]
+    for group, why_not in (("pygame", without_pygame), ("numpy", without_numpy), ("matplotlib", without_matplotlib)):
+        reason = "" if args.list else why_not(cases)
+        if reason:
+            print(f"{group} cases skipped: {reason}")
+            cases = [c for c in cases if c.group != group]
     if args.list:
         print("\n".join(c.name for c in cases))
         return 0

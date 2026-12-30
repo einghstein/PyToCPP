@@ -151,6 +151,8 @@ bytecode, a virtual machine, a formatter, a profiler and a prompt, with nine pro
   The [guide](docs/GUIDE.md#supported-modules) says what is missing in each
 - `unicodedata`, `warnings` (messages without file and line) and the `punycode` encoding
 - **pygame:** what simple 2D games use, nearly always with the same pixels as pygame; see [Games](#games)
+- **NumPy:** arrays, about 240 functions, linear algebra and random numbers; see [NumPy](#numpy)
+- **matplotlib:** the usual charts of `matplotlib.pyplot`, drawn without Python or matplotlib; see [Charts](#charts)
 
 ## Installed packages
 
@@ -164,7 +166,7 @@ Small programs that use these packages (as installed by Debian 13) print the sam
 transforms), `pygments.util`, `webencodings`, `distro`, `cssselect`, `dotenv` and `olefile` (reading).
 That covers the functions those programs call, not whole packages.
 
-- Packages with parts in C (NumPy, pandas, lxml) are refused. If a package brings a slower version
+- Packages with parts in C (pandas, SciPy, lxml) are refused, except [pygame](#games), [NumPy](#numpy) and [matplotlib](#charts). If a package brings a slower version
   in Python for computers without its C part, that version is used.
 - Larger packages often need something that is missing here. BeautifulSoup, and `soupsieve` with it,
   has classes based on `list` and `dict` and uses `__getattr__`; others import `inspect`, `importlib` or `ast`.
@@ -212,6 +214,67 @@ Not there: `joystick`, `surfarray`, `sndarray`, `gfxdraw`, `freetype`, `FRect`, 
   computer where the game runs, put that file next to the program.
 - Pictures and sounds are not built into the program: ship the files with it.
 
+## NumPy
+
+`import numpy as np` works without NumPy: the arrays are written in C++ as part of the runtime.
+They follow NumPy 2, so results, types, printed text and error messages are the same, with the
+exceptions below.
+
+| Part | What is there |
+|---|---|
+| Types | `bool`, `int8` to `int64`, `uint8` to `uint64`, `float32`, `float64` |
+| Arrays | up to 8 axes, views, slices, masks, lists of positions, `...`, `np.newaxis`, broadcasting |
+| Functions | maths, sums and statistics, sorting, joining and splitting, sets, `where`, `einsum`, `vectorize`, `polyfit`, `np.mgrid`, `np.r_` and more |
+| Forms of functions | `out=` and `.at`, `.outer`, `.reduce`, `.accumulate` of the common ones, such as `np.add.at` |
+| Files | `save` and `load` (`.npy`), `savetxt`, `loadtxt` |
+| `np.linalg` | `solve`, `inv`, `det`, `norm`, `eigh`, `svd`, `qr`, `lstsq`, `pinv`, `cholesky`, `matrix_rank` and more, for single matrices |
+| `np.random` | `default_rng` and the older `np.random.seed`, `rand`, `randint`, `normal`, `choice`, `shuffle` ...: the same numbers for the same seed |
+
+The exact list is in `pytocpp/stubs/numpy.pyi`, `numpy.linalg.pyi` and `numpy.random.pyi`. Something
+that is not there gives an error with the line number.
+
+Work on whole arrays gains nothing, because NumPy does it in C already: most functions take one to two times
+as long here. Loops over single elements (`a[i, j] = a[i - 1, j] * 0.5`) are about
+4 times faster than in Python. Use a plain `list[float]` where a loop needs only single numbers: that is faster still.
+
+The first NumPy program takes longer to compile, because NumPy's part is compiled once and
+kept. If you compile the generated C++ yourself instead of with `--build`, it is compiled every time.
+
+Not there: complex numbers, texts, dates and objects in arrays, `float16`, named fields, `np.fft`, `np.ma`,
+`np.polynomial`, `np.testing`, `np.linalg.eig`, `.npz` files, and random distributions other than uniform, normal
+and (only in the older functions) exponential. Differences:
+
+- The last digit can differ in matrix products, `np.linalg`, and `exp`, `sin` and the like of `float32`. It also
+  differs between two computers with NumPy.
+- `eigh`, `svd` and functions built on them may give a vector with the opposite sign, which is equally right.
+- Warnings such as `RuntimeWarning: divide by zero` are not printed.
+- `argsort` always keeps equal elements in order, as `kind="stable"` does.
+- A seed must be a whole number, or for `default_rng` also a list of them.
+- `np.gradient` of an array with several axes needs `axis=`.
+- A NumPy function kept in a variable takes only its required arguments: with `f = np.mean`, `f(a)` works and
+  `f(a, axis=0)` raises `TypeError`. `lambda a: np.mean(a, axis=0)` works.
+
+## Charts
+
+Programs that use `matplotlib.pyplot` draw their charts themselves; neither Python nor matplotlib is needed to
+run them. The charts look like matplotlib's, but the pixels are not the same.
+
+- **Charts:** `plot`, `scatter`, `bar`, `barh`, `hist`, `pie`, `boxplot`, `errorbar`, `fill_between`, `fill`, `stackplot`, `step`,
+  `stem`, `imshow`, `pcolormesh`, `semilogx`, `semilogy`, `loglog`, `axhline`, `axvline`, `axhspan`, `axvspan`, `hlines`, `vlines`
+- **Text and axes:** titles, labels, `legend`, `grid`, `text`, `annotate`, `bar_label`, limits, ticks, log scales, `twinx`, `colorbar`,
+  spines, and simple formulas such as `$x^2$`
+- **Layout:** `figure`, `subplots`, `subplot`, `subplot2grid`, `tight_layout`, `subplots_adjust`, `suptitle`
+- **Output:** `savefig` to PNG and SVG, and `show()` in a window (needs SDL2 when the program runs; close it with q)
+
+What is different:
+
+- Anything else, such as 3D, polar and contour plots, animations and other styles, is refused with a message, either when
+  translating or, for unknown arguments, as an exception when the program runs.
+- `hist()`, `get_xlim()` and the like give plain lists and floats, not NumPy's, so printing them looks different.
+- The rows and columns of `subplots()` must be written as numbers, or use `squeeze=False`. Use `axes[r, c]`, `axes[r][c]`
+  or `axes.flat`; slices such as `axes[:, 0]` are refused.
+- The only font is DejaVu Sans, matplotlib's default.
+
 ## Limitations
 
 **Rejected, with file and line number**
@@ -236,7 +299,8 @@ Not there: `joystick`, `surfarray`, `sndarray`, `gfxdraw`, `freetype`, `FRect`, 
 - in `argparse`, `Action` classes of your own; in `logging`, `logging.config` and
   `logging.handlers`. In a class derived from one of these modules, overriding a method that
   the C++ version does not have
-- NumPy, pandas and other compiled libraries (except [pygame](#games)), and standard modules not listed above
+- pandas, SciPy and other compiled libraries (except [pygame](#games), [NumPy](#numpy) and [matplotlib](#charts)), and
+  standard modules not listed above
 
 **Behaves differently from Python**
 
@@ -283,6 +347,6 @@ dynamic instead of being converted.
 | `docs/DESIGN.md` | how the parts fit together |
 
 `python3 tests/run.py [filter] [-j N]` runs the programs in `tests/cases` with Python
-and as C++ and compares output and exit code. The pygame programs run without a window and are skipped
-where pygame or SDL2 is missing. `python3 tests/bench.py` measures speed, and
+and as C++ and compares output and exit code. The pygame and matplotlib programs run without a window. Programs are skipped
+where pygame, SDL2, matplotlib or NumPy 2 is missing. `python3 tests/pictures.py` compares the charts with matplotlib's. `python3 tests/bench.py` measures speed, and
 `python3 tests/same_twice.py [filter] [-j N]` checks that translating a program again gives the same C++.

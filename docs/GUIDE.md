@@ -141,7 +141,9 @@ Each module offers its commonly used functions, not everything in it.
 | Unique values | `uuid` `secrets` |
 | Network | `socket` (not `ssl`, `select`, `http` or `socketserver`) `urllib.parse` (not `urllib.request`) |
 | Threads | `threading` `concurrent.futures` (`ThreadPoolExecutor`) |
+| Charts | `matplotlib.pyplot` (the parts listed in the [README](../README.md#charts)) |
 | Games | `pygame` (the parts listed in the [README](../README.md#games)) |
+| Arrays | `numpy` (the parts listed in the [README](../README.md#numpy)) |
 | Hints and classes | `typing` `abc` `collections.abc` `types` (only `SimpleNamespace`) |
 
 The exact list of functions is in `pytocpp/stubs/<module>.pyi`. Many modules, such as `argparse`, `logging`,
@@ -194,7 +196,7 @@ including small differences in behaviour.
 - `__new__`, `__getattr__`, `__del__`, descriptors, and most uses of `__dict__`
 - classes based on `list`, `dict` or another built-in type (exceptions are fine, and so are `str`
   if `__new__` only builds one new object, a `tuple` whose length `__new__` fixes, and `io.BytesIO`)
-- NumPy, pandas and other packages written in C, except pygame. Installed packages in plain Python
+- pandas, SciPy and other packages written in C, except pygame, NumPy and matplotlib. Installed packages in plain Python
   can work, see the [README](../README.md#installed-packages)
 
 **Works differently**

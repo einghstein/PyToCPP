@@ -179,6 +179,11 @@ class AssignMixin(EmitterBase):
             raise self.error(f"'{'str' if base is STR else 'tuple'}' object does not support item "
                              "assignment", node)
         target = Ex(self._container(node), base)
+        if isinstance(base, Con) and base.cls.elementwise:
+            key = self.own(node.slice)
+            key, ex = (self.types.convert(e, e.ty, explicit=True) if e.raw else e for e in (key, ex))
+            self.out.line(f"{target.code}->set({key.code}, {ex.code});")
+            return
         if isinstance(node.slice, ast.Slice):
             bounds = self.slice_args(node.slice)
             bounds += ["py::None"] * (3 - len(bounds))

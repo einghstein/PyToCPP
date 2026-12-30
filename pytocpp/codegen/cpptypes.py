@@ -104,6 +104,8 @@ class TypeSpeller:
             return ex.with_type(to)
         if to is FLOAT and source is INT and ex.raw:
             return Ex(ex.code + ".0", FLOAT, ex.prec)
+        if isinstance(source, Con) and source.cls.elementwise and to in _FROM_ARRAY:
+            return Ex(f"{_FROM_ARRAY[to]}({ex.code})", to)
         if self._implicit(source, to):
             if explicit:
                 return Ex(f"{self.cpp(to)}({ex.code})", to)
@@ -130,6 +132,10 @@ class TypeSpeller:
             return (source.cls.is_ref and to.cls.is_ref and source.cls is not to.cls
                     and to.cls in source.cls.mro)
         return False
+
+
+# numpy's numbers as Python's
+_FROM_ARRAY = {FLOAT: "py::float_", INT: "py::numpy::index_of", BOOL: "py::truthy"}
 
 
 def needs_init(t: TypeLike) -> str:

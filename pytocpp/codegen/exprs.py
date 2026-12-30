@@ -18,6 +18,7 @@ from .literals import constant, string_literal
 from .writer import (P_ADD, P_AND, P_ASSIGN, P_COND, P_EQ, P_MUL, P_OR, P_PRIMARY, P_REL,
                      P_UNARY, Ex, join_code)
 
+_ELEMENTWISE = {"eq": "equal", "ne": "not_equal", "lt": "less", "le": "less_equal", "gt": "greater", "ge": "greater_equal"}
 _INFIX = {ast.Add: ("+", P_ADD), ast.Sub: ("-", P_ADD), ast.Mult: ("*", P_MUL)}
 _FUNCS = {ast.Div: "truediv", ast.FloorDiv: "floordiv", ast.Mod: "mod", ast.Pow: "pow_",
           ast.MatMult: "matmul", ast.BitAnd: "bit_and", ast.BitOr: "bit_or",
@@ -95,6 +96,8 @@ class ExpressionMixin(EmitterBase):
 
     # -- constants and names -----------------------------------------------
     def _x_Constant(self, node: ast.Constant, want: Optional[Type]) -> Ex:
+        if node.value is ... and "numpy" in self.gen.program.stub_modules:
+            return Ex("py::numpy::rest()", ANY)
         ex = constant(node.value, self.ty(node))
         if ex is None:
             raise self.error(f"{type(node.value).__name__} constants are not supported", node)
@@ -481,6 +484,12 @@ class ExpressionMixin(EmitterBase):
         a, b = done or self.operands([(left, lambda: emit(left)), (right, lambda: emit(right))])
         if a.raw and b.raw:
             a = self.types.convert(a, a.ty, explicit=True)
+        if any(isinstance(e.ty, Con) and e.ty.cls.elementwise for e in (a, b)):
+            result = next(e.ty for e in (a, b) if isinstance(e.ty, Con) and e.ty.cls.elementwise)
+            made = Ex(f"py::numpy::{_ELEMENTWISE[name]}({a.code}, {b.code})", result)
+            return made if len(getattr(node, "ops", [op])) == 1 else self.truthy(made)
+        if ANY in (a.ty, b.ty) and isinstance(node, ast.Compare) and self.ty(node) is ANY:
+            return Ex(f"py::numpy::compare(py::numpy::Op::{name.capitalize()}, {a.code}, {b.code})", ANY)
         ty = BOOL
         if self.types.same(a.ty, b.ty) or (a.ty in _NUMBERS and b.ty in _NUMBERS):
             return Ex(f"{a.paren(prec + 1)} {sign} {b.paren(prec + 1)}", ty, prec)
@@ -663,6 +672,10 @@ class ExpressionMixin(EmitterBase):
         if isinstance(base, ClassT) and base.cls.is_enum:
             return Ex(f"{self.class_ref(base.cls)}::py_from_name({self.value(node.slice, STR).code})",
                       InstT(base.cls))
+        if isinstance(base, Con) and base.cls.elementwise:
+            array, key = self.operands([(node.value, lambda: self.own(node.value)), (node.slice, lambda: self.own(node.slice))])
+            key = self.types.convert(key, key.ty, explicit=True) if key.raw else key
+            return Ex(f"py::index({array.code}, {key.code})", ty)
         if isinstance(node.slice, ast.Slice):
             return self._slice(node, base, ty)
         index = const_int(node.slice)

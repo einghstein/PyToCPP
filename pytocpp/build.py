@@ -365,12 +365,12 @@ def _real_paths(text: str) -> str:
 
 
 def _precompiled_header(
-    config: Config, runtime: Runtime, defines: list[str], flags: list[str]
+    config: Config, runtime: Runtime, defines: list[str], flags: list[str], headers: list[str]
 ) -> Path:
     """Returns the header to pass to ``-include``; both compilers then find the
     precompiled version beside it."""
     comp = config.compiler
-    key = _digest(comp.path, comp.version, runtime.key, *defines, "|", *flags)
+    key = _digest(comp.path, comp.version, runtime.key, *defines, "|", *flags, "|", *headers)
     folder = cache_dir() / "pch" / key
     header = folder / "prelude.hpp"
     made = Path(str(header) + (".gch" if comp.kind == "g++" else ".pch"))
@@ -382,13 +382,48 @@ def _precompiled_header(
         if _is_done(done, made):
             return header
         folder.mkdir(parents=True, exist_ok=True)
-        header.write_text("\n".join([*defines, f'#include "{RUNTIME_HEADER}"', ""]))
+        header.write_text("\n".join([*defines, *(f'#include "{h}"' for h in headers), ""]))
         cmd = [comp.path, *flags, "-I", str(runtime.include), "-x", "c++-header", str(header)]
         if comp.kind == "clang++":
             cmd += ["-Xclang", "-fno-pch-timestamp"]
         _run_compiler([*cmd, "-o", str(made)], config)
         _mark_done(done, made)
     return header
+
+
+NUMPY_HEADER = "pyrt/mod_numpy.hpp"
+_NUMPY_PARTS = (1, 2, 3)                    # see PYRT_NUMPY_OBJECT in mod_numpy_core.hpp
+
+
+def uses_numpy(sources: Iterable[str]) -> bool:
+    return any(re.search(r'#include "pyrt/mod_numpy\w*\.hpp"', t) for t in sources)
+
+
+def _numpy_objects(config: Config, runtime: Runtime, defines: list[str], flags: list[str]) -> list[str]:
+    """numpy's larger functions, compiled once for these flags and kept."""
+    comp = config.compiler
+    key = _digest("numpy", comp.path, comp.version, runtime.key, *defines, "|", *flags)
+    folder = cache_dir() / "pch" / key
+    objects = [folder / f"numpy{part}.o" for part in _NUMPY_PARTS]
+
+    def finished() -> bool:
+        return all(_is_done(o.with_suffix(".ok"), o) for o in objects)
+
+    def make(part: int, made: Path) -> None:
+        source = folder / f"numpy{part}.cpp"
+        source.write_text("\n".join([*defines, f"#define PYRT_NUMPY_OBJECT {part}", f'#include "{RUNTIME_HEADER}"',
+                                     f'#include "{NUMPY_HEADER}"', ""]))
+        _run_compiler([comp.path, *flags, "-I", str(runtime.include), "-c", str(source), "-o", str(made)], config)
+        _mark_done(made.with_suffix(".ok"), made)
+
+    if not finished():
+        with _locked(cache_dir() / "pch" / f"{key}.lock"):
+            if not finished():
+                folder.mkdir(parents=True, exist_ok=True)
+                with ThreadPoolExecutor(max(1, min(config.jobs, len(objects)))) as pool:
+                    list(pool.map(make, _NUMPY_PARTS, objects))
+    _touch(folder)
+    return [str(o) for o in objects]
 
 
 # --------------------------------------------------------------------------
@@ -409,20 +444,26 @@ def build(
     if any("PYRT_SDL" in d for d in defines):
         more, libraries = sdl_flags()
         flags += more
+    headers = [RUNTIME_HEADER]
+    objects: list[str] = []
+    if uses_numpy(texts):
+        headers.append(NUMPY_HEADER)
+        objects = _numpy_objects(config, runtime, defines, flags)
+        flags = [*flags, "-DPYRT_NUMPY_OBJECT=0"]
     base = [config.compiler.path, *flags]
     includes = [x for p in [runtime.include, *include] for x in ("-I", str(p))]
     if config.pch and any(RUNTIME_HEADER in t for t in texts):
-        header = _precompiled_header(config, runtime, defines, flags)
+        header = _precompiled_header(config, runtime, defines, flags, headers)
         includes += ["-include", str(header)]
     if len(cpp_files) == 1:
-        _run_compiler([*base, *includes, str(cpp_files[0]), "-o", str(exe), *libraries], config)
+        _run_compiler([*base, *includes, str(cpp_files[0]), *objects, "-o", str(exe), *libraries], config)
         return
     with tempfile.TemporaryDirectory(prefix="obj-", dir=exe.parent) as tmp:
-        objects = [os.path.join(tmp, f.stem + ".o") for f in cpp_files]
+        made = [os.path.join(tmp, f.stem + ".o") for f in cpp_files]
 
         def compile_one(i: int) -> None:
             _run_compiler(
-                [*base, *includes, "-c", str(cpp_files[i]), "-o", objects[i]], config
+                [*base, *includes, "-c", str(cpp_files[i]), "-o", made[i]], config
             )
 
         with ThreadPoolExecutor(max(1, config.jobs)) as pool:
@@ -436,7 +477,7 @@ def build(
                 failures[0].command, "\n".join(e.output for e in failures),
                 failures[0].returncode,
             )
-        _run_compiler([*base, *objects, "-o", str(exe), *libraries], config)
+        _run_compiler([*base, *made, *objects, "-o", str(exe), *libraries], config)
 
 
 def build_cached(

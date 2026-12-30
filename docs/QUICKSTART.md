@@ -59,11 +59,13 @@ one to two minutes for the 1,000-line game. Running an unchanged program again s
   `collections`, `itertools`, `pathlib`, `struct`, `hashlib`, `threading` and others
 - **Files:** text and binary files in every mode, with `bytes` and `bytearray`
 - **Games:** the parts of `pygame` that simple 2D games use
+- **NumPy:** arrays, most common functions, linear algebra and random numbers
+- **Charts:** the usual charts of `matplotlib.pyplot`
 
 ## What it does not
 
 - `async`, `eval`, `exec`, metaclasses and complex numbers
-- NumPy, pandas and other compiled libraries
+- pandas, SciPy and other compiled libraries (except `pygame`, NumPy and `matplotlib`)
 - `re` on bytes, and less common modules such as `decimal`, `array` and `wave`
 
 Threads take turns, as in standard Python, so they do not speed up calculations.

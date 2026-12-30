@@ -64,6 +64,7 @@ class Object {
   // support; defaults behave like a plain Python object or raise TypeError /
   // AttributeError with CPython's wording.
   virtual Str py_type_name() = 0;                       // "list", "Dog"
+  virtual Str py_error_name();                          // as messages say it: "numpy.float64"
   virtual Str py_type_qualname();                       // "Dog", "Kennel.Dog"
   virtual const ClassTag* py_class() { return nullptr; }  // the class, if this is a class used as a value
   virtual const void* py_identity() { return this; }      // what `is` and id() go by: not `this` for functions, classes and boxed iterators

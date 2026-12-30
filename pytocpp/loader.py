@@ -34,7 +34,7 @@ from .stubs import StubRegistry
 
 AnyModule = Union[ModuleInfo, StubModule]
 
-C_EXTENSIONS = set("""numpy scipy pandas matplotlib torch tensorflow sklearn cv2 PIL jax numba
+C_EXTENSIONS = set("""scipy pandas torch tensorflow sklearn cv2 PIL jax numba
 cython lxml psycopg2 pygame h5py sympy networkx""".split())
 LIBRARY = Path(__file__).resolve().parent / "library"        # standard modules written in Python
 STANDARD = Path(os.__file__).resolve().parent
@@ -402,6 +402,7 @@ class Loader:
             node.init_modules += inits                       # type: ignore[attr-defined]
             if isinstance(target, StubModule):
                 node.init_modules += self._python_parts(alias.asname or alias.name, target, module)
+                self.stub_modules |= self._numpy_parts(alias.asname or alias.name, target, module)
             if alias.asname:
                 bindings.append((alias.asname, target))
             else:
@@ -417,6 +418,19 @@ class Loader:
                 and isinstance(n.value, ast.Name) and n.value.id == name}
         found = [self._user_module(f"{stub.name}.{p.stem}") for p in sorted(folder.glob("*.py")) if p.stem in used]
         return [m for m in found if m is not None]
+
+    def _numpy_parts(self, name: str, stub: StubModule, module: ModuleInfo) -> set[str]:
+        """`import numpy as np` makes np.random reachable; it has a header of its own."""
+        if stub.name != "numpy":
+            return set()
+        for n in ast.walk(module.tree):                      # np.add.at(...) is np.add_at(...) in the stub
+            inner = n.value if isinstance(n, ast.Attribute) else None
+            if isinstance(inner, ast.Attribute) and isinstance(inner.value, ast.Name) and inner.value.id == name \
+                    and n.attr in ("at", "outer", "reduce", "accumulate") and f"{inner.attr}_{n.attr}" in stub.functions:
+                n.attr, n.value = f"{inner.attr}_{n.attr}", inner.value
+        used = {n.attr for n in ast.walk(module.tree) if isinstance(n, ast.Attribute)
+                and isinstance(n.value, ast.Name) and n.value.id == name}
+        return {f"numpy.{part}" for part in used & {"linalg", "random"}}
 
     def _top(self, name: str, target: AnyModule) -> AnyModule:
         """`import a.b` binds `a`, through which `a.b` is reachable."""

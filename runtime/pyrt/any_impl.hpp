@@ -121,6 +121,7 @@ struct AnyTraits<Str> {
 };
 
 // ---- Names and errors ----------------------------------------------------------------
+inline Str Object::py_error_name() { return py_type_name(); }
 inline std::string type_name_std(const Any& x) {
   switch (x.tag()) {
     case Any::Tag::None: return "NoneType";
@@ -131,9 +132,9 @@ inline std::string type_name_std(const Any& x) {
     case Any::Tag::Str: return "str";
     case Any::Tag::Object: break;
   }
-  return x.object()->py_type_name().to_std();
+  return x.object()->py_error_name().to_std();
 }
-inline Str type_name(const Any& x) { return type_name_std(x); }
+inline Str type_name(const Any& x) { return x.object() ? x.object()->py_type_name() : Str(type_name_std(x)); }
 [[noreturn]] PYRT_COLD inline void throw_expected(std::string_view expected, const Any& got) {
   throw_type_error("expected " + std::string(expected) + ", got " + type_name_std(got));
 }

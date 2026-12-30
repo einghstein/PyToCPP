@@ -399,6 +399,7 @@ class StubClass:
     is_exception: bool = False
     is_ref: bool = False            # plain Object subclass spelled py::Ref<cpp>
     is_object: bool = False         # the root class `object`
+    elementwise: bool = False       # numpy's ndarray: slices are keys, comparing gives an array
     module: str = "builtins"
     static_attrs: set[str] = field(default_factory=set)
     is_stub = True

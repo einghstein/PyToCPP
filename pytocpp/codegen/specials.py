@@ -132,6 +132,13 @@ class SpecialMixin(EmitterBase):
                 return self._instance_of_own_type(subject, owner, node)
             return Ex(f"py::is_instance({subject.code}, {self.value(cls, ANY).code})", BOOL)
         not_none = Ex(f"!py::is_none({subject.code})", BOOL, 15)
+        array = isinstance(ty, Con) and ty.cls.elementwise
+        if array or ty is ANY and "numpy" in self.gen.program.stub_modules:
+            boxed = f"py::Any({subject.code})" if array else subject.code
+            if isinstance(cls, StubClass) and cls.elementwise:
+                return Ex(f"py::numpy::is_array({boxed})", BOOL)
+            if isinstance(cls, StubClass) and cls.module == "builtins" and cls.name == "float":   # np.float64 is one
+                return Ex(f"py::numpy::is_python_float({boxed})", BOOL)
         if cls is None:
             return Ex(f"py::is_none({subject.code})", BOOL)
         if isinstance(cls, Special):

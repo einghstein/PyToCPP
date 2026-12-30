@@ -13,6 +13,7 @@ from ..types import (
     ANY, BOOL, BOTTOM, INT, NONE, STR, ClassT, Con, FuncT, InstT, ModuleT, TupleT, Type, Var,
     type_of,
 )
+from ..stubs import find_stub_method
 from .engine import REFERENCES, FuncRef, SpecialRef, StubRef
 from .patterns import PAny
 from .formats import Shape
@@ -20,6 +21,7 @@ from .symbols import is_special
 from .stubcalls import Arg, StubCallMixin
 
 
+_OF_ARRAYS = ("abs", "round", "divmod")
 _DIRECT_DUNDERS = {f"__{n}__": n for n in ("round", "len", "str", "repr", "abs", "hash", "iter",
                                            "next", "int", "float", "bool")}
 
@@ -370,6 +372,9 @@ class CallMixin(StubCallMixin):
             elif func is None:
                 return self.error(f"'{t.cls.name}' object is not callable", node)
             self.box(t)
+        elif isinstance(t, Con) and find_stub_method(t.cls, "__call__") is not None:     # np.float64(3)
+            node.func = ast.copy_location(ast.Attribute(node.func, "__call__", ast.Load()), node.func)
+            return self.x_Call(node)
         elif t is not ANY and t is not NONE:                  # calling None raises when it runs
             return self.error(f"'{self.describe(t)}' object is not callable", node)
         self.box_arguments(node)
@@ -522,6 +527,13 @@ class CallMixin(StubCallMixin):
     # -- the runtime -------------------------------------------------------------
     def call_stub_ref(self, node: ast.Call, ref: StubRef) -> Type:
         node.func.ty = ANY                                    # type: ignore[attr-defined]
+        if ref.recv is None and ref.funcs[0].module.name == "builtins" and ref.funcs[0].name in _OF_ARRAYS \
+                and node.args and not node.keywords and not isinstance(node.args[0], ast.Starred):
+            first = self.expr(node.args[0])
+            if isinstance(first, Con) and first.cls.elementwise:      # abs(a) of numpy gives an array
+                method = ast.Attribute(node.args[0], f"_{ref.funcs[0].name}", ast.Load())
+                node.func, node.args = ast.copy_location(method, node.func), node.args[1:]
+                return self.x_Call(node)
         access = getattr(node.func, "access", None)
         if access == "super":
             return self._super_stub(node, ref)
@@ -558,6 +570,8 @@ class CallMixin(StubCallMixin):
                             "and the flag re.ASCII makes \\w and \\b treat them as in bytes")
         if (name, funcs[0].module.name) in (("open", "builtins"), ("open", "pathlib"), ("makefile", "socket")):
             funcs = self.open_variant(node, funcs, ref.unbound is not None)
+        if funcs[0].module.name == "matplotlib.pyplot" and name in ("subplots", "pie"):
+            funcs = self.pyplot_variant(node, funcs)
         if name == "id" and kind == "stub_func" and args and isinstance(args[0].type, (FuncT, *REFERENCES)):
             raise self.fail("id() of a function or class is not supported", node,
                             "use a name or a number of your own as the key")
@@ -672,7 +686,8 @@ class CallMixin(StubCallMixin):
             return [t.cls]
         if isinstance(t, SpecialRef):
             return [t.special]
-        if t is ANY or t is BOTTOM or self.made_by(t) is not None:
+        if t is ANY or t is BOTTOM or self.made_by(t) is not None \
+                or isinstance(t, Con) and t.cls.name == "ScalarType":                    # np.float64
             return [DYNAMIC_CLASS]
         raise self.fail(f"'{ast.unparse(node)}' is not a class known to the translator", node)
 

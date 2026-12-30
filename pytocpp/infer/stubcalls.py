@@ -159,6 +159,8 @@ class StubCallMixin(FormatMixin, ExprMixin):
                 return None if not self.settling and p.type is not NONE else level >= 2
             if p.type is INT and self.is_int_enum(t) or p.type is STR and self.is_str_enum(t):
                 return True                                   # before an overload for Any
+            if isinstance(t, Con) and t.cls.elementwise:      # a numpy number, or it raises when it runs
+                return level >= (1 if p.type is FLOAT else 2) and p.type in (FLOAT, INT, BOOL)
             promoted = {FLOAT: (INT, BOOL), INT: (BOOL,)}.get(p.type, ())
             return level >= 1 and (any(t is x for x in promoted)
                                    or p.type is FLOAT and self.is_int_enum(t))
@@ -275,6 +277,32 @@ class StubCallMixin(FormatMixin, ExprMixin):
         name = funcs[0].name + ("_binary" if kinds == {True} else "_any")
         found = find_stub_method(cls, name) if cls is not None else None
         return found[1] if found is not None else self.registry.module("builtins").functions[name]   # type: ignore
+
+    def pyplot_variant(self, node: ast.Call, funcs: list[StubFunc]) -> list[StubFunc]:
+        """subplots() gives one Axes, a row or a grid of them, pie() two or three lists: what the call says decides."""
+        given = {k.arg: k.value for k in node.keywords}
+        name = funcs[0].name
+        if name == "pie":
+            if None in given or any(isinstance(a, ast.Starred) for a in node.args):
+                raise self.fail("pie() with * or ** arguments is not supported", node, "write the arguments out")
+            if "autopct" not in given and len(node.args) < 5:
+                return funcs
+            name = "pie_auto"
+        else:
+            sizes = [given.get(k, node.args[i] if i < len(node.args) else ast.Constant(1)) for i, k in enumerate(("nrows", "ncols"))]
+            squeeze = given.get("squeeze", ast.Constant(True))
+            if None in given or not isinstance(squeeze, ast.Constant):
+                sizes = [node]
+            if isinstance(squeeze, ast.Constant) and not squeeze.value:
+                name = "subplots_grid"
+            elif not all(isinstance(s, ast.Constant) and isinstance(s.value, int) for s in sizes):
+                raise self.fail("the number of rows and columns of subplots() must be written as numbers", node,
+                                "or pass squeeze=False: then the result is always a grid, axes[row][column]")
+            else:
+                name = ("subplots", "subplots_row", "subplots_grid")[sum(s.value > 1 for s in sizes)]   # type: ignore
+        cls = funcs[0].cls
+        found = find_stub_method(cls, name) if cls is not None else None
+        return found[1] if found is not None else funcs[0].module.functions[name]   # type: ignore
 
     def _names_binary_mode(self) -> bool:
         """Does "rb" or the like appear anywhere in the program?"""
@@ -411,7 +439,7 @@ class StubCallMixin(FormatMixin, ExprMixin):
         if t is BOTTOM:
             return
         if isinstance(p, PVar):
-            if p.name in env:
+            if p.name in env and p.name != "Z":               # *args: Z keeps the type of every argument
                 self.flow(t, env[p.name])
         elif isinstance(p, PAny):
             self.box(t)

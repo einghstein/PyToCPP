@@ -99,6 +99,12 @@ class OperatorMixin(EngineBase):
             self.box(left)
             self.box(right)
             return ANY
+        if isinstance(op, ast.Mult) and any(map(self.elementwise, (left, right))):
+            other = right if self.elementwise(left) else left   # numpy's whole numbers repeat a sequence
+            if other is STR:
+                return STR
+            if isinstance(other, TupleT) or self.is_con(other, "list", "tuple"):
+                return self.dynamic(node, left, right)
         if any(left is n for n in NUMBERS) and any(right is n for n in NUMBERS):
             result = self.arithmetic(op, left, right, right_node)
         else:
@@ -245,10 +251,14 @@ class OperatorMixin(EngineBase):
             return None, BOOL
         if isinstance(op, (ast.In, ast.NotIn)):
             return self._contains(node, op, left, right)
+        arrays = "numpy" in self.program.stub_modules and len(node.ops) == 1
         if self.pending(left, right) and not (isinstance(left, InstT) or isinstance(right, InstT)):
-            return None, BOOL
+            return None, BOTTOM if arrays else BOOL           # numpy's arrays give an array
         name, mirrored = COMPARE[type(op)]
         equality = isinstance(op, (ast.Eq, ast.NotEq))
+        for t in (left, right):
+            if self.elementwise(t):
+                return None, t if len(node.ops) == 1 else BOOL   # a < b < c asks for the truth of a < b
         for t, other, wanted, reflected in ((left, right, name, False), (right, left, mirrored, True)):
             if not isinstance(t, InstT):
                 continue
@@ -280,10 +290,15 @@ class OperatorMixin(EngineBase):
         if left is ANY or right is ANY:
             self.box(left)
             self.box(right)
-            return None, BOOL
+            return None, ANY if arrays and not {id(left), id(right)} & {id(STR), id(NONE)} else BOOL
         if not equality and not self._ordered(left, right):
             self.dynamic(node, left, right)
         return None, BOOL
+
+    @staticmethod
+    def elementwise(t: Type) -> bool:
+        """Is this numpy's ndarray?"""
+        return isinstance(t, Con) and t.cls.elementwise
 
     def _ordered(self, left: Type, right: Type) -> bool:
         left, right = self.plain_enum(left, right), self.plain_enum(right, left)
@@ -465,7 +480,7 @@ class OperatorMixin(EngineBase):
             return self.dynamic(node, base, index)
         cls = self.stub_class_of(base)
         found = find_stub_method(cls, "__getitem__") if cls is not None else None
-        if found is not None and not is_slice:
+        if found is not None and (not is_slice or cls.elementwise):
             result = self.stub_with_types(node, found[1], base, [index])
             return BOTTOM if result is None else result
         what = "slicing" if is_slice and found is not None else "subscripting"
@@ -544,7 +559,7 @@ class OperatorMixin(EngineBase):
                     self.error(f"a {base.cls.name} can only hold {args[1]!r} values here", node)
                 return
             found = find_stub_method(base.cls, "__setitem__")
-            if found is not None and not is_slice:
+            if found is not None and (not is_slice or base.cls.elementwise):
                 self.stub_with_types(node, found[1], base, [index, value], key="setitem")
                 return
         self.error(f"'{self.describe(base)}' object does not support item assignment", node)

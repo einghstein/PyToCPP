@@ -217,8 +217,8 @@ class ExprMixin(OperatorMixin):
         if isinstance(node.value, bytes):
             return Con(self.registry.cls("bytes"))
         if t is None:
-            if node.value is ...:
-                return NONE
+            if node.value is ...:                             # a[..., 0] of numpy; else a body that does nothing
+                return ANY if "numpy" in self.program.stub_modules else NONE
             raise self.fail(f"{type(node.value).__name__} constants are not supported", node)
         return t
 
