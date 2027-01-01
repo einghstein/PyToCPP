@@ -31,7 +31,7 @@ class SpecialMixin(EmitterBase):
             return Ex("true", BOOL)
         if sym.name == "print":
             return Ex("[](const auto&... x) { py::print(x...); }", self.ty(node), raw=True,
-                      meta='{.name = "print"}')
+                      meta='{.name = "print", .whole = py::print_function(), .same = &py::function_mark<"py::print">}')
         raise self.error(f"'{sym.name}' cannot be used here", node)
 
     def _call_special(self, node: ast.Call, call: CallInfo) -> Ex:
@@ -304,7 +304,7 @@ class SpecialMixin(EmitterBase):
         return Ex(f"{sides[0]} {sign} {sides[1]}", BOOL, 8)
 
     def _special_type(self, node: ast.Call, call: CallInfo) -> Ex:
-        raise self.error("type(x) is only supported in comparisons and as type(x).__name__", node)
+        return Ex(f"py::type_of({self.value(node.args[0], ANY).code})", ANY)
 
     # -- attributes by name ------------------------------------------------
     def _attribute_name(self, node: ast.Call) -> Ex:

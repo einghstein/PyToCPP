@@ -31,8 +31,6 @@ UNSUPPORTED_METHODS = {
     "__set__": "user descriptors are not supported",
     "__set_name__": "user descriptors are not supported",
     "__del__": "finalizers are not supported",
-    "__await__": "async code is not supported",
-    "__aenter__": "async code is not supported",
 }
 _IGNORED_DECORATORS = {"override", "final", "runtime_checkable", "overload"}
 

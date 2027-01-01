@@ -42,6 +42,15 @@ template <std::size_t Least, std::size_t Most, class X> auto star_args(const X& 
 template <class T> Str type_qualname(const T& x);                    // type(x).__qualname__
 template <class A, class B> bool same_type(const A& a, const B& b);  // type(a) is type(b)
 template <class T> Int id(const T& x);
+// Ends the life of temporaries before the end of the block.
+template <class... T>
+void drop(T&... x) {
+  const auto one = [](auto& t) {
+    using V = std::remove_reference_t<decltype(t)>;
+    if constexpr (requires { t = V(); }) t = V();
+  };
+  (one(x), ...);
+}
 
 template <class A, class B> bool eq(const A& a, const B& b);
 template <class A, class B> bool ne(const A& a, const B& b);

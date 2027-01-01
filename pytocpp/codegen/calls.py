@@ -964,7 +964,8 @@ class CallMixin(EmitterBase):
         if "{" in name:
             raise self.error(f"'{stubs[0].name}' cannot be used as a value", node,
                              "wrap it in a lambda")
-        mark = f', .same = &py::function_mark<"{name}">}}'
+        whole = f", .whole = {name}_function()" if name in ("py::max", "py::min") else ""
+        mark = f'{whole}, .same = &py::function_mark<"{name}">}}'
         meta = f'{{.name = "{stubs[0].shown}"}}'
         many = FuncT((Var(Con(self.gen.registry.cls("tuple"), (Var(ANY),))),), Var(ANY))
         if not isinstance(want, FuncT) and len(stubs) == 1 and stubs[0].params \

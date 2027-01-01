@@ -5,6 +5,7 @@ import ast
 import sys
 from typing import Callable, Optional
 
+from ..async_code import ExceptionClass
 from ..model import (ClassInfo, FuncInfo, ModuleInfo, PropertyInfo, Special, StarItem, StubClass, StubFunc, StubValue,
                      VarInfo)
 from ..names import cpp_ident
@@ -1061,4 +1062,11 @@ class ExpressionMixin(EmitterBase):
         if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
             source = f"py::Str({source})"
         guard = ", /*in_try=*/true" if self._in_try(node) else ""
-        return Ex(f"co_await py::yield_from({source}{guard})", ANY, P_UNARY)
+        code = Ex(f"co_await py::yield_from({source}{guard})", ANY, P_UNARY)
+        ty = self.ty(node)
+        if getattr(node, "awaits", False) and ty is not ANY and not getattr(node, "unused", False):
+            return self.types.convert(code, ty, explicit=True)     # what the coroutine returned
+        return code
+
+    def _x_ExceptionClass(self, node: ExceptionClass, want: Optional[Type]) -> Ex:
+        return Ex(f"{self.support('type_of')}({self.value(node.value, ANY).code})", ANY)

@@ -64,7 +64,7 @@ one to two minutes for the 1,000-line game. Running an unchanged program again s
 
 ## What it does not
 
-- `async`, `eval`, `exec`, metaclasses and complex numbers
+- `eval`, `exec`, metaclasses and complex numbers
 - pandas, SciPy and other compiled libraries (except `pygame`, NumPy and `matplotlib`)
 - `re` on bytes, and less common modules such as `decimal`, `array` and `wave`
 

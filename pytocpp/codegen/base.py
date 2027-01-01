@@ -45,6 +45,8 @@ class Frame:
     kind: str                           # 'loop' or 'cleanup'
     exit_code: str = ""                 # cleanup: statement running it
     broke: Optional[str] = None         # loop with else: flag set by `break`
+    label: str = ""                     # a `finally` that yields: where early exits go first
+    ways: list[str] = field(default_factory=list)   # the early exits that came by: 'return', 'break', 'continue'
 
 
 @dataclass

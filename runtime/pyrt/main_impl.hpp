@@ -103,6 +103,7 @@ inline int report_uncaught(const Raised& error) {
 
 [[noreturn]] inline void exit_process(int code) {
   if (detail::exit_hook) detail::exit_hook();
+  if (detail::exit_calls) detail::exit_calls();
   out.flush();
   std::fflush(nullptr);  // files the program left open; _Exit would lose their data
   std::_Exit(code);

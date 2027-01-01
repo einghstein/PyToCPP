@@ -166,6 +166,56 @@ T given(const Any& argument, F&& make_default) {
   return cast<T>(argument);
 }
 
+// type(x) as a value.  It knows an object of the class instead of the class.
+class TypeOf final : public Object {
+ public:
+  Any sample;
+  explicit TypeOf(Any x) : sample(std::move(x)) {}
+  Str py_type_name() override { return "type"; }
+  bool py_eq(const Any& other) override {
+    if (!other.is_object()) return false;
+    if (const auto* t = dynamic_cast<const TypeOf*>(other.object())) return same_type(sample, t->sample);
+    const ClassTag* tag = other.object()->py_class();
+    return tag && tag->exactly(sample);
+  }
+  Int py_hash() override { return hash(type_name(sample)); }
+  std::string module() const {
+    if (!sample.is_object() || sample.is_none()) return "builtins";
+    Object* o = sample.object();
+    const std::string found(o->py_module()), name = type_name(sample).to_std();
+    if (found != "__main__") return found;
+    for (const char* n : {"Counter", "OrderedDict", "defaultdict", "deque"})
+      if (name == n && (name == "deque" || o->py_is_dict())) return "collections";
+    for (const char* n : {"list", "tuple", "set", "frozenset", "dict", "range", "function", "type", "generator", "bytes", "bytearray"})
+      if (name == n) return "builtins";
+    return found;
+  }
+  Str py_repr() override {
+    const std::string module = this->module();
+    return "<class '" + (module == "builtins" ? "" : module + ".") + type_qualname(sample).to_std() + "'>";
+  }
+  bool py_hasattr(std::string_view name) override { return name == "__name__" || name == "__qualname__" || name == "__module__" || name == "__call__"; }
+  Any py_getattr(std::string_view name) override {
+    if (name == "__name__") return type_name(sample);
+    if (name == "__qualname__") return type_qualname(sample);
+    if (name == "__module__") return Str(module());
+    throw_error<AttributeError>("type object '" + type_name(sample).to_std() + "' has no attribute '" + std::string(name) + "' (PyToCPP: type(x) as a value knows only its name)");
+  }
+  Any py_call(const Args& args) override {
+    if (args.pos.size() == 1 && args.kw.empty() && !sample.is_object()) {
+      if (sample.is_bool()) return bool_(args.pos[0]);
+      if (sample.is_int()) return int_(args.pos[0]);
+      if (sample.is_float()) return float_(args.pos[0]);
+      if (sample.is_str()) return str(args.pos[0]);
+    }
+    throw_error<NotImplementedError>("PyToCPP: a new '" + type_name(sample).to_std() + "' cannot be made with type(x) held in a variable");
+  }
+};
+template <class T>
+Any type_of(const T& x) {
+  return Any(Ref<Object>(new TypeOf(Any(x))));
+}
+
 inline Str FuncBase::name() const {
   if (!meta) return "<lambda>";
   const std::string_view full(meta->name);
@@ -185,11 +235,13 @@ inline std::string_view FuncBase::bound_name() const {
 }
 inline bool FuncBase::py_eq(const Any& other) {
   if (!other.is_object()) return false;
+  if (const auto* t = dynamic_cast<const TypeOf*>(other.object())) return py_class() && py_class()->exactly(t->sample);
   if (detail::same_object(this, other.object())) return true;
   const auto* f = self ? dynamic_cast<const FuncBase*>(other.object()) : nullptr;
   return f && f->self == self && f->bound_name() == bound_name();
 }
 inline Int FuncBase::py_hash() {
+  if (py_class()) return hash(name());                       // the same as of type(x)
   const std::size_t h = self ? std::hash<const void*>()(self) ^ std::hash<std::string_view>()(bound_name())
                              : std::hash<const void*>()(py_identity());
   return static_cast<std::int64_t>(h >> 4);
@@ -227,7 +279,11 @@ namespace detail {
 template <class T>
 struct ClassTests {
   static bool is(const Any& x) { return x.is<T>(); }
-  static bool exactly(const Any& x) { return x.is<T>() && eq(type_name(x), type_name(T())); }
+  static bool exactly(const Any& x) {
+    if constexpr (requires { T::py_name; }) return x.is<T>() && eq(type_name(x), Str(T::py_name));
+    else if constexpr (std::same_as<T, Str>) return x.is_str();
+    else return x.is<T>() && eq(type_name(x), type_name(T()));
+  }
   static bool is_exception() { return false; }
   static bool attribute(std::string_view, Any&) { return false; }
 };

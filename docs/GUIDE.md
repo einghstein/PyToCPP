@@ -130,16 +130,17 @@ Each module offers its commonly used functions, not everything in it.
 
 | Area | Modules |
 |---|---|
-| Data | `collections` `copy` `dataclasses` `enum` `heapq` `bisect` `queue` `graphlib` `pprint` |
+| Data | `collections` `weakref` `copy` `dataclasses` `enum` `heapq` `bisect` `queue` `graphlib` `pprint` |
 | Functions | `functools` `itertools` `operator` `contextlib` |
 | Maths | `math` `random` `statistics` `fractions` `decimal` `colorsys` |
 | Text | `re` `unicodedata` `codecs` `string` `textwrap` `difflib` `json` `csv` `tomllib` `configparser` `html` `html.entities` `html.parser` `xml.etree.ElementTree` `xml.sax.saxutils` (`escape`, `unescape`, `quoteattr`) |
-| Programs | `argparse` `getopt` `logging` `warnings` `traceback` `subprocess` `shlex` `keyword` |
+| Programs | `atexit` `argparse` `getopt` `logging` `warnings` `traceback` `subprocess` `shlex` `keyword` |
 | Binary data | `struct` `array` `io` `base64` `binascii` `hashlib` `hmac` `zlib` (only `crc32` and `adler32`) |
 | Files and system | `os` `os.path` `pathlib` `shutil` `tempfile` `glob` `fnmatch` `stat` `errno` `sys` `platform` |
 | Time | `time` `datetime` `calendar` `sched` `timeit` |
 | Unique values | `uuid` `secrets` |
 | Network | `socket` (not `ssl`, `select`, `http` or `socketserver`) `urllib.parse` (not `urllib.request`) |
+| Async | `asyncio` (tasks, timeouts, locks, queues; nothing that waits for sockets, processes or threads) |
 | Threads | `threading` `concurrent.futures` (`ThreadPoolExecutor`) |
 | Charts | `matplotlib.pyplot` (the parts listed in the [README](../README.md#charts)) |
 | Games | `pygame` (the parts listed in the [README](../README.md#games)) |
@@ -165,7 +166,8 @@ Missing in the other modules:
 | `calendar` | `HTMLCalendar`, the `Locale...` classes |
 | `codecs` | stream readers and writers, `register()`, encodings that `str.encode` does not have here either (your own can be built with `CodecInfo`) |
 | `configparser` | `converters`, `dict_type`, sections without a name, `optionxform()` in a subclass |
-| `contextlib` | `ContextDecorator`, `ExitStack`, `chdir()`, everything asynchronous |
+| `asyncio` | streams, subprocesses, `to_thread()`, `run_in_executor()`, `Barrier`, debug mode, the message about an exception nobody asked for |
+| `contextlib` | `ContextDecorator`, `ExitStack`, `AsyncExitStack`, `chdir()` |
 | `decimal` | `logical_...()`, `rotate()`, `shift()`, `next_toward()`, `compare_signal()`, `max_mag()`, `min_mag()`, `pow()` with three numbers |
 | `difflib` | `HtmlDiff` |
 | `fnmatch`, `glob` | `translate()`, patterns in bytes |
@@ -175,6 +177,7 @@ Missing in the other modules:
 | `timeit` | code in strings: pass a function |
 | `traceback` | lines of the program, everything about stacks |
 | `uuid` | `UUID.int` needs `--bigint` |
+| `weakref` | `proxy()`, `WeakMethod`, references to functions and classes. An object dies with its last reference: cycles without a weak link stay |
 | `xml.etree.ElementTree` | `iterparse()`, your own parsers, `canonicalize()`, the tag of a comment, slices of an element: write `list(e)[1:]` |
 
 `socket` has TCP, UDP and Unix sockets, timeouts, `makefile()`, `create_connection` and
@@ -191,7 +194,7 @@ including small differences in behaviour.
 
 **Refused, with file and line number**
 
-- `async`/`await`, `eval`, `exec`, metaclasses
+- `eval`, `exec`, metaclasses
 - complex numbers, `memoryview.cast()`, and `re` on bytes
 - `__new__`, `__getattr__`, `__del__`, descriptors, and most uses of `__dict__`
 - classes based on `list`, `dict` or another built-in type (exceptions are fine, and so are `str`

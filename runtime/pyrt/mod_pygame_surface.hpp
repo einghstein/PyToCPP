@@ -33,6 +33,14 @@ inline void set_pixel(SDL_Surface* s, int x, int y, Uint32 v) {
     default: std::memcpy(at, &v, 4);
   }
 }
+// SDL_FillRect is made for big areas: it writes past the cache, which is slow for small ones.
+inline int fill_rect(SDL_Surface* s, const SDL_Rect* r, Uint32 v) {
+  if (s->format->BytesPerPixel != 4 || SDL_MUSTLOCK(s) || static_cast<std::int64_t>(r->w) * r->h > 100000) return SDL_FillRect(s, r, v);
+  SDL_Rect in;
+  if (SDL_IntersectRect(r, &s->clip_rect, &in))
+    for (int y = in.y; y < in.y + in.h; ++y) std::fill_n(reinterpret_cast<Uint32*>(row(s, y)) + in.x, in.w, v);
+  return 0;
+}
 inline SDL_Color color_at(const SDL_Surface* s, int x, int y) {
   SDL_Color c;
   SDL_GetRGBA(pixel(s, x, y), s->format, &c.r, &c.g, &c.b, &c.a);
@@ -463,7 +471,7 @@ class Surface final : public core::Base {
         }
       return Rect::of(inside);
     }
-    if (SDL_FillRect(s, &r, v) < 0) core::fail_sdl();
+    if (core::fill_rect(s, &r, v) < 0) core::fail_sdl();
     return Rect::of(r);
   }
 

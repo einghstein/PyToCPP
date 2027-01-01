@@ -17,6 +17,7 @@ int run_main(int argc, char** argv, void (*program)());
 int report_uncaught(const Raised& error);
 namespace detail {
 inline void (*exit_hook)() = nullptr;  // called when the program has ended
+inline void (*exit_calls)() = nullptr;  // then: what atexit.register() was given
 }
 
 // Reports a stack overflow of the calling thread as RecursionError.  `stack` is

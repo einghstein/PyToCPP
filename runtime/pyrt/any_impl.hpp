@@ -302,14 +302,30 @@ inline Any unary(UnaryOp op, const Any& a) {
   throw_type_error(std::string("bad operand type for ") + kNames[static_cast<int>(op)] + ": '" + (a.object() ? detail::type_of(*a.object()) : type_name_std(a)) + "'");
 }
 
+namespace detail {
+// The common case of an int and a float together: both as doubles.
+inline bool as_doubles(const Any& a, const Any& b, double& x, double& y) {
+  const auto read = [](const Any& v, double& to) {
+    if (v.tag() == Any::Tag::Float) return to = v.as_float(), true;
+    return v.tag() == Any::Tag::Int && (to = static_cast<double>(v.raw_i64()), true);
+  };
+  return read(a, x) && read(b, y);
+}
+}  // namespace detail
+
 #define PYRT_ANY_ARITH(op, name)                                                            \
   inline Any operator op(const Any& a, const Any& b) {                                      \
     if (a.tag_ == Any::Tag::Int && b.tag_ == Any::Tag::Int) return Int(a.u_.i) op Int(b.u_.i); \
-    if (a.tag_ == Any::Tag::Float && b.tag_ == Any::Tag::Float) return a.u_.d op b.u_.d;    \
+    if (double x, y; detail::as_doubles(a, b, x, y)) return x op y;                         \
     return binop_out_of_line(BinOp::name, a, b);                                            \
   }                                                                                         \
   inline Any& Any::operator op##=(const Any & b) {                                          \
     if (tag_ == Tag::Int && b.tag_ == Tag::Int) return *this = Int(u_.i) op Int(b.u_.i);    \
+    if (double x, y; detail::as_doubles(*this, b, x, y)) {                                  \
+      tag_ = Tag::Float;                                                                    \
+      u_.d = x op y;                                                                        \
+      return *this;                                                                         \
+    }                                                                                       \
     inplace_binop(BinOp::name, *this, b);                                                   \
     return *this;                                                                           \
   }

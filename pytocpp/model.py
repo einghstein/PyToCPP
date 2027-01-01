@@ -86,6 +86,7 @@ class FuncInfo:
     ret: Var = field(default_factory=Var)
     locals: dict[str, VarInfo] = field(default_factory=dict)  # includes params
     is_generator: bool = False
+    is_coroutine: bool = False           # was `async def` (async_code.py)
     yield_var: Optional[Var] = None      # type of yielded values
     send_var: Optional[Var] = None       # type of `x = yield`, None if unused
     decorators: list[ast.expr] = field(default_factory=list)  # user decorators left

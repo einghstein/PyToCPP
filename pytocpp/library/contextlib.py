@@ -1,6 +1,6 @@
 """contextlib: small context managers.  @contextmanager itself belongs to the translator.
 
-Not here: ContextDecorator, ExitStack, chdir() and everything asynchronous.
+Not here: ContextDecorator, ExitStack, AsyncExitStack and chdir().
 """
 from __future__ import annotations
 
@@ -67,3 +67,50 @@ class redirect_stderr:
 
     def __exit__(self, kind: Any, value: Any, trace: Any) -> None:
         sys.stderr = self._old_targets.pop()
+
+
+class aclosing:
+    def __init__(self, thing: Any) -> None:
+        self.thing = thing
+
+    async def __aenter__(self) -> Any:
+        return self.thing
+
+    async def __aexit__(self, kind: Any, value: Any, trace: Any) -> None:
+        await self.thing.aclose()
+
+
+class _AsyncManager:
+    """What a function decorated with @asynccontextmanager returns."""
+
+    def __init__(self, items: Any) -> None:
+        self._items = items
+
+    async def __aenter__(self) -> Any:
+        try:
+            return await self._items.__anext__()
+        except StopAsyncIteration:
+            raise RuntimeError("generator didn't yield") from None
+
+    async def __aexit__(self, kind: Any, value: Any, trace: Any) -> bool:
+        if value is None:
+            try:
+                await self._items.__anext__()
+            except StopAsyncIteration:
+                return False
+            raise RuntimeError("generator didn't stop")
+        try:
+            await self._items.athrow(value)
+        except StopAsyncIteration as e:
+            return e is not value
+        except BaseException as e:
+            if e is not value:
+                raise
+            return False
+        raise RuntimeError("generator didn't stop after athrow()")
+
+
+def asynccontextmanager(func: Any) -> Any:
+    def helper(*args: Any, **kwargs: Any) -> Any:
+        return _AsyncManager(func(*args, **kwargs))
+    return helper

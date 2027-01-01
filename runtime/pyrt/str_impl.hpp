@@ -183,6 +183,26 @@ inline Str str_part(const StrObj& s, std::string_view bytes) {
 }  // namespace detail
 
 inline Str::Str(std::string_view s) : Str(detail::str_piece(s, s.size() <= 1 ? s.size() : utf8_length(s))) {}
+namespace detail {
+struct KnownLiteral {
+  const char* at;
+  StrObj* made;  // kept for good, or until another literal needs the place
+};
+inline KnownLiteral known_literals[512];
+}  // namespace detail
+inline StrObj* Str::known(const char* literal, std::size_t size) {
+  if (size <= 1 && (size == 0 || static_cast<unsigned char>(*literal) < 0x80))
+    return size ? detail::common_strings().ascii[static_cast<unsigned char>(*literal)] : detail::common_strings().empty;
+  const auto where = reinterpret_cast<std::uintptr_t>(literal);
+  detail::KnownLiteral& place = detail::known_literals[(where ^ where >> 9) % 512];
+  // The text is compared, too: an array that is no literal can change.
+  if (place.at == literal && place.made->size == size && std::memcmp(place.made->data(), literal, size) == 0) return place.made;
+  const Str made(std::string_view(literal, size));
+  made.p_->py_incref();
+  if (place.made) place.made->py_decref();
+  place = {literal, made.p_};
+  return made.p_;
+}
 inline Str Str::from_ascii(char c) noexcept { return Str(detail::common_strings().ascii[static_cast<unsigned char>(c)]); }
 inline Str Str::from_code_point(char32_t c) {
   if (c < 0x80) return from_ascii(static_cast<char>(c));

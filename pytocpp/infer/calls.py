@@ -101,10 +101,17 @@ class CallMixin(StubCallMixin):
     # -- arguments -----------------------------------------------------------
     def expand_stars(self, node: ast.Call) -> None:
         """`f(*pair)` with a tuple of known length is `f(pair[0], pair[1])`."""
+        for source, count in getattr(node, "star_counts", ()):
+            t = self.expr(source)
+            if not (isinstance(t, TupleT) and len(t.elems) == count):     # another length turned up since
+                node.args, node.star_counts, node.stars_kept = node.stars_expanded, (), True   # type: ignore
+                self.solver.changed = True
+                return
         if not any(isinstance(a, ast.Starred) for a in node.args) or hasattr(node, "stars_kept"):
             return
         args: list[ast.expr] = []
-        for a in node.args:
+        counts: list[tuple[ast.expr, int]] = []
+        for place, a in enumerate(node.args):
             if isinstance(a, ast.Starred):
                 t = self.expr(a.value)
                 if isinstance(t, InstT) and t.cls.is_namedtuple:
@@ -118,6 +125,15 @@ class CallMixin(StubCallMixin):
                     if self.settling or t is not BOTTOM:
                         node.stars_kept = True                # type: ignore[attr-defined]
                     return
+                if isinstance(t, TupleT):
+                    counts.append((a.value, count))
+                if isinstance(t, TupleT) and count and not isinstance(a.value, ast.Name) and self.star_first(node, place):
+                    first: Optional[StarItem] = None
+                    for i in range(count):                    # f(*g()): g() is called once, before the other arguments
+                        item = StarItem(a.value, i, first, count, count, None, "")
+                        first = first or item
+                        args.append(item)                     # type: ignore[arg-type]
+                    continue
                 if not isinstance(a.value, ast.Name):
                     node.stars_kept = True                    # type: ignore[attr-defined]
                     return
@@ -127,8 +143,20 @@ class CallMixin(StubCallMixin):
             else:
                 args.append(a)
         node.stars_expanded = node.args                       # type: ignore[attr-defined]
+        node.star_counts = counts                             # type: ignore[attr-defined]
         node.args = args
         self.solver.changed = True
+
+    def star_first(self, node: ast.Call, place: int) -> bool:
+        """Can argument ``place`` of a call of the program's own function be evaluated before everything else?"""
+        func = node.func
+        while isinstance(func, ast.Attribute):
+            func = func.value
+        if not isinstance(func, ast.Name) or not all(isinstance(a, ast.Constant) for a in node.args[:place]):
+            return False
+        node.func.called = True                               # type: ignore[attr-defined]
+        callee = self.ref(node.func)
+        return isinstance(callee, FuncRef) or isinstance(callee, ClassT) and isinstance(callee.cls, ClassInfo)
 
     def box_arguments(self, node: ast.Call) -> None:
         """Everything goes through py::Any."""

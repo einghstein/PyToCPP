@@ -352,14 +352,14 @@ Ref<Rect> rect(const Ref<Surface>& surface, const C& color, const R& rect, const
   int bl = pygame::core::narrow(border_bottom_left_radius), br = pygame::core::narrow(border_bottom_right_radius);
   if (w < 0) return Rect::of({r.x, r.y, 0, 0});
   if ((radius <= 0 && tl <= 0 && tr <= 0 && bl <= 0 && br <= 0) || std::abs(r.w) < 2 || std::abs(r.h) < 2) {
-    r = pygame::core::normalized(r);
+    if (r.w < 0 || r.h < 0) return Rect::of({r.x, r.y, 0, 0});
     SDL_Rect in;
     if (!SDL_IntersectRect(&r, &s->clip_rect, &in)) return Rect::of({r.x, r.y, 0, 0});
     if (w > 0 && w * 2 < std::min(in.w, in.h)) {
       Pen pen(s, v);
       for (int i = 0; i < w; ++i) pen.row(r.x, r.y + i, r.x + r.w - 1), pen.row(r.x, r.y + r.h - 1 - i, r.x + r.w - 1);
       for (int y = r.y + w; y < r.y + r.h - w; ++y) pen.row(r.x, y, r.x + w - 1), pen.row(r.x + r.w - w, y, r.x + r.w - 1);
-    } else if (SDL_FillRect(s, &in, v) < 0) {
+    } else if (pygame::core::fill_rect(s, &in, v) < 0) {
       pygame::core::fail_sdl();
     }
     return Rect::of(in);

@@ -134,6 +134,8 @@ class StatementMixin(CallMixin):
         slot = func.gen_return_var if func.is_generator else func.ret
         assert slot is not None
         self.flow(t, slot)
+        if func.is_generator:
+            self.box(slot)                                    # it travels as a py::Any
 
     # -- classes -------------------------------------------------------------
     def st_ClassDef(self, node: ast.ClassDef) -> None:

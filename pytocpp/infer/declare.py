@@ -15,7 +15,7 @@ from ..model import (
     ClassInfo, FuncInfo, ModuleInfo, ParamInfo, StubClass, TypeAlias, VarInfo,
 )
 from ..names import cpp_ident
-from ..types import Var
+from ..types import ANY, Var
 from .symbols import ImportRef, Lookup, Scope, is_special
 
 FunctionNode = Union[ast.FunctionDef, ast.Lambda]
@@ -342,9 +342,10 @@ class Declarer:
             inner.names[p.name] = TypeAlias(p.name, None, inner)
         self._parameters(func, inner)
         found = Bindings([node.body] if isinstance(node, ast.Lambda) else node.body)
-        func.is_generator = found.is_generator
-        if found.is_generator:
-            func.yield_var = Var()
+        func.is_coroutine = getattr(node, "is_coroutine", False)
+        func.is_generator = found.is_generator or func.is_coroutine
+        if func.is_generator:
+            func.yield_var = Var(ANY) if func.is_coroutine else Var()
             func.gen_return_var = Var()
         for param in func.params:
             found.found.pop(param.name, None)

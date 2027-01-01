@@ -95,7 +95,9 @@ inline bool any_is(const Any& a, const Any& b) {
   if (a.is_float() && b.is_float()) return std::bit_cast<std::uint64_t>(a.as_float()) == std::bit_cast<std::uint64_t>(b.as_float());
   if (is_number(a) || is_number(b)) return a.tag() == b.tag() && a.as_int() == b.as_int();
   if (a.is_str() && b.is_str()) return a.as_str().get() == b.as_str().get();
-  return a.tag() == b.tag() && same_object(a.object(), b.object());
+  if (a.tag() != b.tag()) return false;
+  if (same_object(a.object(), b.object())) return true;
+  return a.is_object() && a.object()->py_type_name() == "type" && b.object()->py_type_name() == "type" && a.object()->py_eq(b);   // type(x) is int
 }
 
 }  // namespace detail
@@ -326,7 +328,12 @@ bool ne(const A& a, const B& b) { return !eq(a, b); }
     else if constexpr (std::same_as<A, Str> && std::same_as<B, Str>) {                               \
       if (a.get() && b.get()) [[likely]] return str_compare(a, b) op 0;                              \
       return detail::any_order(detail::Order::order, a, b);                                          \
-    } else return detail::any_order(detail::Order::order, Any(a), Any(b));                           \
+    } else {                                                                                         \
+      const Any p(a), q(b);                                                                          \
+      if (p.tag() == Any::Tag::Int && q.tag() == Any::Tag::Int) return p.raw_i64() op q.raw_i64();   \
+      if (p.is_float() && q.is_float()) return p.as_float() op q.as_float();                         \
+      return detail::any_order(detail::Order::order, p, q);                                          \
+    }                                                                                                \
   }
 PYRT_ORDER(lt, <, Lt)
 PYRT_ORDER(le, <=, Le)
@@ -391,7 +398,11 @@ template <class A, class B>
 auto truediv(const A& a, const B& b) {
   if constexpr (IntLike<A> && IntLike<B>) return truediv(Int(a), Int(b));
   else if constexpr (Number<A> && Number<B>) return truediv(detail::num_double(a), detail::num_double(b));
-  else return binop(BinOp::TrueDiv, Any(a), Any(b));
+  else {
+    const Any p(a), q(b);
+    if (double x, y; (p.is_float() || q.is_float()) && detail::as_doubles(p, q, x, y)) return Any(truediv(x, y));
+    return binop(BinOp::TrueDiv, p, q);
+  }
 }
 template <class A, class B>
 auto floordiv(const A& a, const B& b) {

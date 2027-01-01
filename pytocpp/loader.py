@@ -21,12 +21,14 @@ from pathlib import Path
 from typing import Iterator, Optional, Union
 
 from .abcs import add_mixins
+from .async_code import rewrite_async
 from .errors import TranslateError
 from .model import ModuleInfo, StubModule
 from .names import namespace_ident
 from .package_habits import bytes_io_check, bytes_io_classes, calling_file, callers, class_asserts, \
     closing_finalizers, deleted_imports, hashed_class, imports_package, listed_variables, main_module, method_aliases, not_frozen, \
     pattern_methods, python_2_names, turned_on, usual_not_equal
+from .plainer import plainer
 from .str_classes import plain_str_classes
 from .tuple_classes import plain_tuple_classes
 from .packages import Needed, drop_dead_branches, fail_missing_imports, find_installed, is_compiled, package_condition, plain_new_types, separate_imports, site_folders, spell_out_vars, split_imports
@@ -130,6 +132,8 @@ class Loader:
             tree = module.tree = self._needed_part(name, path)
         else:
             self._settle_optional_imports(tree)
+        plainer(tree, name)
+        rewrite_async(tree, name)
         plain_new_types(tree)
         plain_tuple_classes(tree)
         plain_str_classes(tree)

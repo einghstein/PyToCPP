@@ -140,11 +140,13 @@ bytecode, a virtual machine, a formatter, a profiler and a prompt, with nine pro
   `print(..., file=f)` (`f` can be an object of your own with a `write` method),
   `read_bytes()`, `sys.stdin.buffer` and `sys.stdout.buffer`, `io.StringIO` and `io.BytesIO`.
   Text files are in UTF-8 (with or without a byte order mark), ASCII, Latin-1 or Windows-1252
-- **Library:** `argparse array base64 binascii bisect calendar codecs collections colorsys configparser
+- **Async:** `async def`, `await`, `async for`, `async with`, async generators and `except*`, with `asyncio`:
+  tasks, `gather`, `TaskGroup`, timeouts, locks and queues, in the same order as Python
+- **Library:** `argparse array asyncio atexit base64 binascii bisect calendar codecs collections colorsys configparser
   contextlib copy copyreg csv datetime decimal difflib enum errno fnmatch fractions functools getopt glob
   graphlib hashlib heapq hmac html io itertools json keyword logging math operator os pathlib
   platform pprint queue random re sched secrets shlex shutil socket stat statistics string struct
-  subprocess sys tempfile textwrap threading time timeit tomllib traceback uuid`,
+  subprocess sys tempfile textwrap threading time timeit tomllib traceback uuid weakref`,
   `concurrent.futures`, `urllib.parse` and `xml.etree.ElementTree`, each with its commonly used
   functions, and `types.SimpleNamespace`, `xml.sax.saxutils.escape`, `zlib.crc32` and
   `zlib.adler32`. Seeded `random` gives the same numbers as Python, and `decimal` the same digits.
@@ -279,7 +281,10 @@ What is different:
 
 **Rejected, with file and line number**
 
-- `async`/`await`, `eval`, `exec`, metaclasses, changing classes at run time
+- `eval`, `exec`, metaclasses, changing classes at run time
+- async generator expressions (use a list `[... async for ...]`), and the parts of `asyncio` that wait for
+  files, sockets, processes or threads
+- a module kept in a variable or list; `getattr(math, name)` works for names written as strings in the same file
 - complex numbers, `memoryview.cast()`, and `re` on bytes (decode them to a string first)
 - `__new__`, `__getattr__`, `__del__`, `__init_subclass__`, descriptors, deleting attributes
 - `vars(x)` and `x.__dict__` where the dictionary is kept or changed instead of read at once, or
@@ -304,6 +309,9 @@ What is different:
 
 **Behaves differently from Python**
 
+- `type(x)` kept in a variable can be printed, compared, used as a key and asked for its name. Calling it works
+  for `int`, `float`, `bool` and `str`; for other classes it raises `NotImplementedError`
+- a `TypedDict` is an ordinary `dict`, as in Python, and `P.__annotations__` is not there
 - Threads take turns, as in standard Python. They make waiting faster, not calculations.
 - Objects that refer to each other in a circle are never freed.
 - When a generator is left early, its `finally` and `with` clean-up can run a little later

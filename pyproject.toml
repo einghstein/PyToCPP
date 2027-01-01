@@ -36,6 +36,6 @@ packages = [
 "pytocpp.runtime.pyrt" = "runtime/pyrt"
 
 [tool.setuptools.package-data]
-"pytocpp" = ["c_macros.txt"]
+"pytocpp" = ["c_macros.txt", "c_functions.txt"]
 "pytocpp.stubs" = ["*.pyi"]
 "pytocpp.runtime.pyrt" = ["*.hpp"]

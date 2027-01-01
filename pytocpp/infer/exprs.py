@@ -6,6 +6,7 @@ from typing import Any, Optional
 
 from ..abcs import class_abcs
 from ..errors import TranslateError
+from ..async_code import ExceptionClass
 from ..model import (
     ClassInfo, FuncInfo, ModuleInfo, ParamInfo, PropertyInfo, SharedField, Special, StubClass, StubFunc,
     StubModule, StubValue, TypeAlias, VarInfo,
@@ -71,6 +72,11 @@ class ExprMixin(OperatorMixin):
         """A class or function used as a value becomes a callable."""
         if isinstance(t, FuncRef):
             return self.func_value(t)
+        if isinstance(t, ClassT) and self._class_of_object(node) is not None:
+            subject = self._class_of_object(node)
+            self.box(self.expr(subject))                      # type: ignore[arg-type]
+            node.as_object = True                             # type: ignore[attr-defined]
+            return ANY
         if isinstance(t, ClassT) and not t.cls.is_stub:
             self.program.value_classes.add(t.cls)
             as_func = t.cls.as_func_type()
@@ -97,6 +103,7 @@ class ExprMixin(OperatorMixin):
     def func_value(self, ref: FuncRef) -> Type:
         func = ref.func
         func.used_as_value = True
+        self.revive(func)
         if any(p.kind != "pos" for p in func.params):
             self.make_dynamic(func)
             return ANY
@@ -520,7 +527,17 @@ class ExprMixin(OperatorMixin):
         func = self.func
         assert func is not None and func.yield_var is not None
         self.flow(self.elem_of(self.expr(node.value), node), func.yield_var)
-        return NONE if getattr(node, "unused", False) else ANY
+        if getattr(node, "unused", False):
+            return NONE
+        call = getattr(node.value, "call", None)
+        target = call.target if call is not None and call.kind in ("func", "method", "super") else None
+        if getattr(node, "awaits", False) and isinstance(target, FuncInfo) and target.is_coroutine:
+            return target.gen_return_var.type                 # type: ignore[union-attr]
+        return ANY
+
+    def x_ExceptionClass(self, node: ExceptionClass) -> Type:
+        self.expr(node.value)
+        return ANY
 
     # -- attributes ----------------------------------------------------------
     def x_Attribute(self, node: ast.Attribute) -> Type:

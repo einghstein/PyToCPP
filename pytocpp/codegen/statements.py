@@ -11,6 +11,7 @@ from ..types import ANY, NONE, InstT, type_of
 from .analysis import FUNCTIONS, Placement, is_true, yields
 from .base import EmitterBase, Frame
 from .bridges import BINARY
+from .writer import INDENT
 from .writer import P_OR, Ex, Writer
 
 
@@ -40,6 +41,9 @@ def has_break(body: list[ast.stmt]) -> bool:
         if any(has_break(b) for b in inner):
             return True
     return False
+
+
+_LEAVING = (ast.Return, ast.Raise, ast.Break, ast.Continue, ast.FunctionDef, ast.ClassDef)
 
 
 class StatementMixin(EmitterBase):
@@ -105,6 +109,8 @@ class StatementMixin(EmitterBase):
             if error.path is None:
                 error.path = self.module.path
             raise
+        if "_weakref" in self.gen.program.stub_modules and not isinstance(node, _LEAVING):
+            self._drop_temporaries(mark)
         self.suspends = suspends
         self.declarable, self.walrus, self.vars.declared = saved, walrus, declared
         self._trailing_comment(node, mark)
@@ -132,6 +138,13 @@ class StatementMixin(EmitterBase):
 
     _s_Global = _s_Nonlocal = _s_TypeAlias = _s_Pass
 
+    def _drop_temporaries(self, mark: int) -> None:
+        """What a statement only needed for itself dies with it: weak references can tell."""
+        start = re.compile(INDENT * self.out.depth + r"(?=\S)(?!return|co_return)[\w:<>, ]+ (tmp\d*) = ")
+        names = [m[1] for line in self.out.lines[mark:] if (m := start.match(line))]
+        if names:
+            self.out.line(f"py::drop({', '.join(names)});")
+
     def _s_Expr(self, node: ast.Expr) -> None:
         value = node.value
         if isinstance(value, ast.Constant):
@@ -145,6 +158,14 @@ class StatementMixin(EmitterBase):
             call = False                    # C++ would read it as a declaration
         self.out.line(f"{ex.code};" if ex.void or call else f"static_cast<void>({ex.code});")
 
+    def _returned(self, value: ast.expr) -> str:
+        """`return x` of a generator; whoever awaits a coroutine relies on one type."""
+        func = self.func
+        ty = type_of(func.gen_return_var) if func is not None and func.is_coroutine else ANY
+        if ty is ANY:
+            return self.value(value, ANY).code
+        return self.types.convert(self.value(value, ty, explicit=True), ANY, explicit=True).code
+
     def _s_Return(self, node: ast.Return) -> None:
         func = self.func
         value = node.value
@@ -152,7 +173,7 @@ class StatementMixin(EmitterBase):
             raise self.error("return outside a function", node)
         if self.is_generator():
             if value is not None and not (isinstance(value, ast.Constant) and value.value is None):
-                self.out.line(f"co_await py::gen_return({self.value(value, ANY).code});")
+                self.out.line(f"co_await py::gen_return({self._returned(value)});")
             self._leave(None)
             self.out.line("co_return;")
             return
@@ -400,11 +421,17 @@ class StatementMixin(EmitterBase):
 
         self._run_loop(node, emit)
 
-    def _leave(self, until: Optional[str]) -> None:
+    def _leave(self, until: Optional[str], way: str = "return") -> None:
         """Run the cleanups an early exit passes, innermost first."""
         for frame in reversed(self.frames):
             if frame.kind == until:
                 break
+            if frame.label and (way != "return" or self.is_generator()):    # _inline_finally() goes on from there
+                if way not in frame.ways:
+                    frame.ways.append(way)
+                self.out.line(f"{frame.label}_way = {frame.ways.index(way) + 1};")
+                self.out.line(f"goto {frame.label};")
+                return
             if frame.exit_code == "?":
                 raise self.error("leaving a `finally` block this way is not supported",
                                  self.func.node if self.func else None)
@@ -412,7 +439,7 @@ class StatementMixin(EmitterBase):
                 self.out.line(frame.exit_code)
 
     def _s_Break(self, node: ast.Break) -> None:
-        self._leave("loop")
+        self._leave("loop", "break")
         loop = next((f for f in reversed(self.frames) if f.kind == "loop"), None)
         if loop is None:
             raise self.error("break out of a `finally` block is not supported", node)
@@ -421,7 +448,7 @@ class StatementMixin(EmitterBase):
         self.out.line("break;")
 
     def _s_Continue(self, node: ast.Continue) -> None:
-        self._leave("loop")
+        self._leave("loop", "continue")
         if not any(f.kind == "loop" for f in self.frames):
             raise self.error("continue in a `finally` block is not supported", node)
         self.out.line("continue;")

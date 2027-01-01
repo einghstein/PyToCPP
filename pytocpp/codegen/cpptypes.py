@@ -117,7 +117,7 @@ class TypeSpeller:
         if ex.meta and self.gen.compares_functions and ".same" in ex.meta:
             return True
         return bool(ex.meta) and (self.gen.function_names or any(
-            part in ex.meta for part in (".defaults", ".varargs", ".kwargs", ".kwonly", ".type")))
+            part in ex.meta for part in (".defaults", ".varargs", ".kwargs", ".kwonly", ".type", ".whole")))
 
     def _implicit(self, source: Type, to: Type) -> bool:
         if to is ANY:

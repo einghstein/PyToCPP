@@ -38,19 +38,7 @@ def cpp_ident(name: str) -> str:
 
 
 # A module becomes a C++ namespace at the global level, where the C library already is.
-_C_GLOBALS = set(
-    """
-abort abs acos alarm asin atan atof atoi atol bcmp bcopy bsearch bzero calloc cbrt ceil chdir
-chown clock close ctime daylight difftime div dup environ erf exec exit exp fabs fcntl ffs
-finite floor fma fmod fork free frexp fstat gamma getenv getopt gets hypot index isinf isnan
-j0 j1 jn kill labs ldexp ldiv lgamma link log log10 log2 logb lseek malloc memcpy memset
-mkdir mktime modf nan open optarg opterr optind pause pipe poll pow printf puts qsort raise
-rand random read realloc remainder remove rename rindex rint rmdir round scalb scanf select
-signal significand sin sinh sleep sqrt srand stat strlen sync system tan tanh tgamma time
-timezone tmpfile trunc truncate ttyname tzname unlink uname utime wait write y0 y1 yn yield
-cos cosh acosh asinh atanh
-""".split()
-)
+_C_GLOBALS = set((Path(__file__).parent / "c_functions.txt").read_text(encoding="utf-8").partition("\n")[2].split())
 
 
 def namespace_ident(name: str) -> str:

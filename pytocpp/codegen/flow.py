@@ -94,17 +94,33 @@ class FlowMixin(EmitterBase):
     def _inline_finally(self, node: ast.Try, body: Callable[[], None]) -> None:
         """A finally block C++ cannot put into a lambda (it yields or leaves)."""
         name = self.names.fresh("pending")
+        frame = Frame("cleanup", "?", label=self.names.fresh("finally"))
         self.out.line(f"std::exception_ptr {name};")
+        declared = len(self.out.lines)
+        self.out.line(f"int {frame.label}_way = 0;")
         self.out.line("try {")
-        self.frames.append(Frame("cleanup", "?"))
+        self.frames.append(frame)
         with self.out.indent():
             body()
         self.frames.pop()
         self.out.line("} catch (...) {")
         self.out.line(f"    {name} = std::current_exception();")
         self.out.line("}")
+        if frame.ways:
+            self.out.line(f"{frame.label}:;")
+        else:
+            del self.out.lines[declared]
         self.block(node.finalbody, self._end_of_try(node))
         self.out.line(f"if ({name}) std::rethrow_exception({name});")
+        for i, way in enumerate(frame.ways, 1):
+            with self.out.block(f"if ({frame.label}_way == {i})"):
+                if way == "return":
+                    self._leave(None)
+                    self.out.line("co_return;")
+                elif way == "break":
+                    self._s_Break(ast.Break())
+                else:
+                    self._s_Continue(ast.Continue())
 
     def _except(self, node: ast.Try) -> None:
         done = None
@@ -160,7 +176,8 @@ class FlowMixin(EmitterBase):
             if self._catches_all(handler):
                 if opened:
                     self.out.line("} else {")
-                    with self.out.indent():
+                    # Another block: C++ does not let the name of an earlier handler's `if` be used again here.
+                    with self.out.indent(), self.out.block("") if used else nullcontext():
                         self._handler_body(handler, info, used, f"{error}.exc()", start, note)
                     self.out.line("}")
                 else:

@@ -74,12 +74,14 @@ class Str {
   Str(std::string_view utf8);
   Str(const std::string& utf8) : Str(std::string_view(utf8)) {}
   template <std::size_t N>
-  Str(const char (&literal)[N]) : Str(std::string_view(literal, N - 1)) {}  // may hold \0
+  Str(const char (&literal)[N]) : Str(known(literal, N - 1)) {}  // may hold \0
   template <std::size_t N>
   Str(char (&buffer)[N]) : Str(std::string_view(buffer)) {}
   template <class P>
     requires std::same_as<P, const char*> || std::same_as<P, char*>
   Str(P c_string) : Str(std::string_view(c_string)) {}
+  // The string made from this literal before, found by its address: `d["name"]` needs no new one each time.
+  static StrObj* known(const char* literal, std::size_t size);
   explicit Str(StrObj* p) noexcept : p_(p) { if (p_) p_->py_incref(); }
   Str(const Str& o) noexcept : p_(o.p_) { if (p_) p_->py_incref(); }
   Str(Str&& o) noexcept : p_(std::exchange(o.p_, nullptr)) {}

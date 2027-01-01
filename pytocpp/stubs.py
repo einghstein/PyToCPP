@@ -23,8 +23,10 @@ SPECIAL_MEMBERS: dict[str, str] = {
         SupportsFloat SupportsInt Text Tuple Type TypeAlias TypeGuard TypeVar Union TYPE_CHECKING
         cast final overload override runtime_checkable AbstractSet KeysView ValuesView ItemsView
         ChainMap Concatenate Required TypeVarTuple Unpack SupportsAbs SupportsIndex SupportsBytes
-        BinaryIO ByteString IO TextIO""",
-    "collections.abc": """Buffer ByteString Callable Collection Container Generator Hashable ItemsView Iterable
+        BinaryIO ByteString IO TextIO
+        AsyncContextManager AsyncGenerator AsyncIterable AsyncIterator Awaitable ContextManager Coroutine NotRequired
+        ReadOnly Pattern Match MappingView TypedDict""",
+    "collections.abc": """AsyncGenerator AsyncIterable AsyncIterator Awaitable Coroutine Buffer ByteString Callable Collection Container Generator Hashable ItemsView Iterable
         Iterator KeysView Mapping MappingView MutableMapping MutableSequence MutableSet Reversible
         Sequence Set Sized ValuesView""",
     "abc": "ABC ABCMeta abstractmethod",

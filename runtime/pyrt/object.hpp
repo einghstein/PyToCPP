@@ -46,6 +46,12 @@ enum class UnaryOp { Neg, Pos, Invert, Abs };
 
 struct ClassTag;  // func.hpp
 
+class Object;
+namespace detail {
+inline bool weak_refs_exist = false;              // mod__weakref.hpp sets these
+inline void (*object_dies)(Object*) = nullptr;
+}  // namespace detail
+
 class Object {
  public:
   Object() = default;
@@ -55,7 +61,10 @@ class Object {
 
   void py_incref() const noexcept { ++py_refs_; }
   void py_decref() const noexcept {
-    if (--py_refs_ == 0) delete this;
+    if (--py_refs_ == 0) {
+      if (detail::weak_refs_exist) [[unlikely]] detail::object_dies(const_cast<Object*>(this));
+      delete this;
+    }
   }
   std::int64_t py_refcount() const noexcept { return py_refs_; }
 

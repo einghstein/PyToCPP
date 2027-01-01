@@ -677,6 +677,11 @@ bool read_color(const Tuple<A, B, C>& v, SDL_Color& out) {
 inline bool any_color(const Any& v, SDL_Color& out) {
   if (const Color* color = as<Color>(v)) return out = color->c, true;
   if (v.is_str()) return out = named_color(v.as_str().view()), true;
+  if (const auto* t = dynamic_cast<VTupleObj<Any>*>(v.object()); t && t->items.size() == 3) {  // a plain (r, g, b)
+    const auto part = [&](int i) { const Any& x = t->items[i]; return x.tag() == Any::Tag::Int && x.raw_i64() >= 0 && x.raw_i64() <= 255; };
+    if (part(0) && part(1) && part(2))
+      return out = {Uint8(t->items[0].raw_i64()), Uint8(t->items[1].raw_i64()), Uint8(t->items[2].raw_i64()), 255}, true;
+  }
   if (!is_sequence(v)) return false;
   const std::int64_t n = length(v);
   if (n == 1) return any_color(item(v, 0), out);

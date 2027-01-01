@@ -87,6 +87,9 @@ class EngineBase:
             re.search(r"lineno|funcName|pathname|[({$.](filename|module)\b", m.source)
             for m in program.modules if m.name != "logging")
         self.func: Optional[FuncInfo] = None
+        self.uncalled: set[FuncInfo] = set()                  # see find_uncalled()
+        self.uncalled_params: dict[Var, FuncInfo] = {}
+        self.shared: set[Var] = set()
         self.narrow: dict[VarInfo, Type] = {}
         self.settling = False      # BOTTOM will not become anything better any more
         self.in_try = 0            # inside a `try` body: mistakes may be on purpose
@@ -124,7 +127,45 @@ class EngineBase:
         return self.memo(node, key, lambda: Var(initial))
 
     def flow(self, src: TypeLike, dst: Var) -> None:
+        if self.uncalled:
+            owner = self.uncalled_params.get(dst.find())
+            inside = self.in_uncalled()
+            if owner is not None and not inside:
+                self.revive(owner)
+            elif inside and type_of(src) is ANY and dst.type is not BOTTOM and dst.find() in self.shared:
+                return                                        # never runs; codegen writes a checked cast
         self.solver.flow(src, dst)
+
+    # -- functions nobody calls ----------------------------------------------
+    # Their parameters are Any, but what they would store must not turn the fields, globals and
+    # parameters that the rest of the program uses into Any.
+    def find_uncalled(self) -> None:
+        for func in self.program.functions:
+            special = func.name.startswith("__") and func.name.endswith("__") and func.name != "__init__"
+            if not special and not func.used_as_value and func.kind != "lambda" \
+                    and any(p.kind in ("pos", "kwonly") and p.info.var.type is BOTTOM for p in func.params):
+                self.uncalled.add(func)
+
+    def in_uncalled(self) -> bool:
+        func = self.func
+        while func is not None and func not in self.uncalled:
+            func = func.parent
+        return func is not None
+
+    def revive(self, func: FuncInfo) -> None:
+        if func in self.uncalled:
+            self.uncalled.remove(func)
+            self.solver.changed = True
+
+    def know_slots(self) -> None:
+        """Slots can be joined, so these tables are made again for every pass."""
+        self.uncalled_params = {p.info.var.find(): f for f in self.uncalled for p in f.params}
+        self.shared = {g.var.find() for m in self.program.modules for g in m.globals.values()}
+        for c in self.program.classes:
+            self.shared.update(i.var.find() for i in [*c.fields.values(), *c.class_attrs.values()])
+        for f in self.program.functions:
+            if f not in self.uncalled:
+                self.shared.update(p.info.var.find() for p in f.params if p.kind in ("pos", "kwonly"))
 
     def join(self, node: Any, key: Any, *types: TypeLike) -> Type:
         """The join of ``types`` through a slot of ``node`` (widens what it must)."""
@@ -210,6 +251,10 @@ class EngineBase:
         if returns is not None:
             seed = self.patterns.seed(self.patterns.user(returns, scope, cls)).type
             is_iterator = isinstance(seed, Con) and seed.cls is self.iterator_cls
+            if func.is_coroutine and seed is not BOTTOM and seed is not NONE:
+                self.flow(seed, func.gen_return_var)          # type: ignore[arg-type]
+                self.box(func.gen_return_var)                 # type: ignore[arg-type]
+                return
             if seed is not BOTTOM and seed is not NONE and (not func.is_generator or is_iterator):
                 self.flow(seed, func.ret)
 
@@ -265,6 +310,8 @@ class EngineBase:
                 self.solver.unify(other.ret, func.ret)
                 if func.yield_var is not None and other.yield_var is not None:
                     self.solver.unify(other.yield_var, func.yield_var)
+                if func.is_coroutine and other.is_coroutine:
+                    self.solver.unify(other.gen_return_var, func.gen_return_var)   # type: ignore[arg-type]
 
     # -- passes --------------------------------------------------------------
     def run(self) -> None:
@@ -285,6 +332,8 @@ class EngineBase:
         raise self.fail("type inference does not terminate on this program (please report it)", None)
 
     def one_pass(self) -> None:
+        if self.uncalled:
+            self.know_slots()
         for module in self.program.modules:
             with self.context(module):
                 self.block(module.tree.body)                  # type: ignore[attr-defined]
@@ -373,6 +422,7 @@ class EngineBase:
 
     def make_dynamic(self, func: FuncInfo, as_value: bool = False) -> None:
         """``func`` can be called with anything, and its result goes into a py::Any."""
+        self.revive(func)
         for p in func.params:
             self.open_param(p, as_value)
         self.box(func.ret)
@@ -439,6 +489,7 @@ class EngineBase:
 
     def finalise(self) -> None:
         # Functions nobody calls: their unannotated parameters can be anything.
+        self.find_uncalled()
         for func in self.program.functions:
             for p in func.params:
                 if p.info.var.type is BOTTOM:
