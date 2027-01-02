@@ -1,0 +1,16 @@
+# Python's `zoneinfo`.  C++: pyrt/mod_zoneinfo.hpp, namespace py::zoneinfo.  Not supported: dst(), from_file(),
+# the tzdata package (the zones are those of the computer, /usr/share/zoneinfo).
+from _pytocpp import prop, ref
+from datetime import tzinfo
+
+class ZoneInfoNotFoundError(KeyError): ...
+
+@ref
+class ZoneInfo(tzinfo):
+    def __init__(self, key: str) -> None: ...
+    @staticmethod
+    def no_cache(key: str) -> ZoneInfo: ...
+    @prop
+    def key(self) -> str: ...
+
+def available_timezones() -> set[str]: ...

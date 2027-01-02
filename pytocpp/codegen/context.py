@@ -14,6 +14,7 @@ from ..types import ANY, FuncT, type_of
 from .comments import Comments
 from .cpptypes import TypeSpeller
 from .effects import EffectAnalysis
+from .ranges import Ranges
 
 _COMMENT_OR_STRING = re.compile(
     r"//[^\n]*|/\*.*?\*/|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'", re.S)
@@ -159,6 +160,8 @@ class Generator:
             self.member_names.update(info.cpp_name for info in func.locals.values())
         for module in program.modules:
             self.member_names.update(i.cpp_name for i in module.globals.values())
+        self.ranges = Ranges(program)
+        self.native = self.ranges.native            # the variables that are C++ ints
         self.headers = module_headers(program, self.identifiers)
         self.runtime_names = runtime_functions(self.headers)
         self._inner: dict[str, set[str]] = {}       # html: {pkg}, when there is a module pkg.html

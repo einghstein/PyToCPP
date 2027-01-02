@@ -185,16 +185,19 @@ class BoundArgs {
  public:
   BoundArgs(std::string_view function, const Args& args, std::initializer_list<const char*> names,
             std::size_t required);
-  bool has(std::size_t i) const { return set_[i]; }
-  const Any& operator[](std::size_t i) const { return values_[i]; }
+  bool has(std::size_t i) const { return i < kFew ? few_set_[i] : many_[i - kFew].second; }
+  const Any& operator[](std::size_t i) const { return i < kFew ? few_[i] : many_[i - kFew].first; }
   template <class T>
   T get(std::size_t i) const;
   template <class T>
   T get(std::size_t i, T fallback) const;
 
  private:
-  std::vector<Any> values_;
-  std::vector<bool> set_;
+  void put(std::size_t i, const Any& value);
+  static constexpr std::size_t kFew = 4;  // these need no memory of their own
+  Any few_[kFew];
+  bool few_set_[kFew] = {};
+  std::vector<std::pair<Any, bool>> many_;  // the rest: value, was it given
 };
 
 // slice(a, b, c), also what x[a:b:c] passes to a user's __getitem__.

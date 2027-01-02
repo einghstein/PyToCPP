@@ -31,7 +31,7 @@ inline std::string quoted_list(const std::vector<std::string>& names) {  // 'a',
 inline Binding bind_arguments(const FuncMeta& meta, const Args& args, std::size_t count) {
   static const Any required = FuncMeta::required();
   const bool constructor = meta.type && std::string_view(meta.module) != "builtins";
-  const std::string f = std::string(meta.name) + (constructor ? ".__init__()" : "()");
+  const auto f = [&] { return std::string(meta.name) + (constructor ? ".__init__()" : "()"); };
   const std::size_t positional = count - static_cast<std::size_t>(meta.kwonly);
   const auto name = [&](std::size_t i) { return i < meta.params.size() ? std::string(meta.params[i]) : "arg" + std::to_string(i + 1); };
   Binding b;
@@ -41,15 +41,15 @@ inline Binding bind_arguments(const FuncMeta& meta, const Args& args, std::size_
   std::size_t kwonly_given = 0;
   for (const auto& [key, value] : args.kw) {
     std::size_t i = 0;
-    while (i < count && key.view() != name(i)) ++i;
+    while (i < count && (i < meta.params.size() ? key.view() != meta.params[i] : key.view() != name(i))) ++i;
     if (i < count) {
-      if (is_set(i)) throw_type_error(f + " got multiple values for argument '" + key.to_std() + "'");
+      if (is_set(i)) throw_type_error(f() + " got multiple values for argument '" + key.to_std() + "'");
       b.fixed[i] = value;
       kwonly_given += i >= positional;
     } else if (meta.kwargs) {
       b.extra_kw.emplace_back(key, value);
     } else {
-      throw_type_error(f + " got an unexpected keyword argument '" + key.to_std() + "'");
+      throw_type_error(f() + " got an unexpected keyword argument '" + key.to_std() + "'");
     }
   }
   const std::size_t first_default = count - std::min(count, meta.defaults.size());
@@ -59,7 +59,7 @@ inline Binding bind_arguments(const FuncMeta& meta, const Args& args, std::size_
     std::size_t least = self;
     for (std::size_t i = 0; i < positional; ++i) least += fallback(i).object() == required.object();
     const auto plural = [](std::size_t n) { return n == 1 ? std::string() : std::string("s"); };
-    std::string text = f + " takes " + (least < most ? "from " + std::to_string(least) + " to " : std::string()) +
+    std::string text = f() + " takes " + (least < most ? "from " + std::to_string(least) + " to " : std::string()) +
                        std::to_string(most) + " positional argument" + (least < most ? "s" : plural(most)) + " but " + std::to_string(given);
     if (kwonly_given)
       text += " positional argument" + plural(given) + " (and " + std::to_string(kwonly_given) + " keyword-only argument" + plural(kwonly_given) + ")";
@@ -73,7 +73,7 @@ inline Binding bind_arguments(const FuncMeta& meta, const Args& args, std::size_
       if (!is_set(i)) missing.push_back(name(i));
     }
     if (!missing.empty())
-      throw_type_error(f + " missing " + std::to_string(missing.size()) + " required " + (kwonly ? "keyword-only" : "positional") +
+      throw_type_error(f() + " missing " + std::to_string(missing.size()) + " required " + (kwonly ? "keyword-only" : "positional") +
                        " argument" + (missing.size() == 1 ? "" : "s") + ": " + quoted_list(missing));
   }
   return b;
@@ -101,6 +101,38 @@ struct Rest<Dict<K, T>> {
   }
 };
 
+// Is there a default for each of the parameters from `given` on?
+inline bool has_defaults(const FuncMeta& meta, std::size_t given, std::size_t count) {
+  if (given >= count) return true;
+  if (count - given > meta.defaults.size() || meta.defaults.size() > count) return false;
+  for (std::size_t i = given; i < count; ++i)
+    if (meta.defaults[i + meta.defaults.size() - count].object() == FuncMeta::required().object()) return false;
+  return true;
+}
+
+// Finds the value of each parameter, with some given by name.  False for everything unusual and
+// every mistake: bind_arguments() does those, with their messages.
+inline bool find_arguments(const FuncMeta& meta, const Args& args, const Any** found, std::size_t count) {
+  const std::size_t given = args.pos.size();
+  if (meta.params.size() < count || given + static_cast<std::size_t>(meta.kwonly) > count || meta.defaults.size() > count) return false;
+  for (std::size_t i = 0; i < given; ++i) found[i] = &args.pos[i];
+  for (const auto& [key, value] : args.kw) {
+    const std::string_view name = key.view();
+    std::size_t i = given;  // a name before that is given twice
+    while (i < count && name != meta.params[i]) ++i;
+    if (i == count || found[i]) return false;
+    found[i] = &value;
+  }
+  const Object* const required = FuncMeta::required().object();
+  const std::size_t first_default = count - meta.defaults.size();
+  for (std::size_t i = given; i < count; ++i) {
+    if (found[i]) continue;
+    if (i < first_default || meta.defaults[i - first_default].object() == required) return false;
+    found[i] = &meta.defaults[i - first_default];
+  }
+  return true;
+}
+
 template <class Sig>
 struct Caller;
 template <class R, class... A>
@@ -112,6 +144,35 @@ struct Caller<R(A...)> {
   }
   template <class F>
   static Any call(const FuncMeta& meta, F&& f, const Args& args) {
+    constexpr std::size_t count = sizeof...(A);
+    if (const std::size_t given = args.pos.size(); args.kw.empty() && !meta.varargs && !meta.kwargs &&
+        given + static_cast<std::size_t>(meta.kwonly) <= count && has_defaults(meta, given, count)) {
+      // The usual call: arguments by position, and defaults for the rest.
+      [[maybe_unused]] const auto argument = [&](std::size_t i) -> const Any& {
+        return i < given ? args.pos[i] : meta.defaults[i + meta.defaults.size() - count];
+      };
+      return [&]<std::size_t... I>(std::index_sequence<I...>) {
+        if constexpr (std::is_void_v<R>) {
+          f(cast<std::remove_cvref_t<A>>(argument(I))...);
+          return Any();
+        } else {
+          return Any(f(cast<std::remove_cvref_t<A>>(argument(I))...));
+        }
+      }(std::index_sequence_for<A...>());
+    }
+    if constexpr (count > 0) {
+      const Any* found[count] = {};
+      if (!args.kw.empty() && !meta.varargs && !meta.kwargs && find_arguments(meta, args, found, count)) {
+        return [&]<std::size_t... I>(std::index_sequence<I...>) {
+          if constexpr (std::is_void_v<R>) {
+            f(cast<std::remove_cvref_t<A>>(*found[I])...);
+            return Any();
+          } else {
+            return Any(f(cast<std::remove_cvref_t<A>>(*found[I])...));
+          }
+        }(std::index_sequence_for<A...>());
+      }
+    }
     const Binding b = bind_arguments(meta, args, sizeof...(A) - meta.varargs - meta.kwargs);
     return [&]<std::size_t... I>(std::index_sequence<I...>) {
       if constexpr (std::is_void_v<R>) {

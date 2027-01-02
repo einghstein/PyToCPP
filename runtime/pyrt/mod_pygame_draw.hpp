@@ -24,7 +24,13 @@ class Pen {
     if (s_->format->BytesPerPixel == 4) std::fill_n(reinterpret_cast<Uint32*>(core::row(s_, y)) + x1, x2 - x1 + 1, color_);
     else for (int x = x1; x <= x2; ++x) set_pixel(s_, x, y, color_);
   }
-  void column(int x, int y1, int y2) { for (int y = std::max(y1, clip_.y); y <= std::min(y2, clip_.y + clip_.h - 1); ++y) dot(x, y); }
+  void column(int x, int y1, int y2) {
+    y1 = std::max(y1, clip_.y), y2 = std::min(y2, clip_.y + clip_.h - 1);
+    if (y1 > y2 || x < clip_.x || x >= clip_.x + clip_.w) return;
+    mark(x, y1), mark(x, y2);
+    if (s_->format->BytesPerPixel == 4) for (Uint8* at = core::row(s_, y1) + static_cast<std::ptrdiff_t>(x) * 4; y1 <= y2; ++y1, at += s_->pitch) std::memcpy(at, &color_, 4);
+    else for (int y = y1; y <= y2; ++y) set_pixel(s_, x, y, color_);
+  }
 
   void line(int x1, int y1, int x2, int y2, int width = 1) {
     if (width == 1 && y1 == y2) return row(x1, y1, x2);
@@ -319,6 +325,18 @@ inline SDL_Surface* target(const Ref<Surface>& s) {
 }
 template <class S, class F>
 void each_point(const S& points, F f) {
+  if constexpr (requires { items_of(points); }) {
+    if (!is_none(points)) {
+      for (std::size_t i = 0, n = items_of(points).size(); i < n; ++i) {
+        if (i >= items_of(points).size()) throw_error<IndexError>("list index out of range");  // __float__ changed the list
+        const auto one = items_of(points)[i];
+        Point p;
+        if (!read_point(one, p)) throw_type_error("points must be number pairs");
+        f(p);
+      }
+      return;
+    }
+  }
   const Any all(points);
   if (!is_sequence(all)) throw_type_error("points argument must be a sequence of number pairs");
   for (std::int64_t i = 0, n = length(all); i < n; ++i) {
@@ -359,8 +377,8 @@ Ref<Rect> rect(const Ref<Surface>& surface, const C& color, const R& rect, const
       Pen pen(s, v);
       for (int i = 0; i < w; ++i) pen.row(r.x, r.y + i, r.x + r.w - 1), pen.row(r.x, r.y + r.h - 1 - i, r.x + r.w - 1);
       for (int y = r.y + w; y < r.y + r.h - w; ++y) pen.row(r.x, y, r.x + w - 1), pen.row(r.x + r.w - w, y, r.x + r.w - 1);
-    } else if (pygame::core::fill_rect(s, &in, v) < 0) {
-      pygame::core::fail_sdl();
+    } else {
+      pygame::core::fill_box(s, in, v);
     }
     return Rect::of(in);
   }

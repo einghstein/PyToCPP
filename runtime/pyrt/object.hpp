@@ -113,6 +113,7 @@ class Object {
   virtual bool py_ibinop(BinOp op, const Any& other, Any& result);
   virtual Int py_int();                                 // int(x)
   virtual bool py_is_tuple() { return false; }          // a named tuple: isinstance(x, tuple)
+  virtual bool py_is_array() { return false; }          // a list or tuple of the runtime itself
   virtual bool py_is_dict() { return false; }           // a Counter: isinstance(x, dict)
   // An object of a program class based on "list", "dict", "OrderedDict" or "defaultdict": which one, and its items.
   virtual std::string_view py_container() { return {}; }
@@ -192,7 +193,9 @@ std::remove_cvref_t<T> keep(T&& x) {
 // otherwise the arguments go to the C++ constructor.
 template <class T, class... A>
 Ref<T> make(A&&... args) {
-  if constexpr (requires(T& t) { t.__init__(std::forward<A>(args)...); }) {
+  // A class may give the same object again: ZoneInfo("UTC") is ZoneInfo("UTC").
+  if constexpr (requires { T::py_make(std::forward<A>(args)...); }) return T::py_make(std::forward<A>(args)...);
+  else if constexpr (requires(T& t) { t.__init__(std::forward<A>(args)...); }) {
     Ref<T> r(new T());
     // Exceptions remember all constructor arguments, whatever __init__ does.
     if constexpr (requires { r->py_new_args(args...); }) r->py_new_args(args...);

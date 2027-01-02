@@ -82,6 +82,8 @@ class FuncBase : public Object {
 //     return py::call_bound<void(Int)>(meta, [&](Int n) { deposit(n); }, args);
 template <class Sig, class F>
 Any call_bound(const FuncMeta& meta, F&& f, const Args& args);
+// A FuncMeta of constants, made at the first call.
+#define PYRT_META(...) ([]() -> const py::FuncMeta& { static const py::FuncMeta meta __VA_ARGS__; return meta; }())
 // The argument, or make_default() when it was left out: see FuncMeta::computed().
 template <class T, class F>
 T given(const Any& argument, F&& make_default);

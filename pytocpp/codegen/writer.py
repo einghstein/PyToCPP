@@ -30,7 +30,7 @@ class Ex:
     ``ty`` is the Python type whose C++ spelling is the static type of ``code``.
     ``raw`` marks literals whose C++ type is a builtin one (``5`` is an ``int``,
     ``"x"`` a ``const char*``); they convert implicitly but must be wrapped where
-    C++ would deduce the type.  ``void`` marks calls that return nothing.
+    C++ would deduce the type.  ``native``: see ranges.py.  ``void`` marks calls that return nothing.
     ``meta`` describes a raw C++ callable to dynamic callers (py::FuncMeta).
     ``boxed`` is a class with all its optional arguments, for dynamic callers.
     ``bound`` is a method of an object as a py::Func that knows both.
@@ -41,6 +41,7 @@ class Ex:
     ty: Type
     prec: int = P_PRIMARY
     raw: bool = False
+    native: bool = False    # raw, but no constant: an int variable, or made of some
     void: bool = False
     meta: str = ""
     boxed: str = ""         # the code to use inside a py::Any, when it differs

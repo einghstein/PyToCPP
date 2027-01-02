@@ -89,7 +89,29 @@ inline double float_pow(double a, double b) {
   return r;
 }
 
+// |d| * 10^n as a whole number: exact, and half to even, as Python and the C library round.
+// False if it takes more than quick arithmetic.
+inline bool scaled_exactly(double d, std::int64_t n, std::uint64_t& out) {
+  static constexpr std::uint64_t kTens[] = {1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000};
+  d = std::fabs(d);
+  if (n < 0 || n > 9 || !(d < 1e9)) return false;
+  const auto bits = std::bit_cast<std::uint64_t>(d);
+  const int exponent = static_cast<int>(bits >> 52);
+  const int shift = 1075 - exponent;  // d = part / 2^shift; at least 23, for d < 1e9
+  if (d == 0) return out = 0, true;
+  if (shift > 120) return false;
+  using Wide = unsigned __int128;
+  const Wide part = Wide{(bits & ((std::uint64_t{1} << 52) - 1)) | std::uint64_t{1} << 52} * kTens[n];  // below 2^83
+  const Wide rest = part & ((Wide{1} << shift) - 1), half = Wide{1} << (shift - 1);
+  out = static_cast<std::uint64_t>(part >> shift);
+  if (rest > half || (rest == half && (out & 1))) ++out;
+  return true;
+}
 inline double round_float(double d, std::int64_t n) {
+  if (std::uint64_t whole; scaled_exactly(d, n, whole) && whole <= std::uint64_t{1} << 53) {
+    static constexpr double kTens[] = {1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9};
+    return std::copysign(static_cast<double>(whole) / kTens[n], d);  // both exact: the nearest double
+  }
   if (!std::isfinite(d) || d == 0.0 || n > 323) return d;
   if (n < -308) return 0.0 * d;
   // printf rounds the exact binary value half to even, as CPython's dtoa does.

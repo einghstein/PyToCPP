@@ -27,6 +27,14 @@ inline std::pair<std::int64_t, std::int64_t> index_bounds(const OptInt& start, c
   return {start.is_none() ? 0 : clip(*start), stop.is_none() ? n : clip(*stop)};
 }
 
+// ---- Plain ints ------------------------------------------------------------
+// A variable whose values are all known to be small is an `int`.  This check never fails:
+// it is there in case the translator is wrong, for C++ would go on with a wrong number.
+inline int as_int(const Int& v) {
+  if (v < Int(-2147483647) || v > Int(2147483647)) [[unlikely]] throw_overflow_error("PyToCPP: this variable should be a py::Int");
+  return static_cast<int>(index_i64(v));
+}
+
 // ---- range -----------------------------------------------------------------
 class Range {
  public:
@@ -165,6 +173,34 @@ bool contains(const Range& r, const T& item) {
   return r.contains_item(item);
 }
 inline Int index(const Range& r, const Int& i) { return r[i]; }
+
+// What `for i in range(a, b, step)` goes over when i is an int.
+class Ints {
+ public:
+  using value_type = int;
+  explicit Ints(Range r) : range_(std::move(r)) {}
+  class iterator {
+   public:
+    using value_type = int;
+    explicit iterator(Range::iterator it) noexcept : it_(it) {}
+    int operator*() const { return as_int(*it_); }
+    iterator& operator++() noexcept { return ++it_, *this; }
+    friend bool operator!=(const iterator& it, IterEnd end) noexcept { return it.it_ != end; }
+
+   private:
+    Range::iterator it_;
+  };
+  iterator begin() const { return iterator(range_.begin()); }
+  IterEnd end() const noexcept { return {}; }
+
+ private:
+  Range range_;
+};
+inline Ints ints(Range r) { return Ints(std::move(r)); }
+inline Ints ints(Int stop) { return Ints(Range(Int(0), std::move(stop), Int(1))); }
+inline Ints ints(Int start, Int stop, Int step = Int(1)) {
+  return Ints(Range(std::move(start), std::move(stop), std::move(step)));
+}
 
 // A range inside py::Any.
 class RangeObj final : public Object {

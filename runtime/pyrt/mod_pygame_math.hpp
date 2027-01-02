@@ -28,13 +28,29 @@ concept Beside = !is_vector<T> && !is_proxy<T> && !std::same_as<T, Any>;
 
 // Reads exactly n numbers from a vector or a sequence of the same length.
 inline bool any_numbers(const Any& v, double* out, int n);
+template <class A, class B, class C>
+bool read_three(const Tuple<A, B, C>& v, double* out) { return read_float(get<0>(v), out[0]) && read_float(get<1>(v), out[1]) && read_float(get<2>(v), out[2]); }
 template <int N, class T>
 bool read_numbers(const T& v, double* out) {
   if constexpr (N == 2 && !std::same_as<T, Any>) {
     Point p;
     if (!read_point(v, p)) return false;
     return out[0] = p.x, out[1] = p.y, true;
-  } else return any_numbers(Any(v), out, N);
+  } else if constexpr (N == 3 && requires { read_three(v, out); }) {
+    return read_three(v, out);
+  } else {
+    if constexpr (requires { items_of(v); }) {
+      if (const auto all = items_of(v); all.size() == N) {
+        for (int i = 0; i < N; ++i) {
+          if (items_of(v).size() != N) return false;  // __float__ of an item changed the list
+          const auto one = items_of(v)[static_cast<std::size_t>(i)];
+          if (!read_float(one, out[i])) return false;
+        }
+        return true;
+      }
+    }
+    return any_numbers(Any(v), out, N);
+  }
 }
 }  // namespace core
 
@@ -538,6 +554,7 @@ class Vector3 final : public VectorBase<Vector3, 3> {
 
 namespace core {
 inline bool any_numbers(const Any& v, double* out, int n) {
+  if (!v.object()) return false;
   if (const Vector2* p = as<Vector2>(v)) return n == 2 && (out[0] = p->x, out[1] = p->y, true);
   if (const Vector3* p = as<Vector3>(v)) return n == 3 && (out[0] = p->x, out[1] = p->y, out[2] = p->z, true);
   if (!is_sequence(v) || length(v) != n) return false;
@@ -550,12 +567,14 @@ inline bool read_point(const Ref<Vector2>& v, Point& out) { return v.get() && (o
 template <>
 inline bool read_cell(const Ref<Vector2>& v, Cell& out) { return v.get() && (out = {cut(v->x), cut(v->y)}, true); }
 inline bool any_point(const Any& v, Point& out) {
+  if (!v.object()) return false;
   if (const Vector2* p = as<Vector2>(v)) return out = {p->x, p->y}, true;
   if (as<Vector3>(v) || !is_sequence(v)) return false;
   if (length(v) == 1) return any_point(item(v, 0), out);
   return length(v) == 2 && any_float(item(v, 0), out.x) && any_float(item(v, 1), out.y);
 }
 inline bool any_cell(const Any& v, Cell& out) {
+  if (!v.object()) return false;
   if (const Vector2* p = as<Vector2>(v)) return out = {cut(p->x), cut(p->y)}, true;
   if (as<Vector3>(v) || !is_sequence(v)) return false;
   if (length(v) == 1) return any_cell(item(v, 0), out);

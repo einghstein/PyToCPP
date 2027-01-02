@@ -9,7 +9,8 @@ from ..types import (ANY, BOOL, FLOAT, INT, NONE, STR, Con, FuncT, TupleT, Type,
                      type_of)
 from .base import EmitterBase
 from .cpptypes import slot
-from .writer import Ex, join_code
+from .exprs import const_int
+from .writer import P_ADD, P_PRIMARY, Ex, join_code
 
 Body = Callable[[], None]
 
@@ -17,9 +18,12 @@ Body = Callable[[], None]
 class ClosureMixin(EmitterBase):
 
     # -- loops -------------------------------------------------------------
-    def loop_source(self, node: ast.expr) -> Ex:
+    def loop_source(self, node: ast.expr, ints: bool = False) -> Ex:
         """What a loop goes over.  `for (x : f()->items)` would read an object that is gone: C++ keeps
         the result of the whole expression for the loop, but not what it is a part of."""
+        if ints:
+            args = [self.types.convert(self.expr(a), INT).code for a in node.args]
+            return Ex(f"py::ints({', '.join(args)})", self.ty(node))
         ex = self.own(node)
         parts = [node.body, node.orelse] if isinstance(node, ast.IfExp) else [node]
         if ex.raw or all(not isinstance(p, (ast.Attribute, ast.Subscript)) or self._stays(p.value) for p in parts):
@@ -44,6 +48,7 @@ class ClosureMixin(EmitterBase):
         if iterable.raw:
             iterable = self.types.convert(iterable, iterable.ty, explicit=True)
         elem = slot(elem)
+        ints = self._native_target(target)
         if isinstance(iterable.ty, TupleT) and elem is not ANY \
                 and len({self.types.slot(e) for e in iterable.ty.elems}) > 1:
             # A tuple of different types hands them out as py::Any.
@@ -56,7 +61,7 @@ class ClosureMixin(EmitterBase):
                 self.vars.declared.add(info)
                 mark = "[[maybe_unused]] " if ty in (BOOL, FLOAT) and info not in self.gen.read \
                     else ""
-                return f"for ({mark}{self.types.cpp(ty)} {info.cpp_name} : {iterable.code})", None
+                return f"for ({mark}{'int' if info in self.gen.native else self.types.cpp(ty)} {info.cpp_name} : {iterable.code})", None
         names = self._binding_names(target, elem, fresh)
         if names is not None:
             unused = not any(i in self.gen.read for i, _ in names)
@@ -65,7 +70,37 @@ class ClosureMixin(EmitterBase):
             return f"for ({mark}auto [{', '.join(n for _, n in names)}] : {iterable.code})", None
         item = self.names.fresh("item")
         return (f"for (auto {item} : {iterable.code})",
-                lambda: self.assign_to(target, Ex(item, elem), fresh))
+                lambda: self.assign_to(target, Ex(item, elem, raw=ints, native=ints), fresh))
+
+    def _native_target(self, target: ast.expr) -> bool:
+        return isinstance(target, ast.Name) and target.sym in self.gen.native
+
+    def counting_loop(self, node: ast.For) -> Optional[str]:
+        """`for i in range(a, b)` as C++ counts, when nothing can tell the difference."""
+        if not self._native_target(node.target):
+            return None
+        info: VarInfo = node.target.sym
+        args = node.iter.args
+        by = const_int(args[2]) if len(args) == 3 else 1
+        stop = args[1] if len(args) > 1 else args[0]
+        if not by or not self.is_fresh(info) or info.captured or info.needs_cell or info in self.vars.flags \
+                or abs(by) > 2**20 or any(isinstance(n, ast.Call) for n in ast.walk(stop)) or self.is_generator() or self.gen.program.uses_threads and info.kind == "global":
+            return None
+        names = {getattr(n, "sym", None) for n in ast.walk(stop) if isinstance(n, ast.Name)}
+        for part in node.body:
+            for n in ast.walk(part):
+                if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load) and (n.sym is info or n.sym in names):
+                    return None
+        with self.capture() as buffer:
+            first = self.expr(args[0]) if len(args) > 1 else Ex("0", INT, raw=True)
+            last = self.expr(stop)
+        if buffer.lines or not (first.raw and last.raw) or any(n is info for n in names) \
+                or not self.gen.ranges.may_pass(args, by):
+            return None
+        self.vars.declared.add(info)
+        name = info.cpp_name
+        change = f"++{name}" if by == 1 else f"--{name}" if by == -1 else f"{name} {'+' if by > 0 else '-'}= {abs(by)}"
+        return f"for (int {name} = {first.code}; {name} {'<' if by > 0 else '>'} {last.paren(P_ADD)}; {change})"
 
     def _binding_names(self, target: ast.expr, ty: Type, fresh: Callable[[VarInfo], bool]
                        ) -> Optional[list[tuple[VarInfo, str]]]:
@@ -94,7 +129,10 @@ class ClosureMixin(EmitterBase):
         for info in cells:                  # lambdas created by the loop share the variable
             self.declare(info)
         own = own - set(cells)
-        iterable = first or self.loop_source(gen.iter)
+        ints = self._native_target(gen.target)
+        if first is not None and ints:
+            first = Ex(f"py::ints({first.code})", first.ty)
+        iterable = first or self.loop_source(gen.iter, ints)
         header, prologue = self.loop_header(gen.target, iterable, gen.elem_ty, own.__contains__)
 
         def tests(conditions: list[ast.expr]) -> None:
@@ -242,7 +280,7 @@ class ClosureMixin(EmitterBase):
             child.self_expr = name
             child.cls = None
         for info in variables:
-            ty = self.types.slot(info.var)
+            ty = self.types.variable(info)
             if info.needs_cell:
                 ty = f"py::Cell<{ty}>"
             by_ref = shared and info.assign_count > 1 and not info.needs_cell
@@ -357,7 +395,7 @@ class ClosureMixin(EmitterBase):
         with_default = self.default_suffix(func) if defaults else set()
         for param in func.params:
             info = param.info
-            ty = self.types.slot(info.var)
+            ty = self.types.variable(info)
             name = info.cpp_name
             mark = "" if self.is_used(info) else "[[maybe_unused]] "
             if info.needs_cell:
@@ -499,7 +537,13 @@ class ClosureMixin(EmitterBase):
     def return_type(self, func: FuncInfo) -> str:
         if func.is_generator:
             return f"py::Iter<{self.types.slot(func.yield_var)}>"
-        return self.types.ret(func.ret)
+        return "int" if func in self.gen.ranges.results else self.types.ret(func.ret)
+
+    def _as_result(self, func: FuncInfo, ex: Ex) -> Ex:
+        """What a function returns, as an int if it is one."""
+        if func not in self.gen.ranges.results:
+            return ex
+        return Ex(ex.code if ex.raw else f"py::as_int({ex.code})", INT, ex.prec if ex.raw else P_PRIMARY, raw=True, native=True)
 
 
 __all__ = ["ClosureMixin", "STR"]

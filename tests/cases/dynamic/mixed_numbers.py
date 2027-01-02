@@ -19,7 +19,10 @@ for a in values:
             d -= b
             e *= b
             row += [a + b, a - b, a * b, c, d, e, attempt(lambda: a // b), attempt(lambda: a % b)]
+        if abs(b) < 100 and (type(a) is float or abs(a) < 100) and (a >= 0 or b == int(b)):
+            row.append(attempt(lambda: a ** b))
         print(repr(a), repr(b), row)
+print([abs(v) for v in values], [abs(v - 3) for v in values], abs(values[5] + 1))
 box = {"life": 3, "speed": 1.5, "long name of a key": 2, "ž": 1, "": 4}
 for _ in range(3):
     box["life"] -= 1

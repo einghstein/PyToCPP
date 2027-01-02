@@ -5,6 +5,7 @@ attributes by name...) to the typed C++ method generated from the Python one.
 """
 from __future__ import annotations
 
+import ast
 from dataclasses import dataclass, field
 from typing import Optional, Union
 
@@ -368,6 +369,13 @@ class BridgeMixin(EmitterBase):
         """call_bound(...) for one method."""
         return self.bound_call(func, f"this->{func.cpp_name}", "args")
 
+    def method_meta(self, func: FuncInfo) -> str:
+        """The py::FuncMeta of a method, made only once when it is always the same."""
+        meta = self.func_meta(func)[:-1] + ", .method = true}"
+        if meta.startswith('{.name = "') and all(p.default is None or isinstance(p.default, ast.Constant) for p in func.params):
+            return f"PYRT_META({meta})"
+        return meta
+
     def bound_call(self, func: FuncInfo, name: str, given: str) -> str:
         """Calls ``name``, a method like ``func``, with the arguments in a py::Args."""
         params = [(self.types.slot(p.info.var), p.info.cpp_name) for p in self.meta_order(func)]
@@ -376,7 +384,7 @@ class BridgeMixin(EmitterBase):
         back = "" if self.types.ret(func.ret) == "void" and not func.is_generator else "return "
         ret = "py::Any" if func.is_contextmanager else self.return_type(func)
         signature = f"{ret}({', '.join(t for t, _ in params)})"
-        meta = self.func_meta(func)[:-1] + ", .method = true}"
+        meta = self.method_meta(func)
         call = self.as_value(func, f"{name}({args})")
         return f"py::call_bound<{signature}>({meta}, [&]({head}) {{ {back}{call}; }}, {given})"
 
@@ -558,6 +566,9 @@ class BridgeMixin(EmitterBase):
             if name in methods - attrs:
                 if is_callable(info.var):
                     reads.append((name, self.shown(info)))
+                    if any(not c.is_stub and name in c.methods for c in cls.mro):    # else the method is found first
+                        not_callable.append(f'if (name == "{name}" && !py::is_none({mine(info.cpp_name)})) return '
+                                            f"py::Any({self.shown(info)}).call_args(args);")
                 else:
                     not_callable.append(f'if (name == "{name}") return '
                                         f"py::Any({self.shown(info)}).call_args(args);")
@@ -624,7 +635,11 @@ class BridgeMixin(EmitterBase):
         known = ["__replace__"] * copies + [n for n, _ in reads] + ["__call__"] * ("__call__" in own_methods)      # for callable(x)
         known += [n for n in sorted(own_methods) if n in attrs and n.startswith("__") and n not in known]
         if known or guard:
-            test = " || ".join([*(f'name == "{n}"' for n in known), f"{base}::py_hasattr(name)"])
+            # py::Object would ask py_getattr() and catch its exception, which takes microseconds.
+            hooks = any("__getattr__" in c.methods for c in (cls, *cls.all_subclasses()))      # must be asked
+            rest = ('py::detail::type_has("", name)' if base == "py::Object" and not cls.several_bases and not guard and not hooks
+                    else f"{base}::py_hasattr(name)")
+            test = " || ".join([*(f'name == "{n}"' for n in known), rest])
             out.append(Bridge("bool", "py_hasattr", "std::string_view name", [*guard, f"return {test};"]))
         setter = own_methods.get("__setattr__")
         if setter is not None:

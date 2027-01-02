@@ -179,6 +179,7 @@ class ListObj final : public Object {
   Buffer<T> items;
 
   Str py_type_name() override { return "list"; }
+  bool py_is_array() override { return true; }
   Str py_repr() override;
   bool py_bool() override { return !items.empty(); }
   Int py_len() override { return items.size(); }

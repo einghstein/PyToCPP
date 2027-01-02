@@ -21,6 +21,8 @@ from .writer import (P_ADD, P_AND, P_ASSIGN, P_COND, P_EQ, P_MUL, P_OR, P_PRIMAR
 
 _ELEMENTWISE = {"eq": "equal", "ne": "not_equal", "lt": "less", "le": "less_equal", "gt": "greater", "ge": "greater_equal"}
 _INFIX = {ast.Add: ("+", P_ADD), ast.Sub: ("-", P_ADD), ast.Mult: ("*", P_MUL)}
+NATIVE = {**_INFIX, ast.FloorDiv: ("/", P_MUL), ast.Mod: ("%", P_MUL), ast.BitAnd: ("&", 7), ast.BitXor: ("^", 6),
+          ast.BitOr: ("|", 5), ast.LShift: ("<<", 11), ast.RShift: (">>", 11)}          # of ints, see ranges.py
 _FUNCS = {ast.Div: "truediv", ast.FloorDiv: "floordiv", ast.Mod: "mod", ast.Pow: "pow_",
           ast.MatMult: "matmul", ast.BitAnd: "bit_and", ast.BitOr: "bit_or",
           ast.BitXor: "bit_xor", ast.LShift: "lshift", ast.RShift: "rshift"}
@@ -177,7 +179,8 @@ class ExpressionMixin(EmitterBase):
         name = self.var_name(info)
         if info.needs_cell:
             return Ex(f"*{name}", slot(info.var), P_UNARY)
-        return Ex(name, slot(info.var))
+        native = info in self.gen.native
+        return Ex(name, slot(info.var), raw=native, native=native)
 
     def read_var(self, info: VarInfo) -> Ex:
         flag = self.vars.flags.get(info)
@@ -190,7 +193,7 @@ class ExpressionMixin(EmitterBase):
             error = f"py::throw_error<py::NameError>(\"name '{info.name}' is not defined\")"
         if info in self.walrus:             # bound inside this very statement
             place = self.place(info)
-            return Ex(f"({flag} ? void() : {error}, {place.code})", place.ty)
+            return Ex(f"({flag} ? void() : {error}, {place.code})", place.ty, raw=place.raw, native=place.native)
         self.out.line(f"if (!{flag}) {error};")
         return self.place(info)
 
@@ -325,7 +328,7 @@ class ExpressionMixin(EmitterBase):
             yes = self._as_declared(self.types.convert(yes, ty, explicit and not yes.void), node.body)
             no = self._as_declared(self.types.convert(no, ty, explicit and not no.void), node.orelse)
         return Ex(f"{test.paren(P_OR)} ? {yes.paren(P_COND + 1)} : {no.paren(P_COND)}",
-                  ty, P_COND, raw=raw)
+                  ty, P_COND, raw=raw, native=raw and (yes.native or no.native))
 
     def _as_declared(self, ex: Ex, part: ast.expr) -> Ex:
         """`s.split() if x else [1]`: split() makes a List<Str> even where the program needs a
@@ -349,7 +352,7 @@ class ExpressionMixin(EmitterBase):
         ex = (self.boxed if getattr(node, "dynamic", False) else self.own)(node.operand)
         ty = self.ty(node)
         if isinstance(node.op, ast.USub) and ex.ty in (INT, FLOAT, ANY):
-            return Ex(f"-{ex.paren(P_UNARY + (ex.code[0] == '-'))}", ty, P_UNARY, raw=ex.raw)
+            return Ex(f"-{ex.paren(P_UNARY + (ex.code[0] == '-'))}", ty, P_UNARY, raw=ex.raw, native=ex.native)
         name = {ast.USub: "neg", ast.UAdd: "pos", ast.Invert: "invert"}[type(node.op)]
         if isinstance(ex.ty, Con) or ex.ty is ANY:
             return self.types.convert(Ex(f"py::{name}({ex.code})", ANY), ty)
@@ -366,6 +369,11 @@ class ExpressionMixin(EmitterBase):
         emit = self.boxed if getattr(node, "dynamic", False) else self.own
         left, right = self.operands([(node.left, lambda: emit(node.left)),
                                      (node.right, lambda: emit(node.right))])
+        if getattr(node, "native", False) and left.raw and right.raw:
+            sign, prec = NATIVE[type(node.op)]
+            tight = prec + 1 if prec >= P_ADD else P_UNARY                # g++ asks for `(a + b) & c`
+            return Ex(f"{left.paren(prec if prec >= P_ADD else tight)} {sign} {right.paren(tight)}", INT, prec,
+                      raw=True, native=True)
         return self.binary(node.op, left, right, self.ty(node),
                            is_number(node.right) and self.ty(node.left) is FLOAT)
 
@@ -428,7 +436,8 @@ class ExpressionMixin(EmitterBase):
             return Ex(code, func.ret.type)
         if func.ret.type is NONE:
             return Ex(code, NONE, void=True)
-        return Ex(code, slot(func.ret))
+        native = func in self.gen.ranges.results
+        return Ex(code, slot(func.ret), raw=native, native=native)
 
     def _x_Compare(self, node: ast.Compare, want: Optional[Type]) -> Ex:
         calls = getattr(node, "op_calls", None) or [None] * len(node.ops)
@@ -490,7 +499,7 @@ class ExpressionMixin(EmitterBase):
         self._enum_objects(left, right)
         emit = self.boxed if getattr(node, "dynamic", False) else self.own
         a, b = done or self.operands([(left, lambda: emit(left)), (right, lambda: emit(right))])
-        if a.raw and b.raw:
+        if a.raw and b.raw and not ((a.native or b.native) and a.ty is b.ty is INT):
             a = self.types.convert(a, a.ty, explicit=True)
         if any(isinstance(e.ty, Con) and e.ty.cls.elementwise for e in (a, b)):
             result = next(e.ty for e in (a, b) if isinstance(e.ty, Con) and e.ty.cls.elementwise)

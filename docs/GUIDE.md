@@ -77,10 +77,16 @@ void Player::add(py::Int points) {
 
 | Python | C++ |
 |---|---|
-| `int`, `float`, `bool`, `str` | `py::Int`, `double`, `bool`, `py::Str` |
+| `int`, `float`, `bool`, `str` | `py::Int`, or `int` where it is safe, `double`, `bool`, `py::Str` |
 | `list[int]`, `dict[str, int]` | `py::List<py::Int>`, `py::Dict<py::Str, py::Int>` |
 | an object of your class `Player` | `py::Ref<Player>`, freed automatically |
 | a value of several types | `py::Any` |
+
+Python's ints never overflow and C++'s do, so a plain C++ `int` is used only when PyToCPP can prove that all
+values fit in 32 bits: `x = 10`, the `i` of `for i in range(1000)`, a counter in such a loop. Parameters and
+results of functions are `int` when that holds for every call in the program; methods, and functions that are
+used as values (`map(f, xs)`), keep `py::Int`. So do attributes, the items of lists, and `total += n` when `n`
+can be anything.
 
 Keep working in the Python file. PyToCPP replaces its own earlier output, but refuses to
 overwrite a C++ file you edited unless you pass `--force`.
@@ -135,11 +141,11 @@ Each module offers its commonly used functions, not everything in it.
 | Maths | `math` `random` `statistics` `fractions` `decimal` `colorsys` |
 | Text | `re` `unicodedata` `codecs` `string` `textwrap` `difflib` `json` `csv` `tomllib` `configparser` `html` `html.entities` `html.parser` `xml.etree.ElementTree` `xml.sax.saxutils` (`escape`, `unescape`, `quoteattr`) |
 | Programs | `unittest` `atexit` `argparse` `getopt` `logging` `warnings` `traceback` `subprocess` `shlex` `keyword` |
-| Binary data | `struct` `array` `io` `base64` `binascii` `hashlib` `hmac` `zlib` (only `crc32` and `adler32`) |
+| Binary data | `struct` `array` `io` `base64` `binascii` `hashlib` `hmac` `zlib` `gzip` |
 | Files and system | `os` `os.path` `pathlib` `shutil` `tempfile` `glob` `fnmatch` `stat` `errno` `sys` `platform` |
-| Time | `time` `datetime` `calendar` `sched` `timeit` |
+| Time | `time` `datetime` `zoneinfo` `calendar` `sched` `timeit` |
 | Unique values | `uuid` `secrets` |
-| Network | `socket` (not `ssl`, `select`, `http` or `socketserver`) `urllib.parse` (not `urllib.request`) |
+| Network | `socket` (not `ssl`, `select`, `http` or `socketserver`) `urllib.parse` (not `urllib.request`) `ipaddress` (IPv4) |
 | Async | `asyncio` (tasks, timeouts, locks, queues; nothing that waits for sockets, processes or threads) |
 | Threads | `threading` `concurrent.futures` (`ThreadPoolExecutor`) |
 | Charts | `matplotlib.pyplot` (the parts listed in the [README](../README.md#charts)) |
@@ -151,7 +157,7 @@ The exact list of functions is in `pytocpp/stubs/<module>.pyi`. Many modules, su
 `configparser` and `subprocess`, are Python files in `pytocpp/library/` instead. They are
 translated with your program, so they make compiling slower. Using something that is
 missing gives an error with the line number. A seeded `random` gives the same numbers as
-Python. `datetime` knows `timezone` and UTC offsets, but not `zoneinfo`, `fold` or `time` objects
+Python. `datetime` knows `timezone` and UTC offsets, `zoneinfo` and `fold`, but not `time` objects
 with a time zone. `re` has no `\N{...}`; `csv` has no dialects, `escapechar` or `strict`.
 
 `argparse` prints the same help and errors as Python 3.13. Not there: `Action` classes of
@@ -171,6 +177,10 @@ Missing in the other modules:
 | `decimal` | `logical_...()`, `rotate()`, `shift()`, `next_toward()`, `compare_signal()`, `max_mag()`, `min_mag()`, `pow()` with three numbers |
 | `difflib` | `HtmlDiff` |
 | `fnmatch`, `glob` | `translate()`, patterns in bytes |
+| `zoneinfo` | `dst()`, `from_file()`, the `tzdata` package: the zones are those of the computer |
+| `zlib` | `zdict=`, `copy()`; compressing opens the `zlib` of the computer (`libz.so.1`) when it is first used |
+| `gzip` | `seek()` while writing, `newline="\r\n"`; a fault in a file shows at the first `read()` |
+| `ipaddress` | IPv6 (an address does not fit in 64 bits), an address as a number in a format, comparing interfaces with plain addresses |
 | `pickle` | `__reduce__()`, functions and classes as values, objects of library classes (dates, `Decimal`, built-in exceptions...), `Pickler` and `Unpickler`, integers of more than 64 bits. It writes protocol 4, whatever you ask for, and reads all of them: files go both ways between Python and the C++ program |
 | `secrets` | `SystemRandom` |
 | `shlex` | in the class `shlex()`: `source` and `punctuation_chars` |

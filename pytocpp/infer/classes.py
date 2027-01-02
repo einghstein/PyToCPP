@@ -607,7 +607,7 @@ class ClassBuilder:
             return found[2]
         if found is not None and found[1] == "property":
             return None
-        if found is not None and found[1] == "method":
+        if found is not None and found[1] == "method" and name in cls.methods:
             raise self.fail(f"'{name}' is both a method and an attribute of '{cls.name}'",
                             node, cls, "give the attribute another name")
         for stub in cls.stub_bases():

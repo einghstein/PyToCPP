@@ -383,10 +383,11 @@ class EngineBase:
                             and name not in ("__init__", "__post_init__"):
                         self.make_dynamic(func)
         for cls in list(self.program.classes):
-            if cls in self.program.value_classes and not cls.is_enum:     # kind.create(), with a class in kind
+            value = cls in self.program.value_classes and not cls.is_enum     # kind.create(), with a class in kind
+            if value or cls in self.reach():                                  # thing.create(), with an object in thing
                 for name in sorted(self.program.dynamic_methods | self.program.dynamic_attrs):
                     func = cls.find_method(name)
-                    if func is not None and func.kind == "classmethod":
+                    if func is not None and func.kind == "classmethod" and (value or func.uses_cls and func.cls is not cls):
                         self.cloner.for_class(self, func, cls)
         for cls in self.program.classes:
             if cls not in self.reach():
@@ -500,7 +501,9 @@ class EngineBase:
         for func in self.program.functions:
             for p in func.params:
                 if p.info.var.type is BOTTOM:
-                    if func.cls is not None and func.name.startswith("__") \
+                    if func.cls is not None and func.name == "__format__" and p.kind == "pos":
+                        self.flow(STR, p.info.var)            # f"{x:spec}" gives a str
+                    elif func.cls is not None and func.name.startswith("__") \
                             and func.name.endswith("__") and func.name != "__init__" \
                             and func.name not in ("__call__", "__getitem__", "__setitem__",
                                                   "__contains__", "__delitem__", "__exit__"):

@@ -196,9 +196,10 @@ class StatementMixin(EmitterBase):
             ex = Ex(name, ret)
         else:
             ex = self.value(value, ret)
+        ex = self._as_result(func, ex)
         cleanup = any(f.kind == "cleanup" for f in self.frames)
         if cleanup and not isinstance(value, ast.Constant) and not ex.code.startswith("result"):
-            ex = self.temp(self.types.convert(ex, ret, explicit=ex.raw), "result")
+            ex = self.temp(ex if ex.native else self.types.convert(ex, ret, explicit=ex.raw), "result")
         self._leave(None)
         self.out.line(f"return {ex.code};")
 
@@ -392,9 +393,11 @@ class StatementMixin(EmitterBase):
             self.block(node.orelse)
 
     def _s_For(self, node: ast.For) -> None:
-        iterable = self.loop_source(node.iter)
-        fresh = self.is_fresh
-        header, prologue = self.loop_header(node.target, iterable, node.elem_ty, fresh)
+        prologue = None
+        header = self.counting_loop(node)
+        if header is None:
+            iterable = self.loop_source(node.iter, self._native_target(node.target))
+            header, prologue = self.loop_header(node.target, iterable, node.elem_ty, self.is_fresh)
 
         def emit() -> None:
             self.out.line(header + " {")

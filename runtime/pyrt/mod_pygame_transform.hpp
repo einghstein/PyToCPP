@@ -4,6 +4,10 @@
 
 #include "mod_pygame_surface.hpp"
 
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+
 namespace py::pygame::core {
 struct Pixel3 {
   Uint8 part[3];
@@ -67,7 +71,25 @@ template <class F>
 double read_number(const F& value) {
   double d;
   if (!read_float(value, d)) throw_type_error("must be real number, not " + type_name(value).to_std());
-  return d;
+  return static_cast<double>(static_cast<float>(d));  // pygame takes angles and factors as float
+}
+
+// Do the pixels of two locked pictures share no memory?
+inline bool apart(const SDL_Surface* a, const SDL_Surface* b) { return row(a, a->h) <= row(b, 0) || row(b, b->h) <= row(a, 0); }
+
+// A line with each pixel twice.
+template <class P>
+void double_line(const P* from, P* to, int count) {
+  int x = 0;
+#if defined(__SSE2__)
+  if constexpr (sizeof(P) == 4)
+    for (; x + 4 <= count; x += 4) {
+      const __m128i four = _mm_loadu_si128(reinterpret_cast<const __m128i*>(from + x));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(to + 2 * x), _mm_unpacklo_epi32(four, four));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(to + 2 * x + 4), _mm_unpackhi_epi32(four, four));
+    }
+#endif
+  for (; x < count; ++x) to[2 * x] = to[2 * x + 1] = from[x];
 }
 
 inline void stretch(SDL_Surface* s, SDL_Surface* d) {
@@ -75,34 +97,54 @@ inline void stretch(SDL_Surface* s, SDL_Surface* d) {
   const Pixels lock(s), lock_to(d);
   std::vector<int> from(static_cast<std::size_t>(d->w));
   for (int x = 0; x < d->w; ++x) from[static_cast<std::size_t>(x)] = static_cast<int>(std::int64_t{x} * s->w / d->w);
+  const bool separate = apart(s, d);
   by_size(s, [&]<class P>(P) {
-    for (int y = 0; y < d->h; ++y) {
-      const P* source = row_of<P>(s, static_cast<int>(std::int64_t{y} * s->h / d->h));
+    for (int y = 0, last = -1; y < d->h; ++y) {
+      const int line = static_cast<int>(std::int64_t{y} * s->h / d->h);
+      const P* source = row_of<P>(s, line);
       P* to = row_of<P>(d, y);
-      for (int x = 0; x < d->w; ++x) to[x] = source[from[static_cast<std::size_t>(x)]];
+      if (std::exchange(last, line) == line && separate) {  // the same line again
+        std::memcpy(to, row_of<P>(d, y - 1), static_cast<std::size_t>(d->w) * sizeof(P));
+        continue;
+      }
+      if (separate && d->w == 2 * s->w) double_line(source, to, s->w);
+      else for (int x = 0; x < d->w; ++x) to[x] = source[from[static_cast<std::size_t>(x)]];
     }
   });
 }
 
 // ---- Smooth scaling ----------------------------------------------------------------------
-// Along one direction: `count` elements of n bytes become `made` elements.
+// Along one direction: `count` elements of n bytes become `made` elements; n is a multiple of 4.
 inline void shrink(const Uint8* s, std::ptrdiff_t step, int count, Uint8* d, std::ptrdiff_t d_step, int made, std::size_t n) {
+  using Four [[gnu::vector_size(16)]] = std::uint32_t;
+  using Bytes4 [[gnu::vector_size(4)]] = Uint8;
+  const auto load = [](const Uint8* from) {
+    Bytes4 v;
+    std::memcpy(&v, from, 4);
+    return __builtin_convertvector(v, Four);
+  };
   constexpr int one = 0x4000;
   const int space = static_cast<int>(std::int64_t{one} * count / made);
   const std::uint32_t share = 0x40000000u / static_cast<std::uint32_t>(space);
-  std::vector<std::uint32_t> sum(n);
+  Four single{};
+  std::vector<Four> many(n > 4 ? n / 4 : 0);
+  Four* const sum = n > 4 ? many.data() : &single;
   int left = space, done = 0;
   for (int i = 0; i < count && done < made; ++i, s += step) {
     if (left > one) {
-      for (std::size_t k = 0; k < n; ++k) sum[k] += s[k];
+      for (std::size_t k = 0; k < n; k += 4) sum[k / 4] += load(s + k);
       left -= one;
       continue;
     }
     const std::uint32_t now = static_cast<std::uint32_t>(left), rest = static_cast<std::uint32_t>(one - left);
-    for (std::size_t k = 0; k < n; ++k) {
-      const std::uint32_t v = s[k] * 4u;
-      d[k] = static_cast<Uint8>(std::min(((sum[k] + (v * now >> 16)) * share) >> 16, 255u));
-      sum[k] = v * rest >> 16;
+    for (std::size_t k = 0; k < n; k += 4) {
+      const Four v = load(s + k) * 4u;
+      Four out = ((sum[k / 4] + (v * now >> 16)) * share) >> 16;
+      const Four high = reinterpret_cast<Four>(out > 255u);
+      out = (out & ~high) | (high & 255u);
+      const Bytes4 bytes = __builtin_convertvector(out, Bytes4);
+      std::memcpy(d + k, &bytes, 4);
+      sum[k / 4] = v * rest >> 16;
     }
     left = space - static_cast<int>(rest), d += d_step, ++done;
   }
@@ -120,22 +162,63 @@ inline std::vector<Mix> mixes(std::ptrdiff_t step, int count, int made) {
   return out;
 }
 inline void expand(const Uint8* s, const std::vector<Mix>& how, Uint8* d, std::ptrdiff_t d_step, std::size_t n) {
+  using Half [[gnu::vector_size(16)]] = Uint16;  // two parts of a pixel at once: 255 * 256 fits into 16 bits
+  const auto mix = [](auto a, auto b, auto first, auto second) { return a * first + b * second; };
   for (const Mix& m : how) {
     const Uint8 *a = s + m.a, *b = s + m.b;
-    const int first = 256 - m.second;
-    for (std::size_t k = 0; k < n; ++k) d[k] = static_cast<Uint8>((a[k] * first + b[k] * m.second) >> 8);
+    const Uint32 second = static_cast<Uint32>(m.second), first = 256 - second;
+    std::size_t k = 0;
+    for (; k + 16 <= n; k += 16) {
+      Half x, y;
+      std::memcpy(&x, a + k, 16), std::memcpy(&y, b + k, 16);
+      const auto f = static_cast<Uint16>(first), g = static_cast<Uint16>(second);
+      const Half even = mix(x & 255, y & 255, f, g) >> 8, odd = mix(x >> 8, y >> 8, f, g) & 0xff00;
+      const Half out = even | odd;
+      std::memcpy(d + k, &out, 16);
+    }
+    for (; k < n; k += 4) {
+      constexpr Uint32 pair = 0xff00ff;
+      Uint32 x, y;
+      std::memcpy(&x, a + k, 4), std::memcpy(&y, b + k, 4);
+      const Uint32 out = (mix(x & pair, y & pair, first, second) >> 8 & pair) | (mix(x >> 8 & pair, y >> 8 & pair, first, second) & ~pair);
+      std::memcpy(d + k, &out, 4);
+    }
     d += d_step;
+  }
+}
+inline void smooth_lines(const Uint8* s, std::ptrdiff_t pitch, int count, Uint8* d, std::ptrdiff_t d_pitch, int made, std::size_t n) {
+  if (made < count) shrink(s, pitch, count, d, d_pitch, made, n);
+  else if (made > count) expand(s, mixes(pitch, count, made), d, d_pitch, n);
+  else for (int y = 0; y < made; ++y) std::memcpy(d + y * d_pitch, s + y * pitch, n);
+}
+inline void smooth_columns(const Uint8* s, std::ptrdiff_t pitch, int count, Uint8* d, std::ptrdiff_t d_pitch, int made, int lines) {
+  const std::vector<Mix> how = made > count ? mixes(4, count, made) : std::vector<Mix>();
+  for (int y = 0; y < lines; ++y, s += pitch, d += d_pitch) {
+    if (how.empty()) shrink(s, 4, count, d, 4, made, 4);
+    else expand(s, how, d, 4, 4);
   }
 }
 inline void smooth_stretch(SDL_Surface* s, SDL_Surface* d) {
   if (s->format->BytesPerPixel < 3 || d->format->BytesPerPixel < 3) throw_error<ValueError>("Only 24-bit or 32-bit surfaces can be smoothly scaled");
   if (!s->w || !s->h || !d->w || !d->h) return;
   const Pixels lock(s), lock_to(d);
+  // Two pictures with 4 bytes for a pixel: pygame takes the bytes as they are, whatever they mean.
+  const bool same = s->format->BytesPerPixel == 4 && d->format->BytesPerPixel == 4;
+  if (same && apart(s, d)) {
+    const std::size_t wide = static_cast<std::size_t>(d->w) * 4;
+    if (s->w == d->w) return smooth_lines(row(s, 0), s->pitch, s->h, row(d, 0), d->pitch, d->h, wide);
+    if (s->h == d->h) return smooth_columns(row(s, 0), s->pitch, s->w, row(d, 0), d->pitch, d->w, s->h);
+    std::vector<Uint8> middle(wide * static_cast<std::size_t>(s->h));
+    const auto line = static_cast<std::ptrdiff_t>(wide);
+    smooth_columns(row(s, 0), s->pitch, s->w, middle.data(), line, d->w, s->h);
+    return smooth_lines(middle.data(), line, s->h, row(d, 0), d->pitch, d->h, wide);
+  }
   const auto bytes = [](int w, int h) { return static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4; };
   // R, G, B, A in this order
   std::vector<Uint8> now(bytes(s->w, s->h));
   const bool quick = WholeBytes::of(s->format), quick_to = WholeBytes::of(d->format);
-  for (int y = 0, k = 0; y < s->h; ++y)
+  if (same) for (int y = 0; y < s->h; ++y) std::memcpy(now.data() + bytes(s->w, y), row(s, y), bytes(s->w, 1));
+  else for (int y = 0, k = 0; y < s->h; ++y)
     for (int x = 0; x < s->w; ++x, k += 4) {
       const SDL_Color c = quick ? WholeBytes{s->format}.read(row_of<Uint32>(s, y)[x]) : color_at(s, x, y);
       std::memcpy(now.data() + k, &c, 4);
@@ -143,21 +226,17 @@ inline void smooth_stretch(SDL_Surface* s, SDL_Surface* d) {
   const std::ptrdiff_t old_line = std::ptrdiff_t{s->w} * 4, line = std::ptrdiff_t{d->w} * 4;
   if (s->w != d->w) {
     std::vector<Uint8> next(bytes(d->w, s->h));
-    const std::vector<Mix> how = d->w > s->w ? mixes(4, s->w, d->w) : std::vector<Mix>();
-    for (int y = 0; y < s->h; ++y) {
-      const Uint8* from = now.data() + y * old_line;
-      Uint8* to = next.data() + y * line;
-      if (how.empty()) shrink(from, 4, s->w, to, 4, d->w, 4);
-      else expand(from, how, to, 4, 4);
-    }
+    smooth_columns(now.data(), old_line, s->w, next.data(), line, d->w, s->h);
     now.swap(next);
   }
   if (s->h != d->h) {
     std::vector<Uint8> next(bytes(d->w, d->h));
-    const auto n = static_cast<std::size_t>(line);
-    if (d->h < s->h) shrink(now.data(), line, s->h, next.data(), line, d->h, n);
-    else expand(now.data(), mixes(line, s->h, d->h), next.data(), line, n);
+    smooth_lines(now.data(), line, s->h, next.data(), line, d->h, static_cast<std::size_t>(line));
     now.swap(next);
+  }
+  if (same) {
+    for (int y = 0; y < d->h; ++y) std::memcpy(row(d, y), now.data() + bytes(d->w, y), bytes(d->w, 1));
+    return;
   }
   for (int y = 0, k = 0; y < d->h; ++y)
     for (int x = 0; x < d->w; ++x, k += 4) {
@@ -173,14 +252,33 @@ inline SDL_Surface* quarter_turns(SDL_Surface* s, int turns) {  // against the c
   SDL_Surface* d = turns % 2 ? made_like(s, s->h, s->w) : made_like(s, s->w, s->h);
   const Pixels lock(s), lock_to(d);
   by_size(s, [&]<class P>(P) {
-    for (int y = 0; y < d->h; ++y) {
-      P* to = row_of<P>(d, y);
-      for (int x = 0; x < d->w; ++x)
-        to[x] = turns == 0 ? row_of<P>(s, y)[x] : turns == 1 ? row_of<P>(s, x)[s->w - 1 - y]
-                : turns == 2 ? row_of<P>(s, s->h - 1 - y)[s->w - 1 - x] : row_of<P>(s, s->h - 1 - x)[y];
+    if (turns % 2 == 0) {
+      for (int y = 0; y < d->h; ++y) {
+        const P* from = row_of<P>(s, turns == 0 ? y : s->h - 1 - y);
+        if (turns == 0) std::copy(from, from + s->w, row_of<P>(d, y));
+        else std::reverse_copy(from, from + s->w, row_of<P>(d, y));
+      }
+      return;
     }
+    constexpr int block = 32;  // the lines of a block stay in the cache
+    const std::ptrdiff_t down = turns == 1 ? s->pitch : -std::ptrdiff_t{s->pitch};
+    for (int left = 0; left < d->w; left += block)
+      for (int y = 0; y < d->h; ++y) {
+        P* to = row_of<P>(d, y);
+        const int right = std::min(left + block, d->w);
+        const Uint8* from = reinterpret_cast<const Uint8*>(turns == 1 ? row_of<P>(s, left) + (s->w - 1 - y) : row_of<P>(s, s->h - 1 - left) + y);
+        for (int x = left; x < right; ++x, from += down) to[x] = *reinterpret_cast<const P*>(from);
+      }
   });
   return d;
+}
+// Keeps the numbers x from `first` to `last` with 0 <= at + step * x <= most.
+inline void keep_inside(std::int64_t at, std::int64_t step, std::int64_t most, std::int64_t& first, std::int64_t& last) {
+  if (step < 0) at = most - at, step = -step;
+  if (most < at || (step == 0 && at < 0)) return void(last = first - 1);
+  if (step == 0) return;
+  if (at < 0) first = std::max(first, (-at + step - 1) / step);
+  last = std::min(last, (most - at) / step);
 }
 inline SDL_Surface* turned(SDL_Surface* s, double angle) {
   if (!s->w || !s->h) return made_like(s, s->w, s->h);
@@ -205,8 +303,16 @@ inline SDL_Surface* turned(SDL_Surface* s, double angle) {
       const Wide up = h / 2 - y;
       Wide at_x = start_x + step_y * up, at_y = start_y - step_x * up;
       P* to = row_of<P>(d, y);
-      for (int x = 0; x < w; ++x, at_x += step_x, at_y += step_y)
-        to[x] = at_x < 0 || at_y < 0 || at_x > end_x || at_y > end_y ? empty : row_of<P>(s, static_cast<int>(at_y >> 16))[at_x >> 16];
+      Wide first = 0, last = w - 1;
+      keep_inside(at_x, step_x, end_x, first, last), keep_inside(at_y, step_y, end_y, first, last);
+      if (first > last) {
+        std::fill_n(to, w, empty);
+        continue;
+      }
+      std::fill_n(to, first, empty);
+      at_x += step_x * first, at_y += step_y * first;
+      for (Wide x = first; x <= last; ++x, at_x += step_x, at_y += step_y) to[x] = row_of<P>(s, static_cast<int>(at_y >> 16))[at_x >> 16];
+      std::fill_n(to + last + 1, w - 1 - last, empty);
     }
   });
   return d;
@@ -214,6 +320,18 @@ inline SDL_Surface* turned(SDL_Surface* s, double angle) {
 
 // Between the four neighbours of a point; ex and ey are the 16 bits after the point.
 inline Uint32 between(Uint32 a, Uint32 b, Uint32 c, Uint32 d, int ex, int ey) {
+#if defined(__SSE2__)
+  // All parts at once.  _mm_mulhi_epi16 takes ex for ex - 65536 from 32768 on, hence the second addend.
+  const auto toward = [](__m128i from, __m128i to, int e) {
+    const __m128i way = _mm_sub_epi16(to, from), by = _mm_set1_epi16(static_cast<short>(e));
+    return _mm_and_si128(_mm_add_epi16(_mm_add_epi16(_mm_mulhi_epi16(way, by), _mm_and_si128(way, _mm_srai_epi16(by, 15))), from), _mm_set1_epi16(255));
+  };
+  const auto two = [](Uint32 high, Uint32 low) {
+    return _mm_unpacklo_epi8(_mm_unpacklo_epi32(_mm_cvtsi32_si128(static_cast<int>(high)), _mm_cvtsi32_si128(static_cast<int>(low))), _mm_setzero_si128());
+  };
+  const __m128i lines = toward(two(a, c), two(b, d), ex);
+  return static_cast<Uint32>(_mm_cvtsi128_si32(_mm_packus_epi16(toward(lines, _mm_srli_si128(lines, 8), ey), _mm_setzero_si128())));
+#else
   Uint32 out = 0;
   for (int k = 0; k < 32; k += 8) {
     const auto part = [k](Uint32 v) { return static_cast<int>(v >> k & 255); };
@@ -221,6 +339,7 @@ inline Uint32 between(Uint32 a, Uint32 b, Uint32 c, Uint32 d, int ex, int ey) {
     out |= static_cast<Uint32>(((((below - above) * ey) >> 16) + above) & 255) << k;
   }
   return out;
+#endif
 }
 inline void turn_and_zoom(const SDL_Surface* s, SDL_Surface* d, double sin_z, double cos_z) {
   using Wide = std::int64_t;

@@ -112,6 +112,14 @@ inline void append_number(std::string& out, const FormatSpec& f, std::string_vie
       reversed += i > 0 ? digits[--i] : '0';
     }
     body.assign(reversed.rbegin(), reversed.rend());
+  } else if (f.fill.size() == 1) {  // all of it has one byte for a character
+    const std::int64_t room = std::max<std::int64_t>(f.width - static_cast<std::int64_t>(prefix.size() + digits.size() + rest.size()), 0);
+    const std::int64_t left = f.align == '<' || f.align == '=' ? 0 : f.align == '^' ? room / 2 : room;
+    out.append(static_cast<std::size_t>(left), f.fill[0]).append(prefix);
+    if (f.align == '=') out.append(static_cast<std::size_t>(room), f.fill[0]);
+    out.append(digits).append(rest);
+    if (f.align != '=') out.append(static_cast<std::size_t>(room - left), f.fill[0]);
+    return;
   } else {
     body = digits;
   }
@@ -134,12 +142,23 @@ inline std::string float_digits(double d, char type, int precision, bool alterna
     if (precision < 0) precision = 6;
     if (type == '%') d *= 100;
     d = std::fabs(d);
-    std::string buffer(static_cast<std::size_t>(precision) + 340, '\0');
+    char small[400];
+    std::string large;
+    const std::size_t size = static_cast<std::size_t>(precision) + 340;
+    if (size > sizeof small) large.resize(size);
+    char* const buffer = size > sizeof small ? large.data() : small;
     const auto print = [&](const char* format, int p) {
-      const int n = std::snprintf(buffer.data(), buffer.size(), format, p, d);
-      return std::string(buffer.data(), static_cast<std::size_t>(n));
+      const int n = std::snprintf(buffer, size, format, p, d);
+      return std::string(buffer, static_cast<std::size_t>(n));
     };
-    if (type == '%' || lower == 'f') {
+    if (std::uint64_t whole; (type == '%' || lower == 'f') && !alternate && scaled_exactly(d, precision, whole)) {
+      char* const end = small + 32;
+      char* at = end;
+      for (int i = 0; i < precision; ++i, whole /= 10) *--at = static_cast<char>('0' + whole % 10);
+      if (precision) *--at = '.';
+      do *--at = static_cast<char>('0' + whole % 10); while (whole /= 10);
+      s.assign(at, end);
+    } else if (type == '%' || lower == 'f') {
       s = print(alternate ? "%#.*f" : "%.*f", precision);
     } else if (lower == 'e') {
       s = print(alternate ? "%#.*e" : "%.*e", precision);
@@ -412,10 +431,14 @@ inline void format_fields(std::string& out, std::string_view s, FormatFields& fi
 
 inline Str fmt_args(std::string_view format, const FmtArg* args, std::size_t count) {
   detail::FormatFields fields{args, count};
-  std::string out;
+  thread_local std::string kept;  // its memory serves the next text; a __format__ in between finds it empty
+  std::string out = std::move(kept);
+  out.clear();
   out.reserve(format.size() + 16 * count);
   detail::format_fields(out, format, fields, 0);
-  return out;
+  Str made(std::string_view{out});
+  if (out.capacity() <= 4096) kept = std::move(out);
+  return made;
 }
 
 // ---- str.format ----------------------------------------------------------------

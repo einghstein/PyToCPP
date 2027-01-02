@@ -13,7 +13,7 @@ from .analysis import target_names
 from .base import EmitterBase
 from .cpptypes import needs_init, slot
 from .effects import Effects
-from .exprs import is_number
+from .exprs import NATIVE, is_number
 from .writer import P_PRIMARY, Ex
 
 Fresh = Callable[[VarInfo], bool]
@@ -39,7 +39,7 @@ class AssignMixin(EmitterBase):
     def declare(self, info: VarInfo, init: Optional[Ex] = None) -> None:
         """A local variable, with its first value when there is one."""
         self.vars.declared.add(info)
-        ty = self.types.slot(info.var)
+        ty = self.types.variable(info)
         name = info.cpp_name
         flag = self.vars.flags.get(info)
         if flag is not None:
@@ -51,12 +51,17 @@ class AssignMixin(EmitterBase):
         unused = slot(info.var) in (BOOL, FLOAT) and info not in self.gen.read
         mark = "[[maybe_unused]] " if unused else ""
         if init is None:
-            self.out.line(f"{mark}{ty} {name}{needs_init(slot(info.var))};")
+            self.out.line(f"{mark}{ty} {name}{' = 0' if ty == 'int' else needs_init(slot(info.var))};")
             return
-        code = self.types.convert(init, info.var).code
+        code = self._stored(init, self.place(info))
         if not init.raw and self._shows_type(code, ty):
             ty = "auto"
         self.out.line(f"{mark}{ty} {name} = {code};")
+
+    def _stored(self, ex: Ex, place: Ex) -> str:
+        """The code of a value for a variable."""
+        code = self.types.convert(ex, place.ty).code
+        return f"py::as_int({code})" if place.native and not ex.raw else code
 
     @staticmethod
     def _shows_type(code: str, ty: str) -> bool:
@@ -80,7 +85,7 @@ class AssignMixin(EmitterBase):
             self.declare(info, ex)
         else:
             place = self.place(info)
-            self.out.line(f"{place.code} = {self.types.convert(ex, place.ty).code};")
+            self.out.line(f"{place.code} = {self._stored(ex, place)};")
         flag = self.vars.flags.get(info)
         if flag is not None:
             self.out.line(f"{flag} = true;")
@@ -337,11 +342,12 @@ class AssignMixin(EmitterBase):
         if not isinstance(value, ast.Constant):
             first = targets[0]
             simple = (isinstance(first, ast.Name) and not first.sym.needs_cell
-                      and self.types.same(slot(first.sym.var), ex.ty) and not ex.void)
+                      and self.types.same(slot(first.sym.var), ex.ty) and not ex.void
+                      and (first.sym in self.gen.native) is ex.native)
             if simple:
                 self.assign_to(first, ex, source=value)
                 ex, targets = Ex(first.sym.cpp_name if first.sym.kind != "global"
-                                 else self.place(first.sym).code, ex.ty), targets[1:]
+                                 else self.place(first.sym).code, ex.ty, raw=ex.native, native=ex.native), targets[1:]
             else:
                 ex = self.temp(ex, "value")
         for target in targets:
@@ -369,7 +375,7 @@ class AssignMixin(EmitterBase):
         done: dict[int, Ex] = {}
         for i in sorted(late):
             ex = self._for_target(values[i], targets[i])
-            done[i] = ex if ex.raw else self.temp(ex)
+            done[i] = ex if ex.raw and not ex.native else self.temp(ex)
         for i, (target, value) in enumerate(zip(targets, values)):
             ex = done.get(i) or self._for_target(value, target)
             self.assign_to(target, ex, source=None if i in done else value)
@@ -403,7 +409,7 @@ class AssignMixin(EmitterBase):
                       slot(base.args[0]))
 
         a, b = place(targets[0]), place(targets[1])
-        if not self.types.same(a.ty, b.ty):
+        if not self.types.same(a.ty, b.ty) or a.native is not b.native:
             return False
         self.out.line(f"std::swap({a.code}, {b.code});")
         return True
@@ -554,15 +560,19 @@ class AssignMixin(EmitterBase):
         return ""
 
     def _augment(self, node: ast.AugAssign, place: Ex, target: ast.expr, call) -> None:
+        if getattr(node, "native", False):
+            sign = NATIVE[type(node.op)][0]
+            self.out.line(f"{place.code} {sign}= {self.expr(node.value).code};")
+            return
         value_ty = self.ty(node.value)
         sign = "" if call is not None else self._in_place_sign(node.op, place.ty, value_ty)
         of = self.gen.effects.of
         reads_early = of(target).conflicts(of(node.value))
-        if sign and not reads_early:
+        if sign and not reads_early and not place.native:
             self._change(node, place, sign)
             return
         combined = self._updated(node, place, target, call)
-        self.out.line(f"{place.code} = {self.types.convert(combined, place.ty).code};")
+        self.out.line(f"{place.code} = {self._stored(combined, place)};")
 
     def _combined(self, node: ast.AugAssign, old: Ex, target: ast.expr, call) -> Ex:
         """The value of ``old OP value``."""

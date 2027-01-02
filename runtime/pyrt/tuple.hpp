@@ -173,6 +173,7 @@ class VTupleObj final : public Object {
   Buffer<T> items;  // never changed once shared
 
   Str py_type_name() override { return "tuple"; }
+  bool py_is_array() override { return true; }
   Str py_repr() override;
   bool py_bool() override { return !items.empty(); }
   Int py_len() override { return items.size(); }

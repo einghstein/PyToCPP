@@ -124,10 +124,69 @@ inline const std::string& own_font() {
   return *found;
 }
 inline std::string read_text(const Any& text) {
+  if (text.is_str() && text.as_str().isascii()) return text.as_str().to_std();
   if (text.is_str()) return std::string(cast<Bytes>(text.call_method("encode")).view());
   if (const auto* b = as<BytesObj>(text)) return std::string(b->view());
   throw_type_error("text must be a unicode or bytes");
 }
+// Pictures of the last texts, as games write the same ones in every frame.  Only copies leave it.
+class KeptTexts {
+ public:
+  struct Key {
+    std::string text;
+    Uint32 color;
+    int style;
+    bool operator==(const Key&) const = default;
+  };
+  KeptTexts() = default;
+  KeptTexts(const KeptTexts&) = delete;
+  KeptTexts& operator=(const KeptTexts&) = delete;
+  ~KeptTexts() { clear(); }
+  void clear() {
+    for (const Kept& one : all_) SDL_FreeSurface(one.picture);
+    all_.clear();
+  }
+  SDL_Surface* find(const Key& key) {  // a new picture, or null
+    for (Kept& one : all_)
+      if (one.key == key) return one.used = ++now_, copy(one.picture);
+    return nullptr;
+  }
+  void keep(Key key, SDL_Surface* made) {
+    if (made->format->BytesPerPixel != 4 || static_cast<std::int64_t>(made->w) * made->h > 50000) return;
+    SDL_Surface* picture = copy(made);
+    if (!picture) return;
+    if (all_.size() < 32) {
+      all_.push_back({std::move(key), picture, ++now_});
+      return;
+    }
+    Kept& oldest = *std::ranges::min_element(all_, {}, &Kept::used);
+    SDL_FreeSurface(oldest.picture);
+    oldest = {std::move(key), picture, ++now_};
+  }
+
+ private:
+  struct Kept {
+    Key key;
+    SDL_Surface* picture;
+    std::uint64_t used;
+  };
+  std::vector<Kept> all_;
+  std::uint64_t now_ = 0;
+
+  static SDL_Surface* copy(const SDL_Surface* of) {  // made like SDL_ttf makes it, with the same pitch
+    const std::size_t size = static_cast<std::size_t>(of->pitch) * static_cast<std::size_t>(of->h);
+    void* pixels = SDL_SIMDAlloc(size + 16);
+    if (!pixels) return nullptr;
+    SDL_Surface* made = SDL_CreateRGBSurfaceWithFormatFrom(pixels, of->w, of->h, 32, of->pitch, of->format->format);
+    if (!made) return SDL_SIMDFree(pixels), nullptr;
+    made->flags = (made->flags & ~static_cast<Uint32>(SDL_PREALLOC)) | SDL_SIMD_ALIGNED;
+    std::memcpy(pixels, of->pixels, size);
+    SDL_BlendMode mode = SDL_BLENDMODE_NONE;
+    SDL_GetSurfaceBlendMode(const_cast<SDL_Surface*>(of), &mode);
+    SDL_SetSurfaceBlendMode(made, mode);
+    return made;
+  }
+};
 }  // namespace core
 
 class Font final : public core::Base {
@@ -160,6 +219,7 @@ class Font final : public core::Base {
   void close() {
     if (!font_) return;
     TTF_CloseFont(font_), font_ = nullptr;
+    kept_.clear();
     std::erase(core::open_fonts(), this);
   }
 
@@ -178,7 +238,12 @@ class Font final : public core::Base {
       SDL_SetSurfaceBlendMode(made, SDL_BLENDMODE_NONE);
       return Surface::of(made);
     }
-    const bool smooth = bool_(antialias);
+    const bool smooth = bool_(antialias), usual = smooth && behind.is_none();
+    core::KeptTexts::Key key;
+    if (usual) {
+      key = {line, Uint32(ink.r) << 16 | Uint32(ink.g) << 8 | ink.b, TTF_GetFontStyle(f)};
+      if (SDL_Surface* known = kept_.find(key)) return Surface::of(known);
+    }
     SDL_Surface* made = !smooth ? TTF_RenderUTF8_Solid(f, line.c_str(), ink)
                         : behind.is_none() ? TTF_RenderUTF8_Blended(f, line.c_str(), ink) : TTF_RenderUTF8_Shaded(f, line.c_str(), ink, ground);
     if (!made) core::fail(TTF_GetError());
@@ -187,6 +252,7 @@ class Font final : public core::Base {
       SDL_SetPaletteColors(made->format->palette, &ground, 0, 1);
     }
     if (!made->format->Amask) SDL_SetSurfaceBlendMode(made, SDL_BLENDMODE_NONE);
+    if (usual) kept_.keep(std::move(key), made);
     return Surface::of(made);
   }
   template <class T>
@@ -215,6 +281,7 @@ class Font final : public core::Base {
   Int get_descent() { return Int(TTF_FontDescent(get())); }
   void set_script(const Str& code) {
     if (len(code) != 4) throw_error<ValueError>("script code must be exactly 4 characters");
+    kept_.clear();
     if (TTF_SetFontScriptName(get(), code.to_std().c_str()) != 0) core::fail(TTF_GetError());
   }
 
@@ -262,6 +329,7 @@ class Font final : public core::Base {
 
  private:
   TTF_Font* font_ = nullptr;
+  core::KeptTexts kept_;
   std::string data_;  // of a font from a file object: SDL_ttf goes on reading it
 
   TTF_Font* get() const {

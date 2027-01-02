@@ -568,42 +568,43 @@ inline bool Any::exit(const Any& type, const Any& value, const Any& tb) const {
 }
 
 // ---- Arguments of dynamic calls ----------------------------------------------------------------
+inline void BoundArgs::put(std::size_t i, const Any& value) {
+  if (i < kFew) few_[i] = value, few_set_[i] = true;
+  else many_[i - kFew] = {value, true};
+}
 inline BoundArgs::BoundArgs(std::string_view function, const Args& args, std::initializer_list<const char*> names,
-                            std::size_t required)
-    : values_(names.size()), set_(names.size()) {
-  const std::string name(function);
+                            std::size_t required) {
+  if (names.size() > kFew) many_.resize(names.size() - kFew);
   const std::size_t given = args.pos.size() + args.kw.size();
   if (args.pos.size() > names.size() || given > names.size()) {
-    if (names.size() == 0) throw_type_error(name + "() takes no arguments (" + std::to_string(given) + " given)");
-    throw_type_error(name + "() takes at most " + std::to_string(names.size()) + " argument" +
+    if (names.size() == 0) throw_type_error(std::string(function) + "() takes no arguments (" + std::to_string(given) + " given)");
+    throw_type_error(std::string(function) + "() takes at most " + std::to_string(names.size()) + " argument" +
                      (names.size() == 1 ? "" : "s") + " (" + std::to_string(given) + " given)");
   }
   for (std::size_t i = 0; i < args.pos.size(); ++i) {
-    values_[i] = args.pos[i];
-    set_[i] = true;
+    put(i, args.pos[i]);
   }
   for (const auto& [key, value] : args.kw) {
     std::size_t i = 0;
     while (i < names.size() && key.view() != names.begin()[i]) ++i;
-    if (i == names.size()) throw_type_error(name + "() got an unexpected keyword argument '" + key.to_std() + "'");
-    if (set_[i]) throw_type_error("argument for " + name + "() given by name ('" + key.to_std() + "') and position (" + std::to_string(i + 1) + ")");
-    values_[i] = value;
-    set_[i] = true;
+    if (i == names.size()) throw_type_error(std::string(function) + "() got an unexpected keyword argument '" + key.to_std() + "'");
+    if (has(i)) throw_type_error("argument for " + std::string(function) + "() given by name ('" + key.to_std() + "') and position (" + std::to_string(i + 1) + ")");
+    put(i, value);
   }
   for (std::size_t i = 0; i < required; ++i)
-    if (!set_[i]) {
-      if (names.size() == 1) throw_type_error(name + "() takes exactly one argument (0 given)");
-      throw_type_error(name + " expected at least " + std::to_string(required) + " argument" + (required == 1 ? "" : "s") +
+    if (!has(i)) {
+      if (names.size() == 1) throw_type_error(std::string(function) + "() takes exactly one argument (0 given)");
+      throw_type_error(std::string(function) + " expected at least " + std::to_string(required) + " argument" + (required == 1 ? "" : "s") +
                        ", got " + std::to_string(args.pos.size()));
     }
 }
 template <class T>
 T BoundArgs::get(std::size_t i) const {
-  return cast<T>(values_[i]);
+  return cast<T>((*this)[i]);
 }
 template <class T>
 T BoundArgs::get(std::size_t i, T fallback) const {
-  return set_[i] ? cast<T>(values_[i]) : fallback;
+  return has(i) ? cast<T>((*this)[i]) : fallback;
 }
 
 // ---- slice(a, b, c) ---------------------------------------------------------------------------------

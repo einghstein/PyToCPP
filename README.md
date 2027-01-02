@@ -144,12 +144,12 @@ bytecode, a virtual machine, a formatter, a profiler and a prompt, with nine pro
   tasks, `gather`, `TaskGroup`, timeouts, locks and queues, in the same order as Python
 - **Library:** `argparse array asyncio atexit base64 binascii bisect calendar codecs collections colorsys configparser
   contextlib copy copyreg csv datetime decimal difflib enum errno fnmatch fractions functools getopt glob
-  graphlib hashlib heapq hmac html io itertools json keyword logging math operator os pathlib
+  graphlib gzip hashlib heapq hmac html io ipaddress itertools json keyword logging math operator os pathlib
   pickle platform pprint queue random re sched secrets shlex shutil socket stat statistics string struct
-  subprocess sys tempfile textwrap threading time timeit tomllib traceback unittest uuid weakref`,
+  subprocess sys tempfile textwrap threading time timeit tomllib traceback unittest uuid weakref zlib
+  zoneinfo`,
   `concurrent.futures`, `urllib.parse` and `xml.etree.ElementTree`, each with its commonly used
-  functions, and `types.SimpleNamespace`, `xml.sax.saxutils.escape`, `zlib.crc32` and
-  `zlib.adler32`. Seeded `random` gives the same numbers as Python, and `decimal` the same digits.
+  functions, `types.SimpleNamespace` and `xml.sax.saxutils.escape`. Seeded `random` gives the same numbers as Python, and `decimal` the same digits.
   The [guide](docs/GUIDE.md#supported-modules) says what is missing in each
 - `unicodedata`, `warnings` (messages without file and line) and the `punycode` encoding
 - **pygame:** what simple 2D games use, nearly always with the same pixels as pygame; see [Games](#games)

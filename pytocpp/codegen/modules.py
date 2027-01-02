@@ -118,7 +118,7 @@ class ModuleWriter:
         for info in self.module.globals.values():
             if self.gen.is_local_global(info) or getattr(info, "skip", False):
                 continue
-            ty = emitter.types.slot(info.var)
+            ty = emitter.types.variable(info)
             literal = self.constant_value(info)
             if literal is not None:
                 value = emitter.types.convert(literal, info.var)
@@ -129,7 +129,7 @@ class ModuleWriter:
                 out.line(f"{mark}const {ty} {info.cpp_name} = {value.code};"
                          + (f"  {comment}" if comment else ""))
             else:
-                out.line(f"{mark}{ty} {info.cpp_name}{needs_init(slot(info.var))};")
+                out.line(f"{mark}{ty} {info.cpp_name}{' = 0' if info in self.gen.native else needs_init(slot(info.var))};")
         for func in self.functions:
             for param in func.params:
                 if param.static_default:

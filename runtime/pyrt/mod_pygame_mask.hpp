@@ -129,7 +129,9 @@ class Mask final : public core::Base {
     static constexpr int kX[] = {0, 1, 1, 1, 0, -1, -1, -1}, kY[] = {-1, -1, 0, 1, 1, 1, 0, -1};
     auto out = List<Tuple<Int, Int>>::make();
     const int step = core::narrow(every);
-    const auto solid = [this](int x, int y) { return x >= 0 && y >= 0 && x < w && y < h && at(x, y); };
+    const auto solid = [this](int x, int y) {
+      return static_cast<unsigned>(x) < static_cast<unsigned>(w) && static_cast<unsigned>(y) < static_cast<unsigned>(h) && at(x, y);
+    };
     core::Cell first{-1, -1};
     for (int y = 0; y < h && first.x < 0; ++y)
       for (int x = 0; x < w && first.x < 0; ++x) if (at(x, y)) first = {x, y};
@@ -143,7 +145,7 @@ class Mask final : public core::Base {
     const core::Cell second{first.x + kX[n], first.y + kY[n]};
     add(second);
     for (core::Cell now = second;;) {
-      for (n = (n + 6) % 8; !solid(now.x + kX[n], now.y + kY[n]); n = (n + 1) % 8) {}
+      for (n = (n + 6) & 7; !solid(now.x + kX[n], now.y + kY[n]); n = (n + 1) & 7) {}
       const core::Cell next{now.x + kX[n], now.y + kY[n]};
       if (now.x == first.x && now.y == first.y && next.x == second.x && next.y == second.y) return out;
       add(next), now = next;
@@ -216,6 +218,16 @@ class Mask final : public core::Base {
     check(setsurface, "setsurface"), check(unsetsurface, "unsetsurface");
     const Uint32 on = setcolor.is_none() ? 0 : core::read_mapped(d, setcolor), off = unsetcolor.is_none() ? 0 : core::read_mapped(d, unsetcolor);
     const core::Pixels lock(d);
+    if (d->format->BytesPerPixel == 4 && !setsurface && !unsetsurface) {  // the usual case
+      const bool draw_on = !setcolor.is_none(), draw_off = !unsetcolor.is_none();
+      const int from = std::max(0, -place.x), to = static_cast<int>(std::min<std::int64_t>(w, std::int64_t{d->w} - place.x));
+      for (int y = std::max(0, -place.y); y < h && y + place.y < d->h; ++y) {
+        Uint32* const line = reinterpret_cast<Uint32*>(core::row(d, y + place.y));
+        if (draw_on && draw_off) for (int x = from; x < to; ++x) line[x + place.x] = at(x, y) ? on : off;
+        else if (draw_on || draw_off) for (int x = from; x < to; ++x) if (at(x, y) == draw_on) line[x + place.x] = draw_on ? on : off;
+      }
+      return out;
+    }
     for (int y = std::max(0, -place.y); y < h && y + place.y < d->h; ++y)
       for (int x = std::max(0, -place.x); x < w && x + place.x < d->w; ++x) {
         const bool solid = at(x, y);

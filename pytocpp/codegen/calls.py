@@ -93,7 +93,13 @@ class CallMixin(EmitterBase):
             return holder, lambda: self.expr(holder)
         if arg.is_default:
             return None, lambda: self.default_value(func, param)
+        if param.info in self.gen.native:
+            return arg.expr, lambda: self._as_int(self.value(arg.expr, target))
         return arg.expr, lambda: self.value(arg.expr, target)
+
+    @staticmethod
+    def _as_int(ex: Ex) -> Ex:
+        return ex if ex.raw else Ex(f"py::as_int({ex.code})", INT, raw=True, native=True)
 
     def _vararg(self, items: list[ast.expr], holder: ast.Tuple, tup: Type) -> Ex:
         if len(items) == 1 and isinstance(items[0], ast.Starred):

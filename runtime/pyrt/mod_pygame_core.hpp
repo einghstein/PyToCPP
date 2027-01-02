@@ -28,6 +28,7 @@
 #include <cmath>
 #include <cstring>
 #include <functional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -58,6 +59,20 @@ namespace core {
 template <class T>
 T* as(const Any& x) { return dynamic_cast<T*>(x.object()); }
 
+// Lists and tuples whose items have a type known in C++.  They are read without py::Any.
+template <class T>
+inline constexpr bool is_array = false;
+template <class T>
+inline constexpr bool is_array<List<T>> = true;
+template <class T>
+inline constexpr bool is_array<VTuple<T>> = true;
+template <class... Ts>
+inline constexpr bool is_array<Tuple<Ts...>> = true;
+template <class T>
+std::span<const T> items_of(const List<T>& v) { return v.get() ? std::span<const T>(v.get()->items.data(), v.get()->items.size()) : std::span<const T>(); }
+template <class T>
+std::span<const T> items_of(const VTuple<T>& v) { return is_none(v) ? std::span<const T>() : v.view(); }
+
 // ---- Numbers -----------------------------------------------------------------------------
 inline int cut(double d) { return d > -2147483649.0 && d < 2147483648.0 ? static_cast<int>(d) : INT_MIN; }  // as a C cast on x86
 inline int narrow(const Int& i) { return static_cast<int>(i.to_i64()); }
@@ -67,14 +82,14 @@ inline bool any_int(const Any& x, int& out) {
   if (x.is_int() || x.is_bool()) return out = narrow(x.as_int()), true;
   if (x.is_float()) return out = cut(x.as_float()), true;
   Int i;
-  if (!x.object() || !x.object()->py_index(i)) return false;
+  if (!x.object() || x.object()->py_is_array() || !x.object()->py_index(i)) return false;
   return out = narrow(i), true;
 }
 inline bool any_float(const Any& x, double& out) {
   if (x.is_float()) return out = x.as_float(), true;
   if (x.is_int() || x.is_bool()) return out = to_double(x.as_int()), true;
   Int i;
-  if (!x.object()) return false;
+  if (!x.object() || x.object()->py_is_array()) return false;  // usual, and looking for __float__ is slow
   if (x.object()->py_index(i)) return out = to_double(i), true;
   if (!x.object()->py_hasattr("__float__")) return false;
   return out = x.object()->py_float(), true;
@@ -82,6 +97,7 @@ inline bool any_float(const Any& x, double& out) {
 template <class T>
 bool read_int(const T& v, int& out) {
   if constexpr (std::same_as<T, Int>) return out = narrow(v), true;
+  else if constexpr (is_array<T>) return false;
   else if constexpr (std::floating_point<T>) return out = cut(v), true;
   else if constexpr (std::integral<T>) return out = static_cast<int>(v), true;
   else return any_int(Any(v), out);
@@ -89,6 +105,7 @@ bool read_int(const T& v, int& out) {
 template <class T>
 bool read_float(const T& v, double& out) {
   if constexpr (std::same_as<T, Int>) return out = to_double(v), true;
+  else if constexpr (is_array<T>) return false;
   else if constexpr (std::is_arithmetic_v<T>) return out = static_cast<double>(v), true;
   else return any_float(Any(v), out);
 }
@@ -99,7 +116,9 @@ inline bool is_int(const Any& x) {  // a Python int, not something that is turne
 // ---- Sequences ---------------------------------------------------------------------------
 inline bool is_sequence(const Any& x) {
   Object* o = x.object();
-  if (!o || o->py_is_dict() || o->py_class()) return false;
+  if (!o) return false;
+  if (o->py_is_array()) return true;
+  if (o->py_is_dict() || o->py_class()) return false;
   return o->py_is_a("Sequence") || (o->py_hasattr("__getitem__") && o->py_hasattr("__len__"));
 }
 inline std::int64_t length(const Any& x) { return x.object()->py_len().to_i64(); }
@@ -123,9 +142,23 @@ bool read_cell(const Tuple<A, B>& v, Cell& out) { return read_int(get<0>(v), out
 template <class A, class B>
 bool read_point(const Tuple<A, B>& v, Point& out) { return read_float(get<0>(v), out.x) && read_float(get<1>(v), out.y); }
 template <class T>
-bool read_cell(const T& v, Cell& out) { return any_cell(Any(v), out); }
+bool read_cell(const T& v, Cell& out) {
+  if constexpr (requires { items_of(v); })
+    if (const auto all = items_of(v); all.size() == 2) {
+      const auto a = all[0], b = all[1];  // copies: __index__ of an item may change the list
+      return read_int(a, out.x) && read_int(b, out.y);
+    }
+  return any_cell(Any(v), out);
+}
 template <class T>
-bool read_point(const T& v, Point& out) { return any_point(Any(v), out); }
+bool read_point(const T& v, Point& out) {
+  if constexpr (requires { items_of(v); })
+    if (const auto all = items_of(v); all.size() == 2) {
+      const auto a = all[0], b = all[1];
+      return read_float(a, out.x) && read_float(b, out.y);
+    }
+  return any_point(Any(v), out);
+}
 
 // `f(x, y)` or `f((x, y))`.
 template <class A, class B>
@@ -173,13 +206,25 @@ SDL_Color named_color(std::string_view name);
 // The colour of a str, a tuple, a list or a Color.  An int is not looked at here: for a
 // Color it means 0xRRGGBBAA, for a surface it is a pixel value.
 bool any_color(const Any& v, SDL_Color& out);
+inline bool whole_color(std::span<const Int> v, SDL_Color& out) {  // three or four ints
+  for (const Int& part : v)
+    if (part < Int(0) || part > Int(255)) bad_color();
+  out = {Uint8(v[0].to_i64()), Uint8(v[1].to_i64()), Uint8(v[2].to_i64()), v.size() == 4 ? Uint8(v[3].to_i64()) : Uint8(255)};
+  return true;
+}
 template <class T>
 bool read_color(const T& v, SDL_Color& out) {
   if constexpr (std::same_as<T, Str>) return out = named_color(v.view()), true;
-  else return any_color(Any(v), out);
+  if constexpr (requires { { items_of(v) } -> std::same_as<std::span<const Int>>; })
+    if (const auto all = items_of(v); all.size() == 3 || all.size() == 4) return whole_color(all, out);
+  return any_color(Any(v), out);
 }
 template <class A, class B, class C>
 bool read_color(const Tuple<A, B, C>& v, SDL_Color& out);
+inline bool read_color(const Tuple<Int, Int, Int, Int>& v, SDL_Color& out) {
+  const Int all[] = {get<0>(v), get<1>(v), get<2>(v), get<3>(v)};
+  return whole_color(all, out);
+}
 
 inline std::string shown(double v) {  // "%g"
   char text[40];

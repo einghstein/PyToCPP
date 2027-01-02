@@ -58,6 +58,10 @@ class TypeSpeller:
         """The C++ type of a variable, field, parameter or container element."""
         return self.cpp(slot(t))
 
+    def variable(self, info) -> str:
+        """The C++ type of a local or global variable."""
+        return "int" if info in self.gen.native else self.slot(info.var)
+
     def ret(self, t: TypeLike) -> str:
         """The C++ return type; functions that only return None are void."""
         t = type_of(t)
@@ -103,7 +107,7 @@ class TypeSpeller:
                 return Ex(f"{self.cpp(to)}({ex.code})", to)
             return ex.with_type(to)
         if to is FLOAT and source is INT and ex.raw:
-            return Ex(ex.code + ".0", FLOAT, ex.prec)
+            return Ex(f"double({ex.code})", FLOAT) if ex.native else Ex(ex.code + ".0", FLOAT, ex.prec)
         if isinstance(source, Con) and source.cls.elementwise and to in _FROM_ARRAY:
             return Ex(f"{_FROM_ARRAY[to]}({ex.code})", to)
         if self._implicit(source, to):

@@ -8,7 +8,7 @@ from typing import Any
 
 import pygame
 from pygame.mask import from_surface
-from pygame.rect import Rect
+from pygame.rect import Rect, _touching
 
 
 class Sprite:
@@ -384,7 +384,7 @@ class GroupSingle(AbstractGroup):
 
 
 def collide_rect(left: Any, right: Any) -> bool:
-    return bool(left.rect.colliderect(right.rect))
+    return _touching(left.rect, right.rect)
 
 
 class collide_rect_ratio:
@@ -442,7 +442,7 @@ def spritecollide(sprite: Any, group: Any, dokill: Any, collided: Any = None) ->
     """The sprites of `group` that touch `sprite`."""
     found = []
     for other in group.sprites():
-        if collided(sprite, other) if collided is not None else sprite.rect.colliderect(other.rect):
+        if collided(sprite, other) if collided is not None else _touching(sprite.rect, other.rect):
             found.append(other)
             if dokill:
                 other.kill()
@@ -464,6 +464,6 @@ def groupcollide(groupa: Any, groupb: Any, dokilla: Any, dokillb: Any, collided:
 def spritecollideany(sprite: Any, group: Any, collided: Any = None) -> Any:
     """One sprite of `group` that touches `sprite`, or None."""
     for other in group:
-        if collided(sprite, other) if collided is not None else sprite.rect.colliderect(other.rect):
+        if collided(sprite, other) if collided is not None else _touching(sprite.rect, other.rect):
             return other
     return None

@@ -408,7 +408,12 @@ template <class A, class B>
 auto floordiv(const A& a, const B& b) {
   if constexpr (IntLike<A> && IntLike<B>) return floordiv(Int(a), Int(b));
   else if constexpr (Number<A> && Number<B>) return floordiv(detail::num_double(a), detail::num_double(b));
-  else return binop(BinOp::FloorDiv, Any(a), Any(b));
+  else {
+    const Any p(a), q(b);
+    if (p.tag() == Any::Tag::Int && q.tag() == Any::Tag::Int) return Any(floordiv(Int(p.raw_i64()), Int(q.raw_i64())));
+    if (double x, y; detail::as_doubles(p, q, x, y)) return Any(floordiv(x, y));
+    return binop(BinOp::FloorDiv, p, q);
+  }
 }
 template <class A, class B>
 auto mod(const A& a, const B& b) {
@@ -417,13 +422,23 @@ auto mod(const A& a, const B& b) {
   } else if constexpr (IntLike<A> && IntLike<B>) return mod(Int(a), Int(b));
   else if constexpr (Number<A> && Number<B>) return mod(detail::num_double(a), detail::num_double(b));
   else if constexpr (std::same_as<A, Str> || ByteHandle<A>) return a % b;
-  else return binop(BinOp::Mod, Any(a), Any(b));
+  else {
+    const Any p(a), q(b);
+    if (p.tag() == Any::Tag::Int && q.tag() == Any::Tag::Int) return Any(mod(Int(p.raw_i64()), Int(q.raw_i64())));
+    if (double x, y; detail::as_doubles(p, q, x, y)) return Any(mod(x, y));
+    return binop(BinOp::Mod, p, q);
+  }
 }
 template <class A, class B>
 auto pow_(const A& a, const B& b) {
   if constexpr (IntLike<A> && IntLike<B>) return detail::int_power(Int(a), Int(b));
   else if constexpr (Number<A> && Number<B>) return float_pow(detail::num_double(a), detail::num_double(b));
-  else return binop(BinOp::Pow, Any(a), Any(b));
+  else {
+    const Any p(a), q(b);
+    if (p.tag() == Any::Tag::Int && q.tag() == Any::Tag::Int) return Any(detail::int_power(Int(p.raw_i64()), Int(q.raw_i64())));
+    if (double x, y; detail::as_doubles(p, q, x, y)) return Any(float_pow(x, y));
+    return binop(BinOp::Pow, p, q);
+  }
 }
 template <class A, class B>
 auto matmul(const A& a, const B& b) { return binop(BinOp::MatMul, Any(a), Any(b)); }
@@ -494,7 +509,12 @@ auto abs_(const T& x) {
   if constexpr (IntLike<T>) return Int(x) < 0 ? -Int(x) : Int(x);
   else if constexpr (std::floating_point<T>) return std::fabs(static_cast<double>(x));
   else if constexpr (requires { x->__abs__(); }) return x->__abs__();
-  else return unary(UnaryOp::Abs, Any(x));
+  else {
+    const Any v(x);
+    if (v.is_float()) return Any(std::fabs(v.as_float()));
+    if (v.tag() == Any::Tag::Int) return Any(abs_(Int(v.raw_i64())));
+    return unary(UnaryOp::Abs, v);
+  }
 }
 
 template <class X, class I>

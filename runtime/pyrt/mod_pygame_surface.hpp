@@ -33,13 +33,15 @@ inline void set_pixel(SDL_Surface* s, int x, int y, Uint32 v) {
     default: std::memcpy(at, &v, 4);
   }
 }
-// SDL_FillRect is made for big areas: it writes past the cache, which is slow for small ones.
-inline int fill_rect(SDL_Surface* s, const SDL_Rect* r, Uint32 v) {
-  if (s->format->BytesPerPixel != 4 || SDL_MUSTLOCK(s) || static_cast<std::int64_t>(r->w) * r->h > 100000) return SDL_FillRect(s, r, v);
+// SDL_FillRect writes past the cache of the processor, which takes three times as long for small areas
+// and half as long for the whole screen.
+inline void fill_box(SDL_Surface* s, const SDL_Rect& r, Uint32 v) {
   SDL_Rect in;
-  if (SDL_IntersectRect(r, &s->clip_rect, &in))
+  if (s->format->BytesPerPixel != 4 || SDL_MUSTLOCK(s) || static_cast<std::int64_t>(r.w) * r.h > 100000) {
+    if (SDL_FillRect(s, &r, v) < 0) fail_sdl();
+  } else if (SDL_IntersectRect(&r, &s->clip_rect, &in)) {
     for (int y = in.y; y < in.y + in.h; ++y) std::fill_n(reinterpret_cast<Uint32*>(row(s, y)) + in.x, in.w, v);
-  return 0;
+  }
 }
 inline SDL_Color color_at(const SDL_Surface* s, int x, int y) {
   SDL_Color c;
@@ -158,42 +160,120 @@ inline bool cut_blit(const SDL_Surface* src, SDL_Rect& from, const SDL_Surface* 
   return true;
 }
 
-// combine() without flags for a line of pixels that have alpha in the first byte and the other parts
-// in the same places: two parts at once, as to * (256 - alpha) + from * (alpha + 1) fits into 16 bits.
-template <bool DestAlpha>
-void blend_line(const Uint8* from, Uint8* to, int count, Uint32 whole) {
-  constexpr Uint32 pair = 0xff00ff;
-  // Four pixels at once, with the vectors of GCC and Clang.
-  using Wide [[gnu::vector_size(16)]] = Uint32;
-  using Half [[gnu::vector_size(16)]] = Uint16;
-  const auto by_255 = [](Half x) { return static_cast<Half>((x + 1 + (x >> 8)) >> 8); };
-  for (; count >= 4; count -= 4, from += 16, to += 16) {
-    Wide v, old;
-    std::memcpy(&v, from, 16), std::memcpy(&old, to, 16);
-    Wide alpha = v >> 24;
-    if (whole != 255) alpha = reinterpret_cast<Wide>(by_255(reinterpret_cast<Half>(alpha) * static_cast<Uint16>(whole)));
-    const Half a = reinterpret_cast<Half>(alpha | alpha << 16), less = 256 - a, more = a + 1;
-    const Half two = (reinterpret_cast<Half>(old & pair) * less + reinterpret_cast<Half>(v & pair) * more) >> 8;
-    const Half one = reinterpret_cast<Half>(old >> 8 & pair) * less + reinterpret_cast<Half>(v >> 8 & pair) * more;
-    Wide out = reinterpret_cast<Wide>(two) | (reinterpret_cast<Wide>(one) & 0xff00);
-    if constexpr (DestAlpha) {
-      const Wide b = old >> 24, clear = reinterpret_cast<Wide>(b == 0);
-      const Wide both = reinterpret_cast<Wide>(by_255(reinterpret_cast<Half>(alpha) * reinterpret_cast<Half>(b)));
-      out = (clear & ((v & 0xffffff) | alpha << 24)) | (~clear & (out | (alpha + b - both) << 24));
+// combine() for a line of pixels, N bytes at once, with the vectors of GCC and Clang.  Both pictures have
+// whole bytes and the alpha, if any, in the highest; with Swap red and blue have changed places.
+// `whole` is the alpha of the source surface, `set` and `keep` change the alpha of its pixels.
+struct LineOfPixels {
+  const Uint8* from;
+  Uint8* to;
+  int count;
+  Uint32 whole, set, keep;
+};
+template <int Flags, bool DestAlpha, bool Swap, int N>
+[[gnu::always_inline]] inline void blend_line(const LineOfPixels& line) {
+  using Wide [[gnu::vector_size(N)]] = Uint32;
+  using Half [[gnu::vector_size(N)]] = Uint16;
+  using Byte [[gnu::vector_size(N)]] = Uint8;
+  constexpr Uint32 pair = 0xff00ff, rest = 0xffffff;
+  const Uint8* from = line.from;
+  Uint8* to = line.to;
+  for (int count = line.count; count > 0; count -= N / 4, from += N, to += N) {
+    Wide v{}, old{};
+    if (count >= N / 4) {
+      std::memcpy(&v, from, N), std::memcpy(&old, to, N);
+    } else {
+      for (int i = 0; i < count; ++i) std::memcpy(reinterpret_cast<Uint8*>(&v) + i * 4, from + i * 4, 4), std::memcpy(reinterpret_cast<Uint8*>(&old) + i * 4, to + i * 4, 4);
     }
-    std::memcpy(to, &out, 16);
-  }
-  for (; count > 0; --count, from += 4, to += 4) {
-    Uint32 v, old;
-    std::memcpy(&v, from, 4), std::memcpy(&old, to, 4);
-    const Uint32 a = whole == 255 ? v >> 24 : (v >> 24) * whole / 255, less = 256 - a, more = a + 1;
-    Uint32 out = (((old & pair) * less + (v & pair) * more) >> 8 & pair) | (((old >> 8 & 255) * less + (v >> 8 & 255) * more) & 0xff00);
-    if constexpr (DestAlpha) {
-      const Uint32 b = old >> 24, both = a * b;
-      out = b ? out | (a + b - ((both + 1 + (both >> 8)) >> 8)) << 24 : (v & 0xffffff) | a << 24;
+    if constexpr (Swap) v = (v & 0xff00ff00) | (v >> 16 & 255) | (v & 255) << 16;
+    Wide out;
+    if constexpr (Flags == 0) {
+      Wide alpha = v >> 24;
+      if (line.whole != 255) {
+        const Half x = reinterpret_cast<Half>(alpha) * static_cast<Uint16>(line.whole);
+        alpha = reinterpret_cast<Wide>((x + 1 + (x >> 8)) >> 8);  // x / 255
+      }
+      const Half a = reinterpret_cast<Half>(alpha | alpha << 16), less = 256 - a, more = a + 1;
+      const Half two = (reinterpret_cast<Half>(old & pair) * less + reinterpret_cast<Half>(v & pair) * more) >> 8;
+      const Half one = reinterpret_cast<Half>(old >> 8 & pair) * less + reinterpret_cast<Half>(v >> 8 & pair) * more;
+      out = reinterpret_cast<Wide>(two) | (reinterpret_cast<Wide>(one) & 0xff00);
+      if constexpr (DestAlpha) {
+        const Wide b = old >> 24, clear = reinterpret_cast<Wide>(b == 0);
+        const Half x = reinterpret_cast<Half>(alpha) * reinterpret_cast<Half>(b);
+        const Wide both = reinterpret_cast<Wide>((x + 1 + (x >> 8)) >> 8);
+        out = (clear & ((v & rest) | alpha << 24)) | (~clear & (out | (alpha + b - both) << 24));
+      }
+    } else {
+      v = (v & line.keep) | line.set;
+      const Byte a = reinterpret_cast<Byte>(old), b = reinterpret_cast<Byte>(v);
+      const Half a0 = reinterpret_cast<Half>(old & pair), a1 = reinterpret_cast<Half>(old >> 8 & pair);
+      const Half b0 = reinterpret_cast<Half>(v & pair), b1 = reinterpret_cast<Half>(v >> 8 & pair);
+      if constexpr (Flags == 0x1 || Flags == 0x6) {
+        const Byte sum = a + b;
+        out = reinterpret_cast<Wide>(sum | reinterpret_cast<Byte>(sum < a));
+      } else if constexpr (Flags == 0x2 || Flags == 0x7) {
+        out = reinterpret_cast<Wide>((a - b) & reinterpret_cast<Byte>(a >= b));
+      } else if constexpr (Flags == 0x3 || Flags == 0x8) {
+        out = reinterpret_cast<Wide>((a0 * b0 + 255) >> 8) | (reinterpret_cast<Wide>(a1 * b1 + 255) & 0xff00ff00);
+      } else if constexpr (Flags == 0x4 || Flags == 0x9) {
+        out = reinterpret_cast<Wide>(a < b ? a : b);
+      } else if constexpr (Flags == 0x5 || Flags == 0x10) {
+        out = reinterpret_cast<Wide>(a > b ? a : b);
+      } else {  // 0x11, and nothing changes where the source is clear
+        const Wide alpha = v >> 24, clear = reinterpret_cast<Wide>(alpha == 0);
+        const Half by = reinterpret_cast<Half>(alpha | alpha << 16);
+        Half x0 = a0 + b0 - (((a0 + 1) * by) >> 8), x1 = a1 + b1 - (((a1 + 1) * by) >> 8);
+        if constexpr (!Swap) x0 |= reinterpret_cast<Half>(x0 > 255), x1 |= reinterpret_cast<Half>(x1 > 255);  // as pygame does
+        out = (clear & old) | (~clear & ((reinterpret_cast<Wide>(x0) & pair) | (reinterpret_cast<Wide>(x1) & pair) << 8));
+      }
+      if constexpr (!DestAlpha) out &= rest;
+      else if constexpr (Flags <= 0x5) out = (out & rest) | (old & ~rest);
     }
-    std::memcpy(to, &out, 4);
+    if (count >= N / 4) {
+      std::memcpy(to, &out, N);
+    } else {
+      for (int i = 0; i < count; ++i) std::memcpy(to + i * 4, reinterpret_cast<Uint8*>(&out) + i * 4, 4);
+    }
   }
+}
+template <int Flags, bool DestAlpha, bool Swap>
+void blend_rows(LineOfPixels line, int rows, int from_pitch, int to_pitch) {
+  for (; rows > 0; --rows, line.from += from_pitch, line.to += to_pitch) blend_line<Flags, DestAlpha, Swap, 16>(line);
+}
+#if defined(__x86_64__)
+template <int Flags, bool DestAlpha, bool Swap>
+[[gnu::target("avx2")]] void blend_rows_avx2(LineOfPixels line, int rows, int from_pitch, int to_pitch) {
+  for (; rows > 0; --rows, line.from += from_pitch, line.to += to_pitch) blend_line<Flags, DestAlpha, Swap, 32>(line);
+}
+#endif
+template <int Flags>
+void blend_rows(bool dest_alpha, bool swap, const LineOfPixels& line, int rows, int from_pitch, int to_pitch) {
+  const auto run = [&](auto alpha, auto swapped) {
+#if defined(__x86_64__)
+    static const bool avx2 = __builtin_cpu_supports("avx2");
+    if (avx2 && line.count >= 8) return blend_rows_avx2<Flags, alpha, swapped>(line, rows, from_pitch, to_pitch);
+#endif
+    blend_rows<Flags, alpha, swapped>(line, rows, from_pitch, to_pitch);
+  };
+  using Yes = std::true_type;
+  using No = std::false_type;
+  if (dest_alpha) swap ? run(Yes(), Yes()) : run(Yes(), No());
+  else swap ? run(No(), Yes()) : run(No(), No());
+}
+
+// False if there are no such flags.
+inline bool blend_flagged(int flags, bool dest_alpha, bool swap, const LineOfPixels& line, int rows, int from_pitch, int to_pitch) {
+  switch (flags) {
+#define PYRT_BLEND(n) case n: return blend_rows<n>(dest_alpha, swap, line, rows, from_pitch, to_pitch), true;
+    PYRT_BLEND(0) PYRT_BLEND(0x1) PYRT_BLEND(0x2) PYRT_BLEND(0x3) PYRT_BLEND(0x4) PYRT_BLEND(0x5) PYRT_BLEND(0x6)
+    PYRT_BLEND(0x7) PYRT_BLEND(0x8) PYRT_BLEND(0x9) PYRT_BLEND(0x10) PYRT_BLEND(0x11)
+#undef PYRT_BLEND
+    default: return false;
+  }
+}
+
+// 0xAARRGGBB or 0xAABBGGRR, or the same without alpha.
+inline bool alpha_on_top(const SDL_PixelFormat* f) {
+  return WholeBytes::of(f) && f->Gmask == 0xff00 && (f->Rmask | f->Bmask) == 0xff00ff && (f->Amask == 0 || f->Amask == 0xff000000);
 }
 
 inline void blend(SDL_Surface* src, SDL_Rect from, SDL_Surface* dst, SDL_Rect& to, int flags) {
@@ -206,45 +286,12 @@ inline void blend(SDL_Surface* src, SDL_Rect from, SDL_Surface* dst, SDL_Rect& t
   const bool keyed = SDL_GetColorKey(src, &key) == 0;
   // Bottom up and from the right when a picture is moved down inside itself.
   const bool back = src->pixels == dst->pixels && (from.y < to.y || (from.y == to.y && from.x < to.x));
-  if (!keyed && !back && WholeBytes::of(src->format) && WholeBytes::of(dst->format) && (source_alpha || (flags != 0 && flags != 0x11))) {
-    const SDL_PixelFormat &f = *src->format, &g = *dst->format;
-    if (flags == 0 && f.Rmask == g.Rmask && f.Gmask == g.Gmask && f.Bmask == g.Bmask && f.Amask == 0xff000000 && (g.Amask | 0xff000000) == 0xff000000) {
-      for (int j = 0; j < to.h; ++j)
-        (dest_alpha ? blend_line<true> : blend_line<false>)(row(src, from.y + j) + from.x * 4, row(dst, to.y + j) + to.x * 4, to.w, static_cast<Uint32>(whole));
-      return;
-    }
-    const WholeBytes from_pixel{src->format}, to_pixel{dst->format};
-    const auto rows = [&](auto how) {
-      for (int j = 0; j < to.h; ++j) {
-        const Uint8* a = row(src, from.y + j) + from.x * 4;
-        Uint8* b = row(dst, to.y + j) + to.x * 4;
-        for (int i = 0; i < to.w; ++i, a += 4, b += 4) {
-          Uint32 v, old;
-          std::memcpy(&v, a, 4);
-          SDL_Color s = from_pixel.read(v);
-          if constexpr (how == 0) {
-            if (whole != 255) s.a = Uint8(s.a * whole / 255);
-            if (s.a == 255) {  // the same as combine(), but faster
-              std::memcpy(b, &(v = to_pixel.write(s)), 4);
-              continue;
-            }
-          } else if (!source_alpha) {
-            s.a = solid ? 255 : 0;
-          }
-          std::memcpy(&old, b, 4);
-          SDL_Color d = to_pixel.read(old);
-          combine(d, s, how, dest_alpha);
-          std::memcpy(b, &(v = to_pixel.write(d)), 4);
-        }
-      }
-    };
-    switch (flags) {
-#define PYRT_BLEND(n) case n: return rows(std::integral_constant<int, n>());
-      PYRT_BLEND(0) PYRT_BLEND(0x1) PYRT_BLEND(0x2) PYRT_BLEND(0x3) PYRT_BLEND(0x4) PYRT_BLEND(0x5) PYRT_BLEND(0x6)
-      PYRT_BLEND(0x7) PYRT_BLEND(0x8) PYRT_BLEND(0x9) PYRT_BLEND(0x10) PYRT_BLEND(0x11)
-#undef PYRT_BLEND
-      default: break;
-    }
+  // Without flags a pixel with the colour key is left out; with flags the key means nothing.
+  if (!back && !(keyed && flags == 0) && alpha_on_top(src->format) && alpha_on_top(dst->format) && (source_alpha || (flags != 0 && flags != 0x11))) {
+    const bool swap = src->format->Rmask != dst->format->Rmask;
+    const Uint32 set = source_alpha || !solid ? 0 : 0xff000000, keep = source_alpha ? 0xffffffff : 0xffffff;
+    const LineOfPixels line{row(src, from.y) + from.x * 4, row(dst, to.y) + to.x * 4, to.w, static_cast<Uint32>(whole), set, keep};
+    if (blend_flagged(flags, dest_alpha, swap, line, to.h, src->pitch, dst->pitch)) return;
   }
   for (int n = 0; n < to.h; ++n) {
     const int j = back ? to.h - 1 - n : n;
@@ -270,6 +317,79 @@ inline void blend(SDL_Surface* src, SDL_Rect from, SDL_Surface* dst, SDL_Rect& t
   }
 }
 
+// ---- Copies of 32-bit pictures ----
+// SDL's own copies are slow for small pictures in the same way as its fills, see fill_box().
+// The same as SDL for pictures without alpha: with a colour key, or with an alpha for the whole picture.
+template <bool Key, int N>
+[[gnu::always_inline]] inline void copy_line(const Uint8* from, Uint8* to, int count, Uint32 by) {
+  using Wide [[gnu::vector_size(N)]] = Uint32;
+  using Half [[gnu::vector_size(N)]] = Uint16;
+  constexpr Uint32 pair = 0xff00ff;
+  for (; count > 0; count -= N / 4, from += N, to += N) {
+    Wide v{}, old{};
+    const int n = std::min(count, N / 4);
+    if (n == N / 4) std::memcpy(&v, from, N), std::memcpy(&old, to, N);
+    else for (int i = 0; i < n; ++i) std::memcpy(reinterpret_cast<Uint8*>(&v) + i * 4, from + i * 4, 4), std::memcpy(reinterpret_cast<Uint8*>(&old) + i * 4, to + i * 4, 4);
+    Wide out;
+    if constexpr (Key) {
+      const Wide left_out = reinterpret_cast<Wide>((v & 0xffffff) == by);
+      out = (left_out & old) | (~left_out & v & 0xffffff);
+    } else {
+      const Half a0 = reinterpret_cast<Half>(old & pair), a1 = reinterpret_cast<Half>(old >> 8 & pair);
+      const Half x0 = ((reinterpret_cast<Half>(v & pair) - a0) * static_cast<Uint16>(by) >> 8) + a0;
+      const Half x1 = ((reinterpret_cast<Half>(v >> 8 & pair) - a1) * static_cast<Uint16>(by) >> 8) + a1;
+      out = (reinterpret_cast<Wide>(x0) & pair) | (reinterpret_cast<Wide>(x1) & 0xff) << 8 | (old & 0xff000000);
+    }
+    if (n == N / 4) std::memcpy(to, &out, N);
+    else for (int i = 0; i < n; ++i) std::memcpy(to + i * 4, reinterpret_cast<Uint8*>(&out) + i * 4, 4);
+  }
+}
+#if defined(__x86_64__)
+template <bool Key>
+[[gnu::target("avx2")]] void copy_rows_avx2(const Uint8* from, int from_pitch, Uint8* to, int to_pitch, int w, int h, Uint32 by) {
+  for (; h > 0; --h, from += from_pitch, to += to_pitch) copy_line<Key, 32>(from, to, w, by);
+}
+#endif
+template <bool Key>
+void copy_rows(const Uint8* from, int from_pitch, Uint8* to, int to_pitch, int w, int h, Uint32 by) {
+#if defined(__x86_64__)
+  static const bool avx2 = __builtin_cpu_supports("avx2");
+  if (avx2 && w >= 8) return copy_rows_avx2<Key>(from, from_pitch, to, to_pitch, w, h, by);
+#endif
+  for (; h > 0; --h, from += from_pitch, to += to_pitch) copy_line<Key, 16>(from, to, w, by);
+}
+// False: SDL has to do it.
+inline bool quick_blit(SDL_Surface* src, SDL_Rect from, SDL_Surface* dst, SDL_Rect& place) {
+  const SDL_PixelFormat &f = *src->format, &g = *dst->format;
+  if (f.BytesPerPixel != 4 || f.format != g.format || f.format == SDL_PIXELFORMAT_UNKNOWN || SDL_HasSurfaceRLE(src) || SDL_MUSTLOCK(dst)) return false;
+  Uint32 key = 0;
+  const bool keyed = SDL_GetColorKey(src, &key) == 0, solid = blend_mode(src) == SDL_BLENDMODE_NONE;
+  const Uint8 alpha = surface_alpha(src);
+  const bool plain = f.format == SDL_PIXELFORMAT_RGB888;
+  SDL_Rect to = place;
+  const auto cut = [&] { return cut_blit(src, from, dst, to) && (place = to, true); };  // if nothing is left, SDL says where
+  const auto at = [&] { return row(src, from.y) + from.x * 4; };
+  const auto target = [&] { return row(dst, to.y) + to.x * 4; };
+  if (solid && alpha == 255 && !keyed) {
+    if (!cut()) return false;
+    for (int y = 0; y < to.h; ++y) std::memmove(target() + static_cast<std::ptrdiff_t>(y) * dst->pitch, at() + static_cast<std::ptrdiff_t>(y) * src->pitch, static_cast<std::size_t>(to.w) * 4);
+    return true;
+  }
+  if (plain && solid && alpha == 255) {
+    if (!cut()) return false;
+    copy_rows<true>(at(), src->pitch, target(), dst->pitch, to.w, to.h, key & 0xffffff);
+    return true;
+  }
+#if defined(__x86_64__)  // elsewhere SDL rounds in another way
+  if (plain && !solid && !keyed && alpha != 255 && alpha != 128 && blend_mode(src) == SDL_BLENDMODE_BLEND) {
+    if (!cut()) return false;
+    copy_rows<false>(at(), src->pitch, target(), dst->pitch, to.w, to.h, alpha);
+    return true;
+  }
+#endif
+  return false;
+}
+
 inline void blit(SDL_Surface* src, SDL_Rect from, SDL_Surface* dst, SDL_Rect& to, int flags) {
   if (flags == 0 && dst->pixels == src->pixels) {
     SDL_Rect f = from, t = to;
@@ -292,6 +412,7 @@ inline void blit(SDL_Surface* src, SDL_Rect from, SDL_Surface* dst, SDL_Rect& to
   if (flags == 0 && has_alpha(src) && blend_mode(src) != SDL_BLENDMODE_NONE && SDL_GetColorKey(src, &key) != 0 &&
       (dst->format->BytesPerPixel == 4 || dst->format->BytesPerPixel == 2) && !SDL_HasSurfaceRLE(src) && !SDL_HasSurfaceRLE(dst))
     return blend(src, from, dst, to, 0);
+  if (quick_blit(src, from, dst, to)) return;
   if (SDL_BlitSurface(src, &from, dst, &to) < 0) fail_sdl();
 }
 
@@ -463,6 +584,13 @@ class Surface final : public core::Base {
       SDL_Color c;
       SDL_GetRGBA(v, s->format, &c.r, &c.g, &c.b, &c.a);
       if (flags < 0 || flags > 0x10 || (flags > 0x9 && flags < 0x10)) core::fail("invalid blend flag for this operation");
+      if (core::alpha_on_top(s->format) && inside.w > 0) {  // the same colour again and again is the source
+        const std::vector<Uint32> same(static_cast<std::size_t>(inside.w), SDL_MapRGBA(s->format, c.r, c.g, c.b, c.a));
+        const Uint32 alpha = s->format->Amask ? 0 : 0xff000000;
+        core::blend_flagged(flags, core::has_alpha(s), false, {reinterpret_cast<const Uint8*>(same.data()), core::row(s, inside.y) + inside.x * 4,
+                            inside.w, 255, alpha, 0xffffffff}, inside.h, 0, s->pitch);
+        return Rect::of(inside);
+      }
       for (int y = inside.y; y < inside.y + inside.h; ++y)
         for (int x = inside.x; x < inside.x + inside.w; ++x) {
           SDL_Color d = core::color_at(s, x, y);
@@ -471,7 +599,7 @@ class Surface final : public core::Base {
         }
       return Rect::of(inside);
     }
-    if (core::fill_rect(s, &r, v) < 0) core::fail_sdl();
+    core::fill_box(s, r, v);
     return Rect::of(r);
   }
 

@@ -296,6 +296,8 @@ class Rect final : public core::Base {
   [[gnu::cold]] Any py_call_method(std::string_view name, const Args& args) override {
     using core::with_args;
     using A = const BoundArgs&;
+    if (name == "colliderect" && args.pos.size() == 1 && args.kw.empty())  // the most frequent one
+      if (const Rect* other = core::as<Rect>(args.pos[0])) return Any(core::collide(r, other->r));
 #define PYRT_PAIR(method) \
   if (name == #method) return with_args(name, args, 1, {"x", "y"}, [&](A a) { return method(a[0], a[1]); });
     PYRT_PAIR(move) PYRT_PAIR(move_ip) PYRT_PAIR(inflate) PYRT_PAIR(inflate_ip) PYRT_PAIR(scale_by) PYRT_PAIR(scale_by_ip)
@@ -648,6 +650,10 @@ inline Ref<Color> operator*(const Ref<Color>& a, const Ref<Color>& b) { return a
 namespace core {
 inline bool read_rect(const Ref<Rect>& v, SDL_Rect& out) { return v.get() && (out = v->r, true); }
 
+inline bool touching(const Any& a, const Any& b) {  // a.colliderect(b) for sprite.py
+  const Rect *left = as<Rect>(a), *right = as<Rect>(b);
+  return left && right ? collide(left->r, right->r) : truthy(a.call_method("colliderect", b));
+}
 inline bool any_rect(const Any& v, SDL_Rect& out) {
   if (const Rect* rect = as<Rect>(v)) return out = rect->r, true;
   if (is_sequence(v)) {
@@ -677,10 +683,13 @@ bool read_color(const Tuple<A, B, C>& v, SDL_Color& out) {
 inline bool any_color(const Any& v, SDL_Color& out) {
   if (const Color* color = as<Color>(v)) return out = color->c, true;
   if (v.is_str()) return out = named_color(v.as_str().view()), true;
-  if (const auto* t = dynamic_cast<VTupleObj<Any>*>(v.object()); t && t->items.size() == 3) {  // a plain (r, g, b)
-    const auto part = [&](int i) { const Any& x = t->items[i]; return x.tag() == Any::Tag::Int && x.raw_i64() >= 0 && x.raw_i64() <= 255; };
-    if (part(0) && part(1) && part(2))
-      return out = {Uint8(t->items[0].raw_i64()), Uint8(t->items[1].raw_i64()), Uint8(t->items[2].raw_i64()), 255}, true;
+  std::span<const Any> plain;  // of a plain (r, g, b) or (r, g, b, a)
+  if (const auto* t = as<VTupleObj<Any>>(v)) plain = {t->items.data(), t->items.size()};
+  else if (const auto* l = as<ListObj<Any>>(v)) plain = {l->items.data(), l->items.size()};
+  const auto byte = [](const Any& x) { return x.tag() == Any::Tag::Int && x.raw_i64() >= 0 && x.raw_i64() <= 255; };
+  if ((plain.size() == 3 || plain.size() == 4) && std::ranges::all_of(plain, byte)) {
+    const auto at = [&](std::size_t i) { return Uint8(plain[i].raw_i64()); };
+    return out = {at(0), at(1), at(2), plain.size() == 4 ? at(3) : Uint8(255)}, true;
   }
   if (!is_sequence(v)) return false;
   const std::int64_t n = length(v);

@@ -61,7 +61,7 @@ class FunctionMixin(EmitterBase):
                 ret = type_of(func.ret)
                 if ret is not NONE:
                     ex = self.types.convert(Ex("py::None", NONE), ret)
-                    self.out.line(f"return {ex.code};")
+                    self.out.line(f"return {self._as_result(func, ex).code};")
             elif func.is_generator and not any("co_" in line for line in buffer.lines):
                 self.out.line("co_return;")
         while buffer.lines and not buffer.lines[-1]:
@@ -77,7 +77,7 @@ class FunctionMixin(EmitterBase):
         out = []
         for param in func.params:
             tail = f" = {self.default_text(func, param)}" if param in with_default else ""
-            out.append(f"{self.types.slot(param.info.var)} {param.info.cpp_name}{tail}")
+            out.append(f"{self.types.variable(param.info)} {param.info.cpp_name}{tail}")
         return out
 
     def prototype(self, func: FuncInfo) -> str:

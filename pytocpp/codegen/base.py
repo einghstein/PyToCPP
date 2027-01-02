@@ -9,7 +9,7 @@ from typing import Callable, Iterator, Optional
 
 from ..errors import TranslateError
 from ..model import ClassInfo, FuncInfo, ModuleInfo, VarInfo
-from ..types import ANY, BOTTOM, NONE, Con, InstT, Type, TypeLike, type_of
+from ..types import ANY, BOTTOM, INT, NONE, Con, InstT, Type, TypeLike, type_of
 from .analysis import yields
 from .context import Generator, Names
 from .cpptypes import slot
@@ -107,7 +107,7 @@ class EmitterBase:
                              "assign the yielded value to a variable first")
         last = f"{ex.code};" if ex.void else f"return {ex.code};"
         return Ex(join_code("[&] {", [*buffer.lines, *last.split("\n")], "}()"), ex.ty,
-                  raw=ex.raw, void=ex.void)
+                  raw=ex.raw, native=ex.native, void=ex.void)
 
     def steady(self, ex: Ex) -> Ex:
         """A condition in the same C++ statement as a co_yield or co_await.
@@ -132,6 +132,9 @@ class EmitterBase:
             kind = self.types.slot(ex.ty)
         else:
             kind = "auto"
+        if ex.native:
+            self.out.line(f"int {name} = {ex.code};")
+            return Ex(name, INT, raw=True, native=True)
         self.out.line(f"{kind} {name} = {ex.code};")
         return Ex(name, slot(ex.ty))
 
@@ -175,7 +178,7 @@ class EmitterBase:
             self.out.extend(lines)
             if not early and inside.writes and node is not None and not ex.void \
                     and self.gen.effects.lent(node).disturbed_by(inside, getattr(node, "ty", None)) and not ex.code.endswith("->"):
-                ex = Ex(f"{_KEEP}{ex.code})", ex.ty, raw=ex.raw)
+                ex = Ex(f"{_KEEP}{ex.code})", ex.ty, raw=ex.raw, native=ex.native)
             if early and ex.code.endswith("->"):              # see method_receiver()
                 code = ex.held or ex.code[:-2]                # the temporary holds it, too
                 out.append(Ex(self.temp(Ex(code, ex.ty)).code + "->", ex.ty))

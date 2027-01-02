@@ -37,7 +37,7 @@ compatible change and say so in your report.
 
 | Python (inferred) | C++ | None? |
 |---|---|---|
-| `int` | `py::Int` (class; overflow raises `OverflowError`; big when `PYRT_BIGINT`) | -> Any |
+| `int` | `py::Int`, or C++ `int` for variables, parameters and results that `codegen/ranges.py` proves small (class; overflow raises `OverflowError`; big when `PYRT_BIGINT`) | -> Any |
 | `float` | `double` | -> Any |
 | `bool` | `bool` | -> Any |
 | `str` | `py::Str` | null handle |
@@ -538,6 +538,13 @@ the package itself is C++ (`loader.py` allows Python modules inside such a packa
 * `tools/pygame_tables.py` writes the constants, color names and key names from the installed pygame.
 * Pixels must be the same as pygame's. Drawing, rotating, smooth scaling, masks and blend modes are
   written here for that reason instead of using SDL's versions.
+* Blits between 32-bit pictures go line by line through `blend_line` and `copy_line`, with the vectors of GCC and
+  Clang: 16 bytes, or 32 where the processor has AVX2. `quick_blit` must give the bytes that SDL gives; whatever
+  it does not know goes to SDL. Small copies and fills (`fill_box`) are ours because SDL writes past the cache.
+* Lists and tuples are read with `items_of` where C++ knows the type of the items. `py_is_array()` recognizes them
+  in a `py::Any`; asking such a value for `__float__` would throw and catch an exception for every point.
+* `Font.render` keeps its last 32 pictures for each font (`KeptTexts`), as games write the same texts in every frame.
+  Each call still returns a new picture. What changes the look of a font must be in the key or clear them.
 * The audio thread touches no Python objects: it only posts end events to `events()`.
 * `v += w` changes a vector for everybody who holds it. A stub says so with `__iadd__` and the like;
   codegen writes the C++ operator, `py::ifloordiv` or, for a `py::Any` on the right, `py::inplace_object`.
