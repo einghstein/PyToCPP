@@ -21,12 +21,8 @@ from .symbols import Lookup, Scope, is_special
 
 UNSUPPORTED_METHODS = {
     "__new__": "object creation cannot be customised in the C++ program",
-    "__init_subclass__": "classes are created at compile time",
     "__class_getitem__": "classes are created at compile time",
     "__getattribute__": "attribute access is resolved at compile time",
-    "__getattr__": "attribute access is resolved at compile time",
-    "__setattr__": "attribute access is resolved at compile time",
-    "__delattr__": "attribute access is resolved at compile time",
     "__get__": "user descriptors are not supported",
     "__set__": "user descriptors are not supported",
     "__set_name__": "user descriptors are not supported",
@@ -113,6 +109,21 @@ def common_decorator(func: FuncInfo, d: ast.expr, scope: Scope, lookup: Lookup) 
 
 
 # --------------------------------------------------------------------------
+def check_hook(cls: ClassInfo, node: ast.FunctionDef) -> None:
+    """__setattr__ and __delattr__ have to do the work themselves: there is nothing to hand it on to."""
+    for n in ast.walk(node):
+        passes_on = isinstance(n, ast.Attribute) and (n.attr == "__dict__" or n.attr == node.name and ast.unparse(
+            n.value) in ("object", "super()"))
+        if passes_on or isinstance(n, ast.Name) and n.id in ("setattr", "delattr", "vars"):
+            raise TranslateError(f"{node.name} that stores attributes of the object itself is not supported", n,
+                                 cls.module.path, "keep the values in a dictionary of your own, or write a property "
+                                 "with a setter for each attribute that needs a check")
+
+
+def has_hook(cls: ClassInfo, name: str) -> bool:
+    return cls.find_method(name) is not None
+
+
 def _split_unpacking(stmt: ast.stmt) -> list[ast.stmt]:
     """``a, b = x, y`` in a class body as two assignments, when the order cannot matter."""
     if not (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
@@ -321,6 +332,8 @@ class ClassBuilder:
         if node.name in UNSUPPORTED_METHODS:
             raise self.fail(f"{node.name} is not supported: {UNSUPPORTED_METHODS[node.name]}",
                             node, cls)
+        if node.name in ("__setattr__", "__delattr__"):
+            check_hook(cls, node)
         left, kind, cached = [], "method", False
         for d in node.decorator_list:
             symbol = self.lookup.static(d, scope)
@@ -568,8 +581,12 @@ class ClassBuilder:
             method: FuncInfo = node.value.method              # type: ignore[attr-defined]
             cls = method.cls
             assert cls is not None
+            if isinstance(node.ctx, ast.Del) and has_hook(cls, "__delattr__"):
+                continue
             if isinstance(node.ctx, ast.Del):
                 raise self.fail("deleting attributes is not supported", node, cls)
+            if has_hook(cls, "__setattr__") and not getattr(node, "forced", False):
+                continue
             if method.kind == "classmethod":
                 if cls.lookup(node.attr) is None:
                     self.late_attribute(cls, node.attr, node)

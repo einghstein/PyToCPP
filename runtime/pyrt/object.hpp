@@ -114,6 +114,10 @@ class Object {
   virtual Int py_int();                                 // int(x)
   virtual bool py_is_tuple() { return false; }          // a named tuple: isinstance(x, tuple)
   virtual bool py_is_dict() { return false; }           // a Counter: isinstance(x, dict)
+  // An object of a program class based on "list", "dict", "OrderedDict" or "defaultdict": which one, and its items.
+  virtual std::string_view py_container() { return {}; }
+  virtual Any py_contents();
+  virtual bool py_plain_repr() { return false; }        // it is shown as the plain list or dict would be
   virtual bool py_is_a(std::string_view abc);           // isinstance(x, collections.abc.Mapping) and so on
   virtual bool py_index(Int&) { return false; }         // __index__(); false: it has none
   virtual bool py_bytes(Any&) { return false; }         // __bytes__(); false: it has none

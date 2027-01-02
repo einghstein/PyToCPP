@@ -77,6 +77,11 @@ class CallMixin(StubCallMixin):
     def pairs_of(self, node: ast.expr) -> ast.expr:
         """An object with keys() that dict() or update() gets: they do not go through its __iter__."""
         t = self.expr(node.value if isinstance(node, ast.Starred) else node)
+        if not isinstance(node, ast.Starred) and isinstance(t, InstT) and t.cls.container not in (None, "list"):
+            reads = ("__iter__", "__getitem__") if t.cls.container == "OrderedDict" else ("__iter__",)
+            plain = self.contents(node, t, *reads)
+            if plain is not node:
+                return plain
         if not isinstance(t, InstT) or t.cls.find_method("keys") is None or t.cls.find_method("__getitem__") is None:
             return node
         if t.cls.find_method("items") is None:
@@ -472,6 +477,10 @@ class CallMixin(StubCallMixin):
         return InstT(cls)
 
     def _construct_stub(self, node: ast.Call, cls: StubClass) -> Type:
+        if cls.name == "dict" and cls.module == "builtins" and len(node.args) == 1 and isinstance(node.args[0], ast.Starred):
+            item = StarItem(node.args[0].value, 0, None, 0, 1, None, "dict")          # dict(*args, **options)
+            item.default = ast.copy_location(ast.Dict([], []), item)
+            node.args, self.solver.changed = [item], True
         if cls.name == "dict" and node.keywords and cls.module == "builtins":
             return self._dict_with_keywords(node, cls)
         if node.keywords and self.dict_cls in cls.mro:
@@ -627,8 +636,12 @@ class CallMixin(StubCallMixin):
         return result
 
     def _zip_star(self, node: ast.Call) -> Type:
-        if len(node.args) != 1 or node.keywords:
-            raise self.fail("zip() with * and other arguments is not supported", node)
+        if node.keywords:
+            raise self.fail("zip() with * and strict= is not supported", node)
+        if len(node.args) != 1:                               # zip(headers, *rows) is zip(*[headers, *rows])
+            whole = ast.copy_location(ast.List(node.args, ast.Load()), node)
+            node.args = [ast.copy_location(ast.Starred(whole, ast.Load()), node)]
+            self.solver.changed = True
         star = node.args[0]
         row = self.item_type(star)
         items = self.con(node, "row", self.tuple_cls)
@@ -833,6 +846,16 @@ class CallMixin(StubCallMixin):
         if self.pending(t):
             return
         self.box(t)
+        if isinstance(t, FuncT):                              # hasattr(C, "x") looks in the class itself
+            for cls in self.program.value_classes:
+                for c in cls.mro:
+                    for name, info in () if c.is_stub else c.class_attrs.items():
+                        if name in only if isinstance(only, frozenset) else any(s.fits(name) for s in only):
+                            self.program.value_reads.add(name)
+                            self.box(info.var.type)
+            methods = {n for c in self.program.value_classes for n in c.methods}
+            self.program.value_reads |= {n for n in methods if (
+                n in only if isinstance(only, frozenset) else any(s.fits(n) for s in only))}
         for cls in self.program.classes:
             if isinstance(t, (InstT, Con)):                   # x is a t: only its relatives
                 if t.cls not in cls.mro and cls not in getattr(t.cls, "mro", ()):

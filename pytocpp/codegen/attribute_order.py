@@ -61,7 +61,7 @@ class _Walk:
     def __init__(self, program: Program, cls: ClassInfo) -> None:
         self.program = program
         self.cls = cls
-        self.fields = {n: i for c in cls.mro if not c.is_stub for n, i in c.fields.items()}
+        self.fields = {n: i for c in cls.mro if not c.is_stub for n, i in c.fields.items() if n != "_contents"}
         self.known: list[str] = []
         self.calls: list[FuncInfo] = []                       # being walked
         self.left_at: Optional[int] = None                    # a `return` in a branch: how many were set

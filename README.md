@@ -145,15 +145,15 @@ bytecode, a virtual machine, a formatter, a profiler and a prompt, with nine pro
 - **Library:** `argparse array asyncio atexit base64 binascii bisect calendar codecs collections colorsys configparser
   contextlib copy copyreg csv datetime decimal difflib enum errno fnmatch fractions functools getopt glob
   graphlib hashlib heapq hmac html io itertools json keyword logging math operator os pathlib
-  platform pprint queue random re sched secrets shlex shutil socket stat statistics string struct
-  subprocess sys tempfile textwrap threading time timeit tomllib traceback uuid weakref`,
+  pickle platform pprint queue random re sched secrets shlex shutil socket stat statistics string struct
+  subprocess sys tempfile textwrap threading time timeit tomllib traceback unittest uuid weakref`,
   `concurrent.futures`, `urllib.parse` and `xml.etree.ElementTree`, each with its commonly used
   functions, and `types.SimpleNamespace`, `xml.sax.saxutils.escape`, `zlib.crc32` and
   `zlib.adler32`. Seeded `random` gives the same numbers as Python, and `decimal` the same digits.
   The [guide](docs/GUIDE.md#supported-modules) says what is missing in each
 - `unicodedata`, `warnings` (messages without file and line) and the `punycode` encoding
 - **pygame:** what simple 2D games use, nearly always with the same pixels as pygame; see [Games](#games)
-- **NumPy:** arrays, about 240 functions, linear algebra and random numbers; see [NumPy](#numpy)
+- **NumPy:** arrays, about 330 functions, linear algebra and random numbers; see [NumPy](#numpy)
 - **matplotlib:** the usual charts of `matplotlib.pyplot`, drawn without Python or matplotlib; see [Charts](#charts)
 
 ## Installed packages
@@ -171,7 +171,7 @@ That covers the functions those programs call, not whole packages.
 - Packages with parts in C (pandas, SciPy, lxml) are refused, except [pygame](#games), [NumPy](#numpy) and [matplotlib](#charts). If a package brings a slower version
   in Python for computers without its C part, that version is used.
 - Larger packages often need something that is missing here. BeautifulSoup, and `soupsieve` with it,
-  has classes based on `list` and `dict` and uses `__getattr__`; others import `inspect`, `importlib` or `ast`.
+  uses more of Python than is supported; others import `inspect`, `importlib` or `ast`.
 - `dotenv` looks for `.env` from the folder of the file that calls it. That folder is fixed when
   translating, so all files that import `dotenv` must be in one folder.
 - An optional package that is not installed raises `ModuleNotFoundError` when its import runs.
@@ -227,10 +227,11 @@ exceptions below.
 | Types | `bool`, `int8` to `int64`, `uint8` to `uint64`, `float32`, `float64` |
 | Arrays | up to 8 axes, views, slices, masks, lists of positions, `...`, `np.newaxis`, broadcasting |
 | Functions | maths, sums and statistics, sorting, joining and splitting, sets, `where`, `einsum`, `vectorize`, `polyfit`, `np.mgrid`, `np.r_` and more |
-| Forms of functions | `out=` and `.at`, `.outer`, `.reduce`, `.accumulate` of the common ones, such as `np.add.at` |
-| Files | `save` and `load` (`.npy`), `savetxt`, `loadtxt` |
+| Pictures, signals | `pad` in most modes, `sliding_window_view`, `gradient`, `block`, `correlate`, windows such as `hanning`, `unwrap`, `histogram2d`, `take_along_axis`, `tensordot` |
+| Forms of functions | `out=` and `.at`, `.outer`, `.reduce`, `.accumulate` of the common ones, such as `np.add.at`; `where=` of `add`, `divide`, `log`, `sqrt` and the like, together with `out=` |
+| Files | `save`, `load`, `savez`, `savez_compressed` (`.npy`, `.npz`), `savetxt`, `loadtxt` |
 | `np.linalg` | `solve`, `inv`, `det`, `norm`, `eigh`, `svd`, `qr`, `lstsq`, `pinv`, `cholesky`, `matrix_rank` and more, for single matrices |
-| `np.random` | `default_rng` and the older `np.random.seed`, `rand`, `randint`, `normal`, `choice`, `shuffle` ...: the same numbers for the same seed |
+| `np.random` | `default_rng` and the older `np.random.seed`, `rand`, `randint`, `normal`, `choice`, `shuffle`, and `exponential`, `poisson`, `binomial`, `gamma`, `beta` and about 15 more distributions: the same numbers for the same seed |
 
 The exact list is in `pytocpp/stubs/numpy.pyi`, `numpy.linalg.pyi` and `numpy.random.pyi`. Something
 that is not there gives an error with the line number.
@@ -243,8 +244,8 @@ The first NumPy program takes longer to compile, because NumPy's part is compile
 kept. If you compile the generated C++ yourself instead of with `--build`, it is compiled every time.
 
 Not there: complex numbers, texts, dates and objects in arrays, `float16`, named fields, `np.fft`, `np.ma`,
-`np.polynomial`, `np.testing`, `np.linalg.eig`, `.npz` files, and random distributions other than uniform, normal
-and (only in the older functions) exponential. Differences:
+`np.polynomial`, `np.testing`, `np.linalg.eig`, `where=` in sums, and the distributions `multivariate_normal`,
+`hypergeometric`, `vonmises`, `wald`, `zipf` and `logseries`. Differences:
 
 - The last digit can differ in matrix products, `np.linalg`, and `exp`, `sin` and the like of `float32`. It also
   differs between two computers with NumPy.
@@ -252,9 +253,10 @@ and (only in the older functions) exponential. Differences:
 - Warnings such as `RuntimeWarning: divide by zero` are not printed.
 - `argsort` always keeps equal elements in order, as `kind="stable"` does.
 - A seed must be a whole number, or for `default_rng` also a list of them.
-- `np.gradient` of an array with several axes needs `axis=`.
-- A NumPy function kept in a variable takes only its required arguments: with `f = np.mean`, `f(a)` works and
-  `f(a, axis=0)` raises `TypeError`. `lambda a: np.mean(a, axis=0)` works.
+- `np.gradient` of an array with several axes gives several arrays: unpack them at once
+  (`gy, gx = np.gradient(a)`) or name one with `axis=`. `g = np.gradient(a)` raises `ValueError` when it runs.
+- `partition` and `argpartition` sort completely, so the elements beside the chosen one can be in another order.
+- `savez_compressed` writes the same file as `savez`, not compressed. Both kinds can be read.
 
 ## Charts
 
@@ -286,12 +288,16 @@ What is different:
   files, sockets, processes or threads
 - a module kept in a variable or list; `getattr(math, name)` works for names written as strings in the same file
 - complex numbers, `memoryview.cast()`, and `re` on bytes (decode them to a string first)
-- `__new__`, `__getattr__`, `__del__`, `__init_subclass__`, descriptors, deleting attributes
+- `__new__`, `__del__`, class keyword arguments without `__init_subclass__`, descriptors, deleting attributes
 - `vars(x)` and `x.__dict__` where the dictionary is kept or changed instead of read at once, or
   where the order of the attributes is not certain, for example because `__init__` sets one
   of them only in some cases
-- classes based on `list`, `dict`, `str` or another built-in type (exceptions are fine, and so are a
-  `tuple` whose length `__new__` fixes and `io.BytesIO`)
+- classes based on `set`, `int`, `Counter` or another built-in type. Fine are `list`, `dict`, `OrderedDict`,
+  `defaultdict`, `str`, exceptions, `io.BytesIO`, and a `tuple` whose length `__new__` fixes. Copying an object with
+  `copy` raises `NotImplementedError` if its class changes how items are stored or read, and `fromkeys` is missing
+- `__getattr__` in a class where `__init__` sets an attribute only in some cases; `__setattr__` and
+  `__delattr__` that store in the object itself (`super().__setattr__`), instead of in a dictionary of yours;
+  `__getattribute__`. Copying an object that has both `__getattr__` and fields raises `NotImplementedError`
 - your own decorators on methods in four cases: together with `@classmethod`; above `@property`
   or `@staticmethod` (below them they work); in a class that is inside a function or another
   class; and when the decorator is itself a class
@@ -300,7 +306,9 @@ What is different:
 - two unrelated parents that set the same field
 - enums with several bases, except `(str, Enum)` and `(int, Enum)`; `auto()` in `(str, Enum)`;
   `__eq__` of your own in an `IntEnum`, `StrEnum` or another enum of numbers or strings
-- `id()` of a function or class; attributes of your own on a function (`f.calls = 0`)
+- `__init_subclass__` in two classes of one family, or together with a class decorator of your own
+- `id()` of a function or class; attributes of your own on a function (`f.calls = 0`), except on a function of the
+  module without decorators, set by a statement of the module itself
 - in `argparse`, `Action` classes of your own; in `logging`, `logging.config` and
   `logging.handlers`. In a class derived from one of these modules, overriding a method that
   the C++ version does not have

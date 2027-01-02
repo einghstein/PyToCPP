@@ -33,6 +33,7 @@ from .str_classes import plain_str_classes
 from .tuple_classes import plain_tuple_classes
 from .packages import Needed, drop_dead_branches, fail_missing_imports, find_installed, is_compiled, package_condition, plain_new_types, separate_imports, site_folders, spell_out_vars, split_imports
 from .stubs import StubRegistry
+from .unit_tests import list_tests
 
 AnyModule = Union[ModuleInfo, StubModule]
 
@@ -133,6 +134,7 @@ class Loader:
         else:
             self._settle_optional_imports(tree)
         plainer(tree, name)
+        list_tests(tree)
         rewrite_async(tree, name)
         plain_new_types(tree)
         plain_tuple_classes(tree)
@@ -427,14 +429,55 @@ class Loader:
         """`import numpy as np` makes np.random reachable; it has a header of its own."""
         if stub.name != "numpy":
             return set()
+        self._numpy_rewrites(name, module.tree)
         for n in ast.walk(module.tree):                      # np.add.at(...) is np.add_at(...) in the stub
             inner = n.value if isinstance(n, ast.Attribute) else None
             if isinstance(inner, ast.Attribute) and isinstance(inner.value, ast.Name) and inner.value.id == name \
-                    and n.attr in ("at", "outer", "reduce", "accumulate") and f"{inner.attr}_{n.attr}" in stub.functions:
+                    and n.attr in ("at", "outer", "reduce", "accumulate", "reduceat") and f"{inner.attr}_{n.attr}" in stub.functions:
                 n.attr, n.value = f"{inner.attr}_{n.attr}", inner.value
         used = {n.attr for n in ast.walk(module.tree) if isinstance(n, ast.Attribute)
                 and isinstance(n.value, ast.Name) and n.value.id == name}
         return {f"numpy.{part}" for part in used & {"linalg", "random"}}
+
+    @staticmethod
+    def _numpy_rewrites(name: str, tree: ast.Module) -> None:
+        """Calls whose result has a type that only the text around them tells."""
+        def function(node: ast.AST, attr: str) -> bool:
+            return isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == attr \
+                and isinstance(node.func.value, ast.Name) and node.func.value.id == name
+
+        def ending(node: Optional[ast.expr]) -> str:         # of a file name, as far as the text shows it
+            if isinstance(node, ast.BinOp):
+                return ending(node.right)
+            if isinstance(node, ast.JoinedStr):
+                return ending(node.values[-1]) if node.values else ""
+            if isinstance(node, ast.Call) and node.args and not node.keywords:      # Path(...), os.path.join(...)
+                return ending(node.args[-1])
+            return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else ""
+
+        zipped = any(isinstance(n, ast.Attribute) and n.attr in ("savez", "savez_compressed", "NpzFile")
+                     or isinstance(n, ast.Constant) and isinstance(n.value, str) and n.value.endswith(".npz")
+                     for n in ast.walk(tree))
+        for n in ast.walk(tree):
+            several: Optional[ast.expr] = None               # gy, gx = np.gradient(a)
+            if isinstance(n, ast.Assign) and all(isinstance(t, (ast.Tuple, ast.List)) for t in n.targets):
+                several = n.value
+            elif isinstance(n, ast.Starred):
+                several = n.value
+            if several is not None and function(several, "gradient"):
+                several.func.attr = "gradient_all"           # type: ignore[attr-defined]
+            if function(n, "load") and zipped:
+                assert isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                end = ending(n.args[0]) if n.args else ""
+                if not end.endswith(".npy"):
+                    n.func.attr = "load_npz" if end.endswith(".npz") else "load_any"
+            if isinstance(n, ast.Attribute):                 # np.lib.stride_tricks.x is np.x in the stub
+                inner = n.value
+                if isinstance(inner, ast.Attribute) and inner.attr == "stride_tricks":
+                    inner = inner.value
+                if isinstance(inner, ast.Attribute) and inner.attr == "lib" and isinstance(inner.value, ast.Name) \
+                        and inner.value.id == name and n.attr == "sliding_window_view":
+                    n.value = inner.value
 
     def _top(self, name: str, target: AnyModule) -> AnyModule:
         """`import a.b` binds `a`, through which `a.b` is reachable."""

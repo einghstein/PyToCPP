@@ -472,6 +472,8 @@ class Dict {
       if (auto* counts = dynamic_cast<DictObj<Any, Int>*>(source.object())) {  // a Counter
         return counts->each_entry([&](const auto& e) { d.set(to_value<K>(e.key), to_value<V>(Any(e.value))); });
       }
+      if (source.object() && !source.object()->py_container().empty() && source.object()->py_container() != "list")
+        return update(source.object()->py_contents());
       if (is_a(source, "Mapping")) {                                           // an object of the program
         auto keys = cursor(source);
         for (Any key; keys.step(key);) d.set(to_value<K>(Any(key)), to_value<V>(source.getitem(key)));
@@ -748,7 +750,8 @@ template <class K, class V>
 struct AnyTraits<Dict<K, V>> : ContainerTraits<Dict<K, V>, Dict<Any, Any>> {
   // A Counter is a dict as well, but one that holds ints: it cannot become a Dict<Any, Any>.
   static bool is(const Any& x) {
-    return x.object() && (dynamic_cast<DictObj<K, V>*>(x.object()) || x.object()->py_is_dict());
+    return x.object() && (dynamic_cast<DictObj<K, V>*>(x.object()) || x.object()->py_is_dict() ||
+                          (!x.object()->py_container().empty() && x.object()->py_container() != "list"));
   }
   static Any box(const Dict<K, V>& d) {
     // A defaultdict seen as a dict must keep its class: share it.

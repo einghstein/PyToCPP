@@ -9,7 +9,9 @@ from ..stubs import find_stub_method
 from ..types import (
     ANY, BOOL, BOTTOM, FLOAT, INT, NONE, STR, ClassT, Con, FixedVar, InstT, TupleT, Type, Var,
 )
+from .attribute_hooks import AttributeHookMixin
 from .classes import signature
+from .container_uses import ContainerMixin
 from .engine import REFERENCES, EngineBase
 
 BINARY = {
@@ -40,7 +42,7 @@ def const_int(node: Any) -> Optional[int]:
     return None
 
 
-class OperatorMixin(EngineBase):
+class OperatorMixin(ContainerMixin, AttributeHookMixin):
     # -- user dunder methods -------------------------------------------------
     def dunder(self, t: Type, name: str) -> Any:
         """FuncInfo of a user operator method, None, or MIXED."""

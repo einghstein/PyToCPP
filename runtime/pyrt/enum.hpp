@@ -140,7 +140,7 @@ class ValueEnum : public Base {
   bool py_acts_as_value() const override { return true; }
 
   Str py_str() override { return str(this->value); }
-  Str py_format(const Str& spec) override { return format(this->value, spec); }
+  Str py_format(const Str& spec) override { return len(spec) == 0 ? this->py_str() : format(this->value, spec); }
   Int py_hash() override { return hash(this->value); }
   bool py_bool() override { return truthy(this->value); }
   Int py_len() override { return len(this->value); }

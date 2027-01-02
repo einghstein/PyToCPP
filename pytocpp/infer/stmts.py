@@ -202,11 +202,15 @@ class StatementMixin(CallMixin):
     # -- assignment ----------------------------------------------------------
     def st_Assign(self, node: ast.Assign) -> None:
         t = self.expr(node.value)
+        if self.store_hooked(node, node.targets, node.value):
+            return
         for target in node.targets:
             self.assign(target, t)
 
     def st_AnnAssign(self, node: ast.AnnAssign) -> None:
         self._annotate(node)
+        if node.value is not None and self.store_hooked(node, [node.target], node.value):
+            return
         if node.value is not None:
             self.assign(node.target, self.expr(node.value))
         elif isinstance(node.target, ast.Name):
@@ -228,7 +232,12 @@ class StatementMixin(CallMixin):
             self.seed(node.annotation, info.var, scope, method.cls if method else None)
 
     def st_AugAssign(self, node: ast.AugAssign) -> None:
+        if self.store_hooked(node, [node.target], node.value):
+            return
         node.target.ctx = ast.Load()                          # read first
+        if isinstance(node.target, ast.Subscript) and isinstance(t := self.expr(node.target.value), InstT) \
+                and t.cls.container and self.inherited(t.cls, "__getitem__") and not self.inherited(t.cls, "__setitem__"):
+            node.target.keeps_object = True                   # type: ignore[attr-defined]
         current = self.expr(node.target)
         value = self.expr(node.value)
         result = self.binary(node, node.op, current, value, node.value, inplace=True)
@@ -262,6 +271,9 @@ class StatementMixin(CallMixin):
             self.store_attribute(target, base, t)
         elif isinstance(target, ast.Subscript):
             base = self.expr(target.value)
+            plain = self.contents(target.value, base, "__setitem__")
+            if plain is not target.value:
+                target.value, base = plain, self.expr(plain)
             index = self.expr(target.slice)
             self.store_index(target, base, target.slice, index, t)
             target.ty = ANY if t is BOTTOM and self.settling else t   # type: ignore[attr-defined]
@@ -409,6 +421,9 @@ class StatementMixin(CallMixin):
 
     def _store_instance(self, node: ast.Attribute, base: InstT, name: str, t: Type) -> None:
         cls = base.cls
+        if not getattr(node, "forced", False) and self.hooked(node, "__setattr__"):
+            raise self.fail("this form of assignment is not supported for a class with __setattr__", node,
+                            "write x.name = value")
         found = member(cls, name)
         if found is not None and found[0] == "dynamic":
             self._store_dynamic(node, base, name, t)
@@ -552,6 +567,14 @@ class StatementMixin(CallMixin):
             self.box(self.expr(node.msg))
 
     def st_Delete(self, node: ast.Delete) -> None:
+        if len(node.targets) == 1 and self.hooked(node.targets[0], "__delattr__"):
+            target = node.targets[0]
+            call = self.hook_call(target, target.value, "__delattr__")   # type: ignore[attr-defined]
+            node.__class__ = ast.Expr
+            node.value = call                                 # type: ignore[attr-defined]
+            self.solver.changed = True
+            self.expr(call)
+            return
         for target in node.targets:
             self._delete(target)
 
@@ -559,7 +582,11 @@ class StatementMixin(CallMixin):
         if isinstance(target, ast.Name):
             target.ty = target.sym.var.type                   # type: ignore[attr-defined]
         elif isinstance(target, ast.Subscript):
-            base, index = self.expr(target.value), self.expr(target.slice)
+            base = self.expr(target.value)
+            plain = self.contents(target.value, base, "__delitem__")
+            if plain is not target.value:
+                target.value, base = plain, self.expr(plain)
+            index = self.expr(target.slice)
             self.delete_index(target, base, index)
             target.ty = NONE                                  # type: ignore[attr-defined]
         elif isinstance(target, (ast.Tuple, ast.List)):
@@ -671,6 +698,7 @@ class StatementMixin(CallMixin):
             self._class_pattern(p, t)
 
     def _sequence_pattern(self, p: ast.MatchSequence, t: Type) -> None:
+        t = self.matched_contents(p, t, "list", "__len__", "__getitem__", "__iter__")
         star = next((i for i, s in enumerate(p.patterns) if isinstance(s, ast.MatchStar)), None)
         fixed = isinstance(t, TupleT) and (len(t.elems) == len(p.patterns) if star is None
                                            else len(t.elems) >= len(p.patterns) - 1)
@@ -700,6 +728,7 @@ class StatementMixin(CallMixin):
                 self.pattern_match(sub, item)
 
     def _mapping_pattern(self, p: ast.MatchMapping, t: Type, info: Optional[VarInfo]) -> None:
+        t = self.matched_contents(p, t, "dict", "__len__", "__getitem__", "__iter__", "get", "keys")
         args = t.cls.base_args(t, self.dict_cls) if self.is_con(t, "dict") else None  # type: ignore
         for key in p.keys:
             self.expr(key)

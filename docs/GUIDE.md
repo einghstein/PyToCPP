@@ -130,11 +130,11 @@ Each module offers its commonly used functions, not everything in it.
 
 | Area | Modules |
 |---|---|
-| Data | `collections` `weakref` `copy` `dataclasses` `enum` `heapq` `bisect` `queue` `graphlib` `pprint` |
+| Data | `collections` `weakref` `copy` `pickle` `dataclasses` `enum` `heapq` `bisect` `queue` `graphlib` `pprint` |
 | Functions | `functools` `itertools` `operator` `contextlib` |
 | Maths | `math` `random` `statistics` `fractions` `decimal` `colorsys` |
 | Text | `re` `unicodedata` `codecs` `string` `textwrap` `difflib` `json` `csv` `tomllib` `configparser` `html` `html.entities` `html.parser` `xml.etree.ElementTree` `xml.sax.saxutils` (`escape`, `unescape`, `quoteattr`) |
-| Programs | `atexit` `argparse` `getopt` `logging` `warnings` `traceback` `subprocess` `shlex` `keyword` |
+| Programs | `unittest` `atexit` `argparse` `getopt` `logging` `warnings` `traceback` `subprocess` `shlex` `keyword` |
 | Binary data | `struct` `array` `io` `base64` `binascii` `hashlib` `hmac` `zlib` (only `crc32` and `adler32`) |
 | Files and system | `os` `os.path` `pathlib` `shutil` `tempfile` `glob` `fnmatch` `stat` `errno` `sys` `platform` |
 | Time | `time` `datetime` `calendar` `sched` `timeit` |
@@ -171,11 +171,13 @@ Missing in the other modules:
 | `decimal` | `logical_...()`, `rotate()`, `shift()`, `next_toward()`, `compare_signal()`, `max_mag()`, `min_mag()`, `pow()` with three numbers |
 | `difflib` | `HtmlDiff` |
 | `fnmatch`, `glob` | `translate()`, patterns in bytes |
+| `pickle` | `__reduce__()`, functions and classes as values, objects of library classes (dates, `Decimal`, built-in exceptions...), `Pickler` and `Unpickler`, integers of more than 64 bits. It writes protocol 4, whatever you ask for, and reads all of them: files go both ways between Python and the C++ program |
 | `secrets` | `SystemRandom` |
 | `shlex` | in the class `shlex()`: `source` and `punctuation_chars` |
 | `subprocess` | `preexec_fn`, `pass_fds`, sessions, users and groups; text is always UTF-8 |
 | `timeit` | code in strings: pass a function |
 | `traceback` | lines of the program, everything about stacks |
+| `unittest` | everything but `TestCase`, its decorators and `unittest.main()`: suites, loaders, runners, `mock`, asynchronous tests, test classes from other files. A failure shows the message, not the line |
 | `uuid` | `UUID.int` needs `--bigint` |
 | `weakref` | `proxy()`, `WeakMethod`, references to functions and classes. An object dies with its last reference: cycles without a weak link stay |
 | `xml.etree.ElementTree` | `iterparse()`, your own parsers, `canonicalize()`, the tag of a comment, slices of an element: write `list(e)[1:]` |
@@ -196,8 +198,8 @@ including small differences in behaviour.
 
 - `eval`, `exec`, metaclasses
 - complex numbers, `memoryview.cast()`, and `re` on bytes
-- `__new__`, `__getattr__`, `__del__`, descriptors, and most uses of `__dict__`
-- classes based on `list`, `dict` or another built-in type (exceptions are fine, and so are `str`
+- `__new__`, `__del__`, `__setattr__` that stores in the object itself, descriptors, and most uses of `__dict__`
+- classes based on `set`, `int` or another built-in type (fine are `list`, `dict`, exceptions, `str`
   if `__new__` only builds one new object, a `tuple` whose length `__new__` fixes, and `io.BytesIO`)
 - pandas, SciPy and other packages written in C, except pygame, NumPy and matplotlib. Installed packages in plain Python
   can work, see the [README](../README.md#installed-packages)

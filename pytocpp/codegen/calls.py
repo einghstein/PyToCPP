@@ -609,7 +609,7 @@ class CallMixin(EmitterBase):
 
     def _with_defaults(self, ex: Ex, wanted: Optional[Type]) -> Ex:
         """A bare C++ function loses its default arguments: wrap it when they are needed."""
-        if not ex.raw or ".defaults" not in (ex.meta or "") or '.params = {""}' in ex.meta:
+        if not ex.raw or ".defaults" not in (ex.meta or "").split(".whole")[0] or '.params = {""}' in ex.meta:
             return ex                                         # nobody here calls str() without one
         if not isinstance(wanted, FuncT):
             return self.types.convert(ex, ANY, explicit=True)
@@ -988,7 +988,7 @@ class CallMixin(EmitterBase):
         if isinstance(ty, FuncT):
             names = ["x"] if len(ty.params) == 1 else [f"x{i + 1}" for i in range(len(ty.params))]
             head = ", ".join(f"{self.types.slot(p)} {n}" for p, n in zip(ty.params, names))
-            if len(stubs) == 1 and stubs[0].module.name.startswith("pygame"):
+            if stubs[0].module.name.startswith("numpy" if len(stubs) > 1 else ("pygame", "numpy")):
                 taken = [p for p in stubs[0].params if p.kind == "pos"]
                 names = [self._from_any(n, param.ann, stubs[0]) if slot(p) is ANY else n
                          for n, p, param in zip(names, ty.params, taken)] + names[len(taken):]
@@ -1002,8 +1002,72 @@ class CallMixin(EmitterBase):
             back = "" if type_of(ty.ret) is NONE else "return "
             if len(stubs) == 1:
                 meta = self._stub_meta(stubs[0], len(ty.params))
+            if stubs[0].module.name.startswith("numpy"):
+                whole = self._whole_function(stubs)
+                mark = (f", .whole = {whole}" if whole else "") + mark
             return Ex(f"[]({head}) {{ {back}{body}; }}", ty, raw=True, meta=meta[:-1] + mark)
         return Ex(f"[](const auto&... x) {{ return {name}(x...); }}", ty, raw=True, meta=meta[:-1] + mark)
+
+    def _whole_function(self, stubs: list[StubFunc]) -> str:
+        """A py::Func of numpy's function with all its arguments, for calls such as
+        `f(a, axis=0)` where f is a variable.  Which overload is meant is found out at run time."""
+        if any(not s.params or s.params[0].name != stubs[0].params[0].name
+               or {p.kind for p in s.params} - {"pos", "kwonly"} for s in stubs):
+            return ""
+        known = {p.name: p for s in sorted(stubs, key=lambda s: -len(s.params)) for p in s.params}
+        params = sorted(known.values(), key=lambda p: p.kind != "pos")
+        needed = {n for n in known if all(any(p.name == n and p.default is None for p in s.params) for s in stubs)}
+        if len(needed) == len(params):
+            return ""                                         # np.sin: nothing to leave out
+        arms: list[tuple[list[str], str]] = []
+        for stub in stubs:
+            own = {p.name: p for p in stub.params}
+            tests = [f"py::left_out({cpp_ident(n)})" for n in known if n not in own]
+            if len(stubs) > 1:
+                for p in stub.params:
+                    name = cpp_ident(p.name)
+                    if p.default is None and p.name not in needed:
+                        tests.append(f"!py::left_out({name})")
+                    if isinstance(p.ann, ast.Constant) and p.ann.value is None:
+                        tests.append(f"(py::left_out({name}) || {name}.is_none())")
+            # np.arange(5, dtype=int): in C++ an end that is left out is a type of its own
+            unset = [p.name for p in stub.params if isinstance(p.default, ast.Constant) and p.default.value is None
+                     and isinstance(p.ann, ast.Name) and p.ann.id in stub.type_vars]
+            for missing in ([True], [False]) if unset else ([],):
+                extra = [f"{'' if missing[0] else '!'}py::left_out({cpp_ident(unset[0])})"] if missing else []
+                values = [self._whole_argument(stub, p, bool(missing) and missing[0] and p.name == unset[0])
+                          for p in sorted(stub.params, key=lambda p: p.kind != "pos")]
+                call = f"{stub.cpp}({', '.join(values)})"
+                nothing = isinstance(stub.ret, ast.Constant) and stub.ret.value is None
+                arms.append((tests + extra, f"{call}; return py::Any();" if nothing else f"return py::Any({call});"))
+        body = " ".join(f"if ({' && '.join(tests)}) {{ {code} }}" if tests else code for tests, code in arms)
+        if arms[-1][0]:
+            body += f' py::throw_type_error("PyToCPP: {stubs[0].shown}() with these arguments is not supported");'
+        head = ", ".join(f"py::Any {cpp_ident(p.name)}" for p in params)
+        defaults = ["py::FuncMeta::required()" if p.name in needed else "py::FuncMeta::computed()" for p in params]
+        while defaults and defaults[0].endswith("required()"):
+            defaults.pop(0)
+        meta = f'.name = "{stubs[0].shown}", .params = {{{", ".join(f"{chr(34)}{p.name}{chr(34)}" for p in params)}}}, ' \
+               f".defaults = {{{', '.join(defaults)}}}"
+        kwonly = sum(p.kind == "kwonly" for p in params)
+        meta += f", .kwonly = {kwonly}" if kwonly else ""
+        kinds = ", ".join("py::Any" for _ in params)
+        return f"py::func<py::Any({kinds})>([]({head}) -> py::Any {{ {body} }}, {{{meta}}})"
+
+    def _whole_argument(self, stub: StubFunc, param: StubParam, unset: bool) -> str:
+        name = cpp_ident(param.name)
+        if unset:
+            return "py::None"
+        if isinstance(param.ann, ast.Constant):
+            return "py::None"
+        kind = _PRIM_ANN.get(ann_name(param.ann))
+        cls = self._handle_class(param.ann, stub)
+        ty = f"py::Ref<{cls.cpp}>" if cls is not None else \
+            self.types.slot(Var(kind)) if kind is not None else "py::Any"
+        if param.default is None:
+            return f"py::cast<{ty}>({name})" if ty != "py::Any" else name
+        default = self._stub_default(param, CallInfo("stub_func", stub)).code
+        return f"py::given<{ty}>({name}, [] {{ return {default}; }})"
 
     def _stub_meta(self, stub: StubFunc, count: int) -> str:
         """The names and defaults of the first parameters, for dynamic callers."""

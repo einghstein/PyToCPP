@@ -287,7 +287,21 @@ cannot express. Prefer stubs with overloads wherever possible.
 | `decorators.py` | your own decorators on methods and classes, see section 6 |
 | `dispatch.py` | `functools.singledispatch` becomes one function with an `isinstance` chain, most special class first; so does `singledispatchmethod`, before `decorators.py` |
 | `instance_dict.py` | `x.__dict__` becomes `vars(x)`; refused unless the dictionary is read and forgotten at once |
+| `container_classes.py` | `class Stack(list)` gets a class `_Stack_list` in front of it, see below |
+| `function_attributes.py` (first) | `f.calls` of a function of the module is the global variable `_f_calls` |
+| `subclass_hooks.py` | `class B(A, kind=1)` is followed by `B.__init_subclass__(kind=1)`; the method is a classmethod |
 | `rewrite_statements` | `object.__setattr__(self, "x", v)` is an assignment; `return x if ok else NotImplemented` is an `if` |
+
+### Classes based on list and dict, and __getattr__
+
+* `class Stack(list)` becomes `class Stack(_Stack_list)`. The hidden class is a copy of a template in `containers.py`
+  with the items in the field `_contents`; only the methods that the program mentions are copied. Its `ClassInfo.container`
+  is `"list"`, `"dict"`, `"OrderedDict"` or `"defaultdict"`.
+* Where no class of the family defines the method itself, `x.append(v)`, `x[i]`, loops and arguments of the runtime use
+  `x._contents` directly (`infer/container_uses.py`), so they are as fast as on a list. In a `py::Any`, the virtual
+  `py_contents()` gives the list or dict.
+* `x.name` of a class without `name` but with `__getattr__` becomes the call `x.__getattr__("name")` in the syntax tree;
+  `x.name = v` with `__setattr__` likewise (`infer/attribute_hooks.py`). For a `py::Any` the bridges do it.
 
 ### Classes: the harder parts
 
@@ -477,6 +491,14 @@ of `mod__weakref.hpp` tells the loop, which closes it in a task of its own, as C
 programs without `weakref` pay nothing else. In programs with it, every statement ends with `py::drop(tmp...)`:
 temporaries would otherwise keep objects alive to the end of the block.
 
+### pickle
+
+`mod_pickle.hpp` writes values by their static types, so saving does not widen anything to `py::Any`. Each class registers
+itself (`py_pickles`) with two generated functions, one call or test for each field. The loader builds `list[Any]` and
+`dict[Any, Any]`, and `Loader::typed<T>()` makes a field's `list[int]` of them, once for each source, so sharing survives.
+A list shared between attributes of different types cannot stay one object and is refused at the end of `loads()`.
+In programs with `pickle`, inference takes every class of the program as reachable through `py::Any`.
+
 ### Plainer Python
 
 `pytocpp/plainer.py` removes second ways of saying something: `x.__class__`, `TypedDict` classes, `getattr(module, name)`
@@ -538,10 +560,16 @@ the package itself is C++ (`loader.py` allows Python modules inside such a packa
 * `np.random` has both of numpy's generators, MT19937 and PCG64, and its tables for normal numbers
   (`numpy_ziggurat.hpp`, with numpy's licence): the numbers for a seed are the same.
 * `np.add.at(...)` is written as `np.add_at(...)` by `loader.py`; the stub has a function for each.
+* `loader.py` (`_numpy_rewrites`) also changes calls whose type only the text around them shows: `gy, gx = np.gradient(a)` is
+  `np.gradient_all`, and `np.load` is `load_npz` or `load_any` in a program that uses `.npz` files.
+* A distribution is a `Law` and two parameters (`mod_numpy_distributions.hpp`). `Stream` gives the algorithms their random
+  numbers and says whether the older ones of `RandomState` are wanted.
+* numpy's function as a value carries a second one with all its arguments in `FuncMeta::whole` (`_whole_function` in
+  `codegen/calls.py`), which a call such as `f(a, axis=0)` uses; it chooses between the overloads when it runs.
 * `apply` is a shorter way for two single numbers, and `(a + b) * c` puts the product into the memory of
   the sum (`apply_spare`), which is safe because nobody else holds a value with one reference.
 * The larger functions take minutes to compile, for eleven types and 29 operators. Their bodies are in
-  `mod_numpy_*_impl.hpp`. `build.py` compiles these once into three object files next to the precompiled
+  `mod_numpy_*_impl.hpp`. `build.py` compiles these once into four object files next to the precompiled
   header and compiles programs with `PYRT_NUMPY_OBJECT=0`, which leaves only the declarations. Without
   that macro everything is in the headers, so `g++ -I runtime program.cpp` still works. A new function
   that is not a template and has a body worth the while is declared `PYRT_NP` and defined there.

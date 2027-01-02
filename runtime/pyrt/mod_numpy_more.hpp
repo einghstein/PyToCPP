@@ -52,31 +52,6 @@ Array nan_to_num(const X& x, double nan_value = 0.0, const Any& high = None, con
   const Array no_high = where(numpy::equal(no_nan, inf), high.is_none() ? most : float_(high), no_nan);
   return where(numpy::equal(no_high, -inf), low.is_none() ? -most : float_(low), no_high)->scalar_if_0d();
 }
-// The slope at every place along one axis, for even spacing.
-template <class X>
-Array gradient_along(const X& x, double step, const Int& axis) {
-  const Array a = asarray_of(x)->astype(asarray_of(x)->kind == Kind::F32 ? Kind::F32 : Kind::F64);
-  const int along = core::axis_in(axis.to_i64(), a->shape_.n);
-  const std::int64_t n = a->shape_[along];
-  if (n < 2) fail("Shape of array too small to calculate a numerical gradient, at least (edge_order + 1) elements are required.");
-  const auto part = [&](std::int64_t from, std::int64_t to) {
-    core::Items items;
-    for (int i = 0; i < along; ++i) items.push_back({core::Item::Range, 0, py::make<Slice>(None, None, None)});
-    items.push_back({core::Item::Range, 0, py::make<Slice>(Any(Int(from)), Any(Int(to)), None)});
-    return core::taken(*a, items);
-  };
-  std::vector<Array> parts{truediv(part(1, 2) - part(0, 1), step)};
-  if (n > 2) parts.push_back(truediv(part(2, n) - part(0, n - 2), 2.0 * step));
-  parts.push_back(truediv(part(n - 1, n) - part(n - 2, n - 1), step));
-  return core::join(parts, along);
-}
-template <class X>
-Array gradient(const X& x, double step = 1.0, const Any& axis = None) {
-  const Array a = asarray_of(x);
-  if (axis.is_none() && a->shape_.n != 1) fail("PyToCPP: np.gradient of an array with several axes needs axis=...");
-  return gradient_along(a, step, axis.is_none() ? Int(0) : int_(axis));
-}
-
 // ---- Whole numbers --------------------------------------------------------------------------------------
 namespace core {
 template <class A, class B, class F>
@@ -304,7 +279,7 @@ class vectorize final : public Object {
   Any function;
   Any type;
   explicit vectorize(const Any& f, const Any& otypes = None) : function(f), type(otypes) {
-    if (type.object() && (is_value<List<Any>>(type) || type.object()->py_type_name() == "tuple")) type = type[Int(0)];
+    if (type.object() && (numpy::is_plain_list(type) || type.object()->py_type_name() == "tuple")) type = type[Int(0)];
   }
   template <class... X>
   Array __call__(const X&... given) const {

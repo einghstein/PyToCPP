@@ -11,6 +11,10 @@
 
 #include "mod_numpy.hpp"
 #include "mod_random.hpp"
+#include "mod_numpy_distributions.hpp"
+#if !defined(PYRT_NUMPY_OBJECT)
+#include "mod_numpy_distributions_impl.hpp"
+#endif
 #include "numpy_ziggurat.hpp"
 
 namespace py::numpy_random {
@@ -123,6 +127,45 @@ struct Source {
           for (std::int64_t i = 0; i < n; ++i) p[i] = static_cast<T>(static_cast<U>(from) + small.below(bits, static_cast<U>(top)));
         } else {
           for (std::int64_t i = 0; i < n; ++i) p[i] = static_cast<T>(static_cast<std::uint64_t>(from) + below(top));
+        }
+      }
+    });
+    return out;
+  }
+  // The same where `low` or `high` is an array.
+  static bool listed(const Any& x) {
+    auto* a = detail::object_cast<ndarray>(x.object());
+    return a ? a->shape_.n > 0 : x.object() && !x.is_int() && !x.is_str();
+  }
+  Array integers_over(const Array& first, const Any& high, const Dims* size, const Any& type, bool endpoint) {
+    const Kind k = type.is_none() ? Kind::I64 : numpy::core::to_kind(type);
+    if (numpy::is_float(k)) throw_type_error("Unsupported dtype dtype('" + std::string(numpy::name_of(k)) + "') for randint");
+    if (k == Kind::Bool || k == Kind::U64) fail("PyToCPP: random integers of this type need whole numbers as limits, not arrays");
+    Array low = first->astype(Kind::I64), top = high.is_none() ? low : numpy::asarray_of(high)->astype(Kind::I64);
+    if (high.is_none()) low = ndarray::number(std::int64_t(0));
+    if (size) numpy::core::together({low->shape_, top->shape_, *size});
+    const Dims together = numpy::broadcast(low->shape_, top->shape_), shape = size ? *size : together;
+    if (size && !(numpy::broadcast(together, shape) == shape)) fail("Output size " + shape.text() + " is not compatible with broadcast dimensions of inputs " + together.text() + ".");
+    low = numpy::broadcast_to(low, shape)->copy(), top = numpy::broadcast_to(top, shape)->copy();
+    const std::int64_t *a = reinterpret_cast<const std::int64_t*>(low->p), *b = reinterpret_cast<const std::int64_t*>(top->p), n = low->count();
+    Array out = ndarray::make(k, shape);
+    numpy::visit(k, [&](auto t) {
+      using T = decltype(t);
+      if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool> && !std::is_same_v<T, std::uint64_t>) {
+        const std::int64_t less = endpoint ? 0 : 1;
+        for (std::int64_t i = 0; i < n; ++i)
+          if (a[i] < std::int64_t(std::numeric_limits<T>::min())) fail(std::string("low is out of bounds for ") + numpy::name_of(k));
+        for (std::int64_t i = 0; i < n; ++i)
+          if (b[i] > std::numeric_limits<std::int64_t>::min() && b[i] - less > std::int64_t(std::numeric_limits<T>::max())) fail(std::string("high is out of bounds for ") + numpy::name_of(k));
+        for (std::int64_t i = 0; i < n; ++i)
+          if (endpoint ? a[i] > b[i] : a[i] >= b[i]) fail(endpoint ? "low > high" : "low >= high");
+        T* p = reinterpret_cast<T*>(out->p);
+        using U = std::conditional_t<(sizeof(T) < 4), std::make_unsigned_t<T>, std::uint8_t>;
+        Small<U> small;
+        for (std::int64_t i = 0; i < n; ++i) {
+          const std::uint64_t range = static_cast<std::uint64_t>(b[i]) - static_cast<std::uint64_t>(a[i]) - static_cast<std::uint64_t>(less);
+          if constexpr (sizeof(T) < 4) p[i] = static_cast<T>(static_cast<U>(a[i]) + small.below(bits, static_cast<U>(range)));
+          else p[i] = static_cast<T>(static_cast<std::uint64_t>(a[i]) + below(range));
         }
       }
     });
@@ -408,9 +451,14 @@ inline double no_negative(double scale) {
 }
 }  // namespace core
 
-class RandomState final : public Object {
+class RandomState final : public Object, public core::Stream {
  public:
-  RandomState(const Any& number = None) { seed(number); }
+  RandomState(const Any& number = None) : Stream(true) { seed(number); }
+  Stream& stream() { return *this; }
+  std::uint64_t word() override { return source_.bits.next64(); }
+  double part() override { return random(); }
+  double bell() override { return gauss(); }
+  PYRT_NP_LAWS
 
   void seed(const Any& number = None) {
     has_gauss_ = false;
@@ -449,15 +497,32 @@ class RandomState final : public Object {
   double standard_normal() { return gauss(); }
   template <class S>
   Array standard_normal(const S& size) { return normal(0, 1, size); }
-  double exponential(double scale = 1, NoneType = None) { return core::no_negative(scale) * -std::log(1.0 - random()); }
-  template <class S>
-  Array exponential(double scale, const S& size) { return source_.floats(numpy::dims_of(size), [&] { return exponential(scale); }); }
+  template <class H>
+    requires(numpy::core::Sequence<H> || std::same_as<H, Array>)
+  Any randint(const Int& low, const H& high, NoneType = None, const Any& type = None) {
+    return randint(ndarray::number(low.to_i64()), Any(high), None, type);
+  }
   Int randint(const Int& low, const Any& high = None, NoneType = None, const Any& type = None) {
+    if (source_.listed(high)) fail("PyToCPP: np.random.randint() with a list of unknown type as `high` needs low to be an array, too");
     return source_.integers(low, high, {}, true, type, false)->py_int();
   }
   template <class S>
   Array randint(const Int& low, const Any& high, const S& size, const Any& type = None) {
+    if (source_.listed(high)) return randint(ndarray::number(low.to_i64()), high, size, type);
     return source_.integers(low, high, numpy::dims_of(size), false, type, false);
+  }
+  template <class X, class S = NoneType>
+    requires(!IntLike<X>)
+  auto randint(const X& low, const Any& high = None, const S& size = {}, const Any& type = None) {
+    const Array first = numpy::asarray_of(low);
+    if constexpr (std::same_as<S, NoneType>) {
+      if (first->shape_.n == 0 && !source_.listed(high)) return Any(source_.integers(int_(first->item_at(first->p)), high, {}, true, type, false)->py_int());
+      return Any(source_.integers_over(first, high, nullptr, type, false));
+    } else {
+      const Dims shape = numpy::dims_of(size);
+      if (first->shape_.n == 0 && !source_.listed(high)) return source_.integers(int_(first->item_at(first->p)), high, shape, false, type, false);
+      return source_.integers_over(first, high, &shape, type, false);
+    }
   }
   Int choice(const Int& a, NoneType = None, bool replace = true, const Any& p = None) {
     return source_.choice(a, {}, true, replace, p, true)->py_int();
@@ -496,9 +561,14 @@ class RandomState final : public Object {
   bool has_gauss_ = false;
 };
 
-class Generator final : public Object {
+class Generator final : public Object, public core::Stream {
  public:
-  Generator(const Any& seed = None) {
+  Stream& stream() { return *this; }
+  std::uint64_t word() override { return source_.bits.next64(); }
+  double part() override { return random(); }
+  double bell() override { return gauss(); }
+  PYRT_NP_LAWS
+  Generator(const Any& seed = None) : Stream(false) {
     if (seed.is_none()) {
       source_.bits.seed(core::any_words());
       return;
@@ -533,11 +603,22 @@ class Generator final : public Object {
   double standard_normal(NoneType = None) { return gauss(); }
   template <class S>
   Array standard_normal(const S& size) { return normal(0, 1, size); }
+  template <class X, class S = NoneType>
+    requires(!IntLike<X>)
+  Array integers(const X& low, const Any& high = None, const S& size = {}, const Any& type = None, bool endpoint = false) {
+    const Array first = numpy::asarray_of(low);
+    const Dims shape = core::size_or_none(size);
+    constexpr bool alone = std::same_as<S, NoneType>;
+    if (first->shape_.n == 0 && !source_.listed(high)) return source_.integers(int_(first->item_at(first->p)), high, shape, alone, type, endpoint);
+    return source_.integers_over(first, high, alone ? nullptr : &shape, type, endpoint);
+  }
   Array integers(const Int& low, const Any& high = None, NoneType = None, const Any& type = None, bool endpoint = false) {
+    if (source_.listed(high)) return integers(ndarray::number(low.to_i64()), high, None, type, endpoint);
     return source_.integers(low, high, {}, true, type, endpoint);
   }
   template <class S>
   Array integers(const Int& low, const Any& high, const S& size, const Any& type = None, bool endpoint = false) {
+    if (source_.listed(high)) return integers(ndarray::number(low.to_i64()), high, size, type, endpoint);
     return source_.integers(low, high, numpy::dims_of(size), false, type, endpoint);
   }
   Int choice(const Int& a, NoneType = None, bool replace = true, const Any& p = None, bool shuffled = true) {
@@ -609,6 +690,29 @@ PYRT_NP_SHARED(uniform)
 PYRT_NP_SHARED(normal)
 PYRT_NP_SHARED(standard_normal)
 PYRT_NP_SHARED(exponential)
+PYRT_NP_SHARED(standard_exponential)
+PYRT_NP_SHARED(gamma)
+PYRT_NP_SHARED(standard_gamma)
+PYRT_NP_SHARED(beta)
+PYRT_NP_SHARED(chisquare)
+PYRT_NP_SHARED(f)
+PYRT_NP_SHARED(standard_t)
+PYRT_NP_SHARED(standard_cauchy)
+PYRT_NP_SHARED(pareto)
+PYRT_NP_SHARED(weibull)
+PYRT_NP_SHARED(power)
+PYRT_NP_SHARED(laplace)
+PYRT_NP_SHARED(gumbel)
+PYRT_NP_SHARED(logistic)
+PYRT_NP_SHARED(lognormal)
+PYRT_NP_SHARED(rayleigh)
+PYRT_NP_SHARED(triangular)
+PYRT_NP_SHARED(poisson)
+PYRT_NP_SHARED(binomial)
+PYRT_NP_SHARED(negative_binomial)
+PYRT_NP_SHARED(geometric)
+PYRT_NP_SHARED(multinomial)
+PYRT_NP_SHARED(dirichlet)
 PYRT_NP_SHARED(randint)
 PYRT_NP_SHARED(choice)
 PYRT_NP_SHARED(shuffle)

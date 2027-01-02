@@ -27,7 +27,7 @@ PYRT_NP Array binary(Op op, const Operand& x, const Operand& y, ndarray* out) {
       fail("non-broadcastable output operand with shape " + out->shape_.joined() + " doesn't match the broadcast shape " + shape.joined());
     const bool fits = is_float(out->kind) || r == Kind::Bool || (is_integer(out->kind) && is_integer(r) && !(is_signed(r) && is_unsigned(out->kind)));
     if (out->kind != r && !fits)
-      throw_new<TypeError>(Str("Cannot cast ufunc '" + std::string(kOpNames[static_cast<int>(op)]) + "' output from dtype('" + name_of(r) +
+      throw_new<UFuncTypeError>(Str("Cannot cast ufunc '" + std::string(kOpNames[static_cast<int>(op)]) + "' output from dtype('" + name_of(r) +
                                "') to dtype('" + name_of(out->kind) + "') with casting rule 'same_kind'"));
     // a += a[::-1] reads what it overwrites
     const auto shares = [&](const Array& v) { return v.get() != out && (v->base.get() == out || (v->base.get() && v->base.get() == out->base.get()) || out->base.get() == v.get()); };
@@ -135,7 +135,7 @@ PYRT_NP Array ndarray::round(const Int& decimals) const {
   if (!is_float(kind)) {
     if (kind == Kind::Bool) {
       if (n == 0) core::no_float16("round");
-      fail<TypeError>("Cannot cast ufunc 'multiply' output from dtype('float64') to dtype('bool') with casting rule 'same_kind'");
+      fail<UFuncTypeError>("Cannot cast ufunc 'multiply' output from dtype('float64') to dtype('bool') with casting rule 'same_kind'");
     }
     if (n >= 0) return copy()->scalar_if_0d();
     const double by = std::pow(10.0, static_cast<double>(-n));
@@ -211,7 +211,9 @@ PYRT_NP Array add_up(const ndarray& input, unsigned axes, Kind k, bool keepdims)
       };
       if (gather) piece.reserve(static_cast<std::size_t>(std::min(kPiece, a.count())));
       loop<2>(a.shape_, {&r.steps, &a.strides}, {r.out->p, a.p}, [&](std::array<char*, 2> at, std::array<std::int64_t, 2> by, std::int64_t n) {
-        if (by[0] != 0) {
+        if (by[0] == sizeof(T) && by[1] == sizeof(T)) {
+          onto(reinterpret_cast<T*>(at[0]), reinterpret_cast<const T*>(at[1]), n, [](T x, T y) { return x + y; });
+        } else if (by[0] != 0) {
           for (std::int64_t i = 0; i < n; ++i) *reinterpret_cast<T*>(at[0] + i * by[0]) += *reinterpret_cast<const T*>(at[1] + i * by[1]);
         } else if (gather) {
           if (at[0] != into) flush(), into = at[0];
@@ -403,7 +405,7 @@ PYRT_NP Op op_of(BinOp op) {
 PYRT_NP bool can_join(const Any& x) {
   if (x.is_bool() || x.is_int() || x.is_float()) return true;
   Object* o = x.object();
-  return o && (detail::object_cast<ndarray>(o) || is_value<List<Any>>(x) || o->py_type_name() == "tuple");
+  return o && (detail::object_cast<ndarray>(o) || is_plain_list(x) || o->py_type_name() == "tuple");
 }
 PYRT_NP bool compared(const ndarray& a, Op op, const Any& other) {
   if (!can_join(other)) {

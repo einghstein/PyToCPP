@@ -166,6 +166,8 @@ class StubCallMixin(FormatMixin, ExprMixin):
                                    or p.type is FLOAT and self.is_int_enum(t))
         if t is NONE:
             return None if not self.settling else level >= 2
+        if self.wants_contents(p, t):
+            return True
         if isinstance(p, PClass):
             if isinstance(t, TupleT):
                 if p.cls is not self.tuple_cls:
@@ -334,6 +336,8 @@ class StubCallMixin(FormatMixin, ExprMixin):
                 self.error(f"no version of {name}() accepts ({shown})", node)
             return None
         func = binding.func
+        if isinstance(node, ast.Call) and self._pass_contents(node, binding):
+            return None
         env = self.environment(node, func, recv if fresh is None else fresh, (key, id(func)))
         for param, arg in binding.pairs:
             self.match(self.pattern(func, param.ann), self.item_of(arg), arg.node or node,
@@ -348,6 +352,23 @@ class StubCallMixin(FormatMixin, ExprMixin):
         result = self.instance_of(self.pattern(func, func.ret), env, node, (key, id(func)), self_type) \
             if func.ret is not None else NONE
         return binding, result, env
+
+    def _pass_contents(self, node: ast.Call, binding: StubBinding) -> bool:
+        """`json.dumps(config)` with a class based on dict gets its contents; True when it changed the call."""
+        wanted = {id(a.node) for p, a in binding.pairs
+                  if not a.starred and self.wants_contents(self.pattern(binding.func, p.ann), a.type)}
+        if binding.func.module.name == "json":                # it reads values of any type as they are
+            for _, a in binding.pairs:
+                if self.holds_container(a.type, set()):
+                    self.box(a.type)
+        if not wanted:
+            return False
+        node.args = [self.contents(a, self.expr(a)) if id(a) in wanted else a for a in node.args]
+        for k in node.keywords:
+            if id(k.value) in wanted:
+                k.value = self.contents(k.value, self.expr(k.value))
+        self.solver.changed = True
+        return True
 
     def _star_items(self, node: ast.Call, funcs: list[StubFunc], args: list[Arg]) -> bool:
         """`date(*parts)`: gives every parameter an item of its own; True when it changed the call

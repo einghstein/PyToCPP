@@ -83,6 +83,75 @@ PYRT_NP Array ndarray::swapaxes(const Int& a, const Int& b) const {
   std::swap(s[x], s[y]), std::swap(t[x], t[y]);
   return const_cast<ndarray*>(this)->view(p, s, t);
 }
+namespace core {
+// Long lines are sorted digit by digit, from the lowest: the numbers as unsigned ones in the same order.
+template <class T>
+using Digits11 = std::conditional_t<sizeof(T) == 8, std::uint64_t, std::conditional_t<sizeof(T) == 4, std::uint32_t, std::uint16_t>>;
+inline constexpr std::int64_t kLong = 1500;
+template <class T>
+Digits11<T> as_digits(T v) {
+  using U = Digits11<T>;
+  constexpr U top = U(1) << (sizeof(U) * 8 - 1);
+  if constexpr (std::is_floating_point_v<T>) {
+    const U u = std::bit_cast<U>(v);
+    return u & top ? static_cast<U>(~u) : static_cast<U>(u | top);
+  } else if constexpr (std::is_signed_v<T>) return static_cast<U>(static_cast<U>(static_cast<std::make_signed_t<U>>(v)) ^ top);
+  else return static_cast<U>(v);
+}
+template <class T>
+T from_digits(Digits11<T> u) {
+  using U = Digits11<T>;
+  constexpr U top = U(1) << (sizeof(U) * 8 - 1);
+  if constexpr (std::is_floating_point_v<T>) return std::bit_cast<T>(u & top ? static_cast<U>(u ^ top) : static_cast<U>(~u));
+  else if constexpr (std::is_signed_v<T>) return static_cast<T>(static_cast<std::make_signed_t<U>>(u ^ top));
+  else return static_cast<T>(u);
+}
+// Sorts from[0..n) with the help of spare[0..n); the result is in `from`.  Equal keys stay in their order.
+template <class U, class E, class F>
+void by_digits(E*& from, E*& spare, std::int64_t n, F key) {
+  constexpr int kBits = 11, kTurns = (static_cast<int>(sizeof(U)) * 8 + kBits - 1) / kBits;
+  using Counts = std::array<std::array<std::int64_t, 1 << kBits>, kTurns>;
+  const auto counts = std::make_unique<Counts>();
+  for (std::int64_t i = 0; i < n; ++i)
+    for (int t = 0; t < kTurns; ++t) ++(*counts)[t][key(from[i]) >> (t * kBits) & ((1 << kBits) - 1)];
+  for (int t = 0; t < kTurns; ++t) {
+    auto& c = (*counts)[t];
+    if (c[key(from[0]) >> (t * kBits) & ((1 << kBits) - 1)] == n) continue;            // all have this digit
+    std::int64_t at = 0;
+    for (std::int64_t& x : c) at += std::exchange(x, at);
+    for (std::int64_t i = 0; i < n; ++i) spare[c[key(from[i]) >> (t * kBits) & ((1 << kBits) - 1)]++] = from[i];
+    std::swap(from, spare);
+  }
+}
+template <class T>
+void sort_line(T* p, std::int64_t n) {
+  if constexpr (std::same_as<T, bool>) std::sort(p, p + n);
+  else if (n < kLong) std::sort(p, p + n);
+  else {
+    using U = Digits11<T>;
+    const auto space = std::make_unique_for_overwrite<U[]>(static_cast<std::size_t>(2 * n));
+    U *from = space.get(), *spare = from + n;
+    for (std::int64_t i = 0; i < n; ++i) from[i] = as_digits(p[i]);
+    by_digits<U>(from, spare, n, [](U u) { return u; });
+    for (std::int64_t i = 0; i < n; ++i) p[i] = from_digits<T>(from[i]);
+  }
+}
+PYRT_NP void sort_numbers(Kind k, char* p, std::int64_t n) {
+  visit(k, [&](auto t) { sort_line(reinterpret_cast<decltype(t)*>(p), n); });
+}
+PYRT_NP Array unique_values(const Array& a) {
+  const Array sorted = a->copy()->reshaped({-1});
+  sorted->sort();
+  std::int64_t n = sorted->count(), m = 0;
+  visit(a->kind, [&](auto t) {
+    using T = decltype(t);
+    T* v = reinterpret_cast<T*>(sorted->p);
+    for (std::int64_t i = 0; i < n; ++i)
+      if (i == 0 || (v[i] != v[m - 1] && (v[i] == v[i] || v[m - 1] == v[m - 1]))) v[m++] = v[i];
+  });
+  return sorted->view(sorted->p, {m}, sorted->strides)->copy();
+}
+}  // namespace core
 PYRT_NP void ndarray::sort(const Int& axis, const Any&) {
   if (!writeable) fail("sort array is read-only");
   const int along = core::axis_in(axis.to_i64(), shape_.n);
@@ -93,7 +162,7 @@ PYRT_NP void ndarray::sort(const Int& axis, const Any&) {
       for (std::int64_t i = 0; i < n; ++i) line.data[i] = *reinterpret_cast<const T*>(from + i * step);
       T* end = line.data.get() + n;
       if constexpr (std::is_floating_point_v<T>) end = std::partition(line.data.get(), end, [](T v) { return !std::isnan(v); });   // nan comes last
-      std::sort(line.data.get(), end);
+      core::sort_line(line.data.get(), end - line.data.get());
       for (std::int64_t i = 0; i < n; ++i) *reinterpret_cast<T*>(to + i * step) = line.data[i];
     });
   });
@@ -106,7 +175,24 @@ PYRT_NP Array ndarray::argsort(const Any& axis, const Any&) const {
     using T = decltype(t);
     struct Pair { T key; std::int64_t at; };
     std::vector<Pair> order(static_cast<std::size_t>(shape_[along]));
+    using U = core::Digits11<T>;
+    struct Place { U key; std::uint32_t at; };
+    std::vector<Place> places, spare;
+    if (shape_[along] >= core::kLong && shape_[along] < (std::int64_t(1) << 32) && !std::same_as<T, bool>) places.resize(order.size()), spare.resize(order.size());
     core::lines(*this, along, *out, 1, [&](const char* from, std::int64_t step, std::int64_t n, char* to) {
+      if (!places.empty()) {
+        for (std::int64_t i = 0; i < n; ++i) {
+          T v = *reinterpret_cast<const T*>(from + i * step);
+          U key = 0;
+          if constexpr (std::is_floating_point_v<T>) key = std::isnan(v) ? std::numeric_limits<U>::max() : core::as_digits<T>(v == 0 ? T(0) : v);   // -0.0 is 0.0
+          else if constexpr (!std::same_as<T, bool>) key = core::as_digits<T>(v);
+          places[static_cast<std::size_t>(i)] = {key, static_cast<std::uint32_t>(i)};
+        }
+        Place *a = places.data(), *b = spare.data();
+        core::by_digits<U>(a, b, n, [](const Place& p) { return p.key; });
+        for (std::int64_t i = 0; i < n; ++i) *reinterpret_cast<std::int64_t*>(to + i * out->strides[along]) = a[i].at;
+        return;
+      }
       for (std::int64_t i = 0; i < n; ++i) order[i] = {*reinterpret_cast<const T*>(from + i * step), i};
       std::sort(order.begin(), order.end(), [](const Pair& a, const Pair& b) {                // equal ones stay in their order
         return core::before<T>(a.key, b.key) || (!core::before<T>(b.key, a.key) && a.at < b.at);

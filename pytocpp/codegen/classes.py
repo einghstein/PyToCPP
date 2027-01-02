@@ -6,6 +6,7 @@ from typing import Optional
 
 from ..model import ClassInfo, FuncInfo, ParamInfo, StubClass, VarInfo
 from ..types import ANY, INT, NONE, STR, type_of
+from .attribute_order import Unordered, attribute_order
 from .base import EmitterBase
 from .bridges import OWN_ATTRIBUTES, OWN_STR, Bridge
 from .comments import docstring_lines
@@ -30,6 +31,12 @@ class ClassMixin(EmitterBase):
     def class_declaration(self, cls: ClassInfo, out: Writer) -> None:
         comments = self.gen.comments[cls.module]
         self._check_roots(cls)
+        if cls.find_method("__getattr__") is not None:        # reading an attribute that is not there yet calls it
+            try:
+                attribute_order(self.gen.program, cls)
+            except Unordered as reason:
+                raise self.error(f"__getattr__ is supported only if __init__ sets every attribute of the class: {reason}",
+                                 cls.node) from None
         for text in docstring_lines(cls.node):
             out.line(text)
         bases = [b for b in cls.bases if not (b.is_stub and b.is_object)]
@@ -122,6 +129,11 @@ class ClassMixin(EmitterBase):
         return [f"py::EnumOf<{', '.join(args)}>"]
 
     def _data_members(self, cls: ClassInfo, out: Writer) -> None:
+        if "pickle" in self.gen.program.stub_modules:
+            add = "add_tuple" if cls.is_namedtuple else "add"
+            out.line(f"inline static const bool py_pickles = py::pickle::{add}<{cls.cpp_name}>();")
+            if {"append", "extend", "__setitem__"} & set(cls.methods) and not (cls.name.startswith("_") and "_contents" in cls.fields):
+                out.line("static constexpr bool py_fills_itself = true;")
         comments = self.gen.comments[cls.module]
         notes: dict[str, tuple[list[str], Optional[str]]] = {}
         last = cls.node.lineno
@@ -165,6 +177,8 @@ class ClassMixin(EmitterBase):
                 if literal is not None and source.assign_count <= 1:
                     start = "" if literal.code == "py::None" else \
                         f" = {self.types.convert(literal, info.var).code}"
+            if name == "_contents" and getattr(cls.node, "container", None):
+                start = f" = {self.types.slot(info.var)}::make()"
             out.line(f"{self.types.slot(info.var)} {info.cpp_name}{start};"
                      + (f"  {note}" if note else ""))
         if cls in self.gen.program.listed_classes and (cls.several_bases or all(b.is_stub for b in cls.bases)):

@@ -392,7 +392,7 @@ def _precompiled_header(
 
 
 NUMPY_HEADER = "pyrt/mod_numpy.hpp"
-_NUMPY_PARTS = (1, 2, 3)                    # see PYRT_NUMPY_OBJECT in mod_numpy_core.hpp
+_NUMPY_PARTS = (1, 2, 3, 4)                 # see PYRT_NUMPY_OBJECT in mod_numpy_core.hpp
 
 
 def uses_numpy(sources: Iterable[str]) -> bool:
@@ -420,7 +420,7 @@ def _numpy_objects(config: Config, runtime: Runtime, defines: list[str], flags: 
         with _locked(cache_dir() / "pch" / f"{key}.lock"):
             if not finished():
                 folder.mkdir(parents=True, exist_ok=True)
-                with ThreadPoolExecutor(max(1, min(config.jobs, len(objects)))) as pool:
+                with ThreadPoolExecutor(max(1, min(config.jobs, 3))) as pool:
                     list(pool.map(make, _NUMPY_PARTS, objects))
     _touch(folder)
     return [str(o) for o in objects]

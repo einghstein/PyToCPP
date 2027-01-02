@@ -73,7 +73,7 @@ bool visit_container(const Any& x, F&& f) {
     f(cast<H>(x));
     return true;
   };
-  if (x.object() && x.object()->py_is_tuple()) return false;
+  if (x.object() && (x.object()->py_is_tuple() || !x.object()->py_container().empty())) return false;
   return try_as(std::type_identity<List<Any>>()) || try_as(std::type_identity<Counter<Any>>()) || try_as(std::type_identity<Dict<Any, Any>>()) ||
          try_as(std::type_identity<Set<Any>>()) || try_as(std::type_identity<VTuple<Any>>()) ||
          try_as(std::type_identity<FrozenSet<Any>>()) || try_as(std::type_identity<Deque<Any>>());

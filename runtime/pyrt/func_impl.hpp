@@ -162,7 +162,7 @@ inline Any FuncMeta::computed() {
 }
 template <class T, class F>
 T given(const Any& argument, F&& make_default) {
-  if (argument.object() && argument.object() == FuncMeta::computed().object()) return to_value<T>(make_default());
+  if (left_out(argument)) return to_value<T>(make_default());
   return cast<T>(argument);
 }
 

@@ -664,6 +664,10 @@ inline bool is_a(const Any& x, std::string_view abc) {
   if (x.is_str()) return builtin_is_a("str", abc);
   return x.object() ? x.object()->py_is_a(abc) : abc == "Hashable";
 }
+inline Any Object::py_contents() {
+  throw_error<SystemError>("the items of a '" + py_type_name().to_std() + "' are needed as dynamic values here (please report it)");
+}
+
 inline bool Object::py_is_a(std::string_view abc) {
   const std::string type = py_type_name().to_std();
   return builtin_is_a(type, abc) || (abc == "Iterable" && py_hasattr("__iter__")) || (abc == "Iterator" && py_hasattr("__next__"));

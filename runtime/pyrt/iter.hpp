@@ -962,6 +962,10 @@ struct ContainerTraits {
   static H unbox(const Any& x) {
     if (x.is_none()) return H();
     auto* p = dynamic_cast<Obj*>(x.object());
+    if (!p && x.object() && !x.object()->py_container().empty()) {  // class Stack(list)
+      const Any items = x.object()->py_contents();
+      if ((p = dynamic_cast<Obj*>(items.object()))) return H(p);
+    }
     if (!p) [[unlikely]] throw_expected(H::py_name, x);
     return H(p);
   }

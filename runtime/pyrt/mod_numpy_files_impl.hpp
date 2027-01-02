@@ -127,7 +127,8 @@ PYRT_NP Array best_so_far(const Array& given, const Any& axis, bool most) {
   return out;
 }
 }  // namespace core
-PYRT_NP void save(const Any& file, const Any& data) {
+namespace core {
+PYRT_NP std::string npy_bytes(const Any& data) {
   const Array a = asarray_of(data)->copy();
   std::string shape = "(";
   for (int i = 0; i < a->shape_.n; ++i) shape += std::to_string(a->shape_[i]) + (i + 1 < a->shape_.n ? ", " : a->shape_.n == 1 ? "," : "");
@@ -139,6 +140,11 @@ PYRT_NP void save(const Any& file, const Any& data) {
   out += static_cast<char>(head.size() >> 8);
   out += head;
   out.append(a->p, static_cast<std::size_t>(a->count() * size_of(a->kind)));
+  return out;
+}
+}  // namespace core
+PYRT_NP void save(const Any& file, const Any& data) {
+  const std::string out = core::npy_bytes(data);
   if (!core::is_path(file)) return void(file.call_method("write", Bytes(out)));
   std::string name = core::path_of(file).to_std();
   if (!name.ends_with(".npy")) name += ".npy";
@@ -153,9 +159,13 @@ PYRT_NP Array load(const Any& file) {
     data = f->read();
     f->close();
   } else data = cast<Bytes>(file.call_method("read"));
-  const std::string_view s = data.view();
+  if (data.view().starts_with("PK")) fail("PyToCPP: np.load: this is a .npz file, which the translator could not see: write the name as a text ending in .npz");
+  return core::npy_array(data.view());
+}
+namespace core {
+PYRT_NP Array npy_array(std::string_view s) {
   if (s.empty()) fail<EOFError>("No data left in file");
-  if (!s.starts_with("\x93NUMPY")) fail(s.starts_with("PK") ? "PyToCPP: np.load reads .npy files, not .npz" : "This file contains pickled (object) data. If you trust the file you can load it unsafely using the `allow_pickle=` keyword argument or `pickle.load()`.");
+  if (!s.starts_with("\x93NUMPY")) fail("This file contains pickled (object) data. If you trust the file you can load it unsafely using the `allow_pickle=` keyword argument or `pickle.load()`.");
   const auto byte = [&](std::size_t i) { return i < s.size() ? static_cast<std::size_t>(static_cast<unsigned char>(s[i])) : 0; };
   const bool longer = byte(6) > 1;
   const std::size_t from = longer ? 12 : 10, size = byte(8) + (byte(9) << 8) + (longer ? (byte(10) << 16) + (byte(11) << 24) : 0);
@@ -188,6 +198,7 @@ PYRT_NP Array load(const Any& file) {
   if (bytes) std::memcpy(out->p, s.data() + from + size, bytes);
   return fortran ? out->T() : out;
 }
+}  // namespace core
 PYRT_NP void savetxt(const Any& file, const Any& data, const Any& fmt, const Str& delimiter, const Str& newline,
                     const Str& header, const Str& footer, const Str& comments) {
   Array a = asarray_of(data);

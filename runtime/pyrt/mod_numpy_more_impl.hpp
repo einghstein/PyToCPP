@@ -101,12 +101,41 @@ PYRT_NP Array einsum(const std::string& given, std::vector<Array> list) {
   std::string text;
   for (char c : given)
     if (c != ' ') text += c;
-  if (text.find("...") != std::string::npos) fail("PyToCPP: '...' in np.einsum is not supported");
+  // '...' stands for the axes without a letter: they get the labels \x01, \x02 ..., counted from the last one.
+  std::string rest;
+  if (text.find("...") != std::string::npos) {
+    const std::size_t end = std::min(text.find("->"), text.size());
+    std::string changed;
+    std::size_t from = 0;
+    for (std::size_t i = 0; from <= end; ++i) {
+      const std::size_t to = std::min(text.find(',', from), end);
+      std::string part = text.substr(from, to - from);
+      if (const std::size_t dots = part.find("..."); dots != std::string::npos && i < list.size()) {
+        const int letters = static_cast<int>(part.size()) - 3, n = list[i]->shape_.n - letters;
+        if (n < 0) fail("einstein sum subscripts string contains too many subscripts for operand " + std::to_string(i));
+        std::string labels;
+        for (int k = n; k > 0; --k) labels += static_cast<char>(kMaxDims + 1 - k);
+        if (labels.size() > rest.size()) rest = labels;
+        part.replace(dots, 3, labels);
+      }
+      changed += (i ? "," : "") + part;
+      from = to + 1;
+    }
+    if (end < text.size()) {
+      std::string out = text.substr(end);
+      if (const std::size_t dots = out.find("..."); dots != std::string::npos) out.replace(dots, 3, rest);
+      else if (!rest.empty())
+        fail("output has more dimensions than subscripts given in einstein sum, but no '...' ellipsis provided to broadcast the extra dimensions.");
+      changed += out;
+    }
+    text = changed;
+  }
   const std::size_t arrow = text.find("->");
   std::vector<std::string> in{""};
   for (char c : text.substr(0, arrow)) {
     if (c == ',') in.push_back("");
-    else if (std::isalpha(static_cast<unsigned char>(c))) in.back() += c;
+    else if (std::isalpha(static_cast<unsigned char>(c)) || (c > 0 && c <= kMaxDims)) in.back() += c;
+    else if (c == '.') fail("einstein sum subscripts string contains a '.' that is not part of an ellipsis ('...') in operand " + std::to_string(in.size() - 1));
     else fail(std::string("invalid subscript '") + c + "' in einstein sum subscripts string, subscripts must be letters");
   }
   if (in.size() != list.size()) fail(in.size() > list.size() ? "more operands provided to einstein sum function than specified in the subscripts string"
@@ -128,7 +157,7 @@ PYRT_NP Array einsum(const std::string& given, std::vector<Array> list) {
   }
   if (arrow == std::string::npos) {
     for (const auto& [c, use] : labels)
-      if (use.first == 1) out += c;
+      if (use.first == 1 || c <= kMaxDims) out += c;
   } else out = text.substr(arrow + 2);
   std::string order = out;
   for (std::size_t i = 0; i < out.size(); ++i) {

@@ -504,8 +504,18 @@ class FlowMixin(EmitterBase):
                 return [p.name for p in base.dataclass_fields if p.init and p.kind == "pos"]
         raise self.error(f"{cls.name}() accepts no positional patterns", node)
 
+    @staticmethod
+    def _inside(node: ast.pattern, subject: Ex, tests: list[str]) -> Ex:
+        """The list or dict in an object whose class is based on one."""
+        contents = getattr(node, "contents", None)
+        if contents is None or not isinstance(subject.ty, InstT):
+            return subject
+        tests.append(f"!py::is_none({subject.code})")
+        return Ex(f"{subject.paren(P_PRIMARY)}->_contents", contents)
+
     def _sequence_pattern(self, node: ast.MatchSequence, subject: Ex, tests: list[str],
                           binds: list) -> None:
+        subject = self._inside(node, subject, tests)
         patterns = node.patterns
         star = next((i for i, p in enumerate(patterns) if isinstance(p, ast.MatchStar)), None)
         ty = subject.ty
@@ -540,6 +550,7 @@ class FlowMixin(EmitterBase):
 
     def _mapping_pattern(self, node: ast.MatchMapping, subject: Ex, tests: list[str],
                          binds: list) -> None:
+        subject = self._inside(node, subject, tests)
         ty = subject.ty
         if ty is ANY:
             tests.append(f"{subject.code}.is<py::Dict<py::Any, py::Any>>()")

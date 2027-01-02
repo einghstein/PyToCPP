@@ -228,6 +228,12 @@ class ClassInfo:
         """Where the value of value_kind is: in a member's `value`, or in the text of a `class Name(str)`."""
         return "value" if self.is_enum else "_str_value"
 
+    @property
+    def container(self) -> Optional[str]:
+        """"list", "dict", "OrderedDict" or "defaultdict" for a class based on one; see container_classes.py."""
+        return next((kind for c in self.mro if not c.is_stub
+                     and (kind := getattr(c.node, "container", None)) is not None), None)
+
     def all_subclasses(self) -> list["ClassInfo"]:
         out: list[ClassInfo] = []
         for s in self.subclasses:

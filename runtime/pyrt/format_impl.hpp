@@ -656,10 +656,10 @@ std::string percent_apply(std::string_view s, const T& x, bool raw) {
     if constexpr (std::same_as<T, Any>)
       if (x.template is<VTuple<Any>>()) return percent_apply(s, detail::tuple_items(x), raw);
     if constexpr (requires { x->py_is_tuple(); })              // a named tuple
-      if (x.get() && x->py_is_tuple()) return percent_apply(s, Any(x), raw);
+      if (x.get() && (x->py_is_tuple() || !x->py_container().empty())) return percent_apply(s, Any(x), raw);
     if constexpr (is_dict<T> || std::same_as<T, Any>) {
       const Any boxed(x);
-      const bool mapping = is_dict<T> || (boxed.is_object() && type_name_std(boxed) == "dict");
+      const bool mapping = is_dict<T> || (boxed.is_object() && (type_name_std(boxed) == "dict" || (!boxed.object()->py_container().empty() && boxed.object()->py_container() != "list")));
       return percent_format(s, {FmtArg::of(x)}, mapping ? &boxed : nullptr, raw);
     } else {
       return percent_format(s, {FmtArg::of(x)}, nullptr, raw);

@@ -141,6 +141,8 @@ def class_abcs(cls) -> set[str]:
             out |= set(BUILTIN.get(base.name, "").split())
         elif (name := getattr(base.node, "abc", None)) is not None:
             out |= {name, _PARENTS.get(name, name)}
+    if cls.container:
+        out |= set(BUILTIN[cls.container].split())
     if cls.is_namedtuple:
         out |= set(BUILTIN["tuple"].split())
     return out

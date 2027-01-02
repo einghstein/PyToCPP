@@ -133,7 +133,8 @@ class BridgeMixin(EmitterBase):
         if cls.qualname != cls.name:
             out.append(Bridge("py::Str", "py_type_qualname",
                               body=[f"return {string_literal(cls.qualname)};"]))
-        if any(not c.is_stub and not c.module.is_main for c in cls.mro):
+        foreign = cls.is_exception or any(c.is_stub and c.module not in ("builtins", "enum", "abc", "typing") for c in cls.mro)
+        if foreign or any(not c.is_stub and not c.module.is_main for c in cls.mro):
             name = "__main__" if cls.module.is_main else cls.module.name
             out.append(Bridge("std::string_view", "py_module",
                               body=[f"return {string_literal(name)};"]))
@@ -156,6 +157,7 @@ class BridgeMixin(EmitterBase):
         self._containers(own, out)
         self._operators(cls, own, out)
         self._generated(cls, out)
+        self._based_on_container(cls, out)
         self._dynamic_names(cls, out)
         abcs = class_abcs(cls)
         if (self.gen.asks_abcs or "Mapping" in abcs) and (abcs := sorted(abcs)) != ["Hashable"]:
@@ -166,7 +168,33 @@ class BridgeMixin(EmitterBase):
             self._listing(cls, out)
         if any(m.split(".")[0] == "copy" for m in self.gen.program.stub_modules) and not cls.is_enum:
             self._copying(cls, out)
+        if "pickle" in self.gen.program.stub_modules and not cls.is_enum:
+            self._pickling(cls, out)
         return out
+
+    def _pickling(self, cls: ClassInfo, out: list[Bridge]) -> None:
+        """The attributes for pickle; see the top of mod_pickle.hpp."""
+        if cls.is_namedtuple:
+            names = [(i.cpp_name, self.types.slot(i.var)) for i in cls.fields.values()]
+            items = ", ".join(f"py::Any({n})" for n, _ in names)
+            out.append(Bridge("py::VTuple<py::Any>", "py_items", "", [f"return py::VTuple<py::Any>{{{items}}};"],
+                              override=False))
+            made = ["const auto x = py::cast<py::VTuple<py::Any>>(items);", f"const py::Ref<{cls.cpp_name}> made(new {cls.cpp_name}());",
+                    *(f"from.restore(made->{n}, x[{i}]);" for i, (n, _) in enumerate(names)), "return made;"]
+            out.append(Bridge(f"py::Ref<{cls.cpp_name}>", "py_from_items",
+                              "const py::Any& items, py::pickle::Loader& from", made, override=False, static=True))
+            return
+        bases = [self.class_ref(b) for b in cls.bases if not b.is_stub]
+        fields = list(cls.fields.values())
+        unused = "" if bases or fields else "[[maybe_unused]] "
+        out.append(Bridge("void", "py_get_state", f"{unused}py::pickle::Pickler& to",
+                          [*(f"{b}::py_get_state(to);" for b in bases),
+                           *(f"to.field({string_literal(i.name)}, {i.cpp_name});" for i in fields)], override=False))
+        out.append(Bridge("bool", "py_set_state", f"{unused}std::string_view field, {unused}const py::Any& value, "
+                          f"{unused}py::pickle::Loader& from",
+                          [*(f"if (field == {string_literal(i.name)}) return from.restore({mine(i.cpp_name)}, value), true;" for i in fields),
+                           *(f"if ({b}::py_set_state(field, value, from)) return true;" for b in bases), "return false;"],
+                          override=False))
 
     def _listing(self, cls: ClassInfo, out: list[Bridge]) -> None:
         """The attributes for vars(x), one by one."""
@@ -192,15 +220,38 @@ class BridgeMixin(EmitterBase):
     def _copying(self, cls: ClassInfo, out: list[Bridge]) -> None:
         """copy.copy() and copy.deepcopy(); see the top of mod_copy.hpp."""
         name = cls.cpp_name
-        fields = [f"py::copy_field({info.cpp_name}, from.{info.cpp_name}, memo);"
-                  for info in cls.fields.values()]
+        fields = [f"py::copy_field({info.cpp_name}, from.{info.cpp_name}, memo);" if key != "_contents" else
+                  f"if (memo) py::copy_field({info.cpp_name}, from.{info.cpp_name}, memo); "
+                  f"else {info.cpp_name} = from.{info.cpp_name}.copy();" for key, info in cls.fields.items()]
+        if cls.container:                                     # CPython fills the copy through these methods
+            asked = ("append", "extend", "__iter__") if cls.container == "list" else ("__setitem__", "__iter__", "items")
+            for method in asked:
+                func = cls.find_method(method)
+                if func is not None and func.cls is not None and getattr(func.cls.node, "container", None) is None:
+                    text = f"copying a '{cls.name}', whose class defines {method}, is not supported"
+                    fields = [f"py::throw_error<py::NotImplementedError>({string_literal(text)});"]
+                    break
         bases = [f"{self.class_ref(b)}::py_copy_fields(from, memo);" for b in cls.bases
                  if not b.is_stub]
         out.append(Bridge("py::Ref<py::Object>", "py_copy", "py::CopyMemo* memo",
-                          ["return py::copy_object(this, memo);"]))
+                          [*self._copy_hooks(cls), "return py::copy_object(this, memo);"]))
         unused = "" if bases or fields else "[[maybe_unused]] "
         out.append(Bridge("void", "py_copy_fields", f"{unused}const {name}& from, "
                           f"{unused}py::CopyMemo* memo", [*bases, *fields], override=False))
+
+    def _copy_hooks(self, cls: ClassInfo) -> list[str]:
+        """The copy module asks __getattr__ for __deepcopy__ and __setstate__, the latter on an object without fields."""
+        hook = cls.find_method("__getattr__")
+        if hook is None or hook.kind != "method" or cls.find_method("__copy__") or cls.find_method("__deepcopy__"):
+            return []
+        text = f"copying a '{cls.name}', whose class defines __getattr__, is not supported"
+        refuse = f"py::throw_error<py::NotImplementedError>({string_literal(text)});"
+        if any(key != "_contents" for c in cls.mro if not c.is_stub for key in c.fields):
+            return [refuse]
+        answer = self.types.convert(self._result(hook, 'py::Str("__deepcopy__")'), ANY).code
+        return ["if (memo) {", "    bool found = false;", "    try {", f"        found = !py::is_none(py::Any({answer}));",
+                "    } catch (const py::Raised& error) {", "        if (!error.is<py::AttributeError>()) throw;", "    }",
+                f"    if (found) {refuse}", "}"]
 
     @staticmethod
     def _inherited_bridge(func: FuncInfo) -> bool:
@@ -380,6 +431,31 @@ class BridgeMixin(EmitterBase):
         values = ", ".join(prefix + n if prefix else mine(n) for n in names)
         return f"py::Tuple<{types}>{{{values}}}"
 
+    def _based_on_container(self, cls: ClassInfo, out: list[Bridge]) -> None:
+        """What a class based on list or dict has from there; see container_classes.py."""
+        kind = getattr(cls.node, "container", None)
+        reads = [n for n in ("__iter__", "items", "keys") if n in cls.methods]
+        if kind is None:
+            if cls.container and reads:                       # CPython calls these where ours would not
+                text = f"the C++ library cannot read a '{cls.name}' here, because its class has its own {reads[0]}()"
+                out.append(Bridge("py::Any", "py_contents", body=[
+                    f"py::throw_error<py::NotImplementedError>({string_literal(text)});"]))
+            if cls.container in ("list", "dict") and "__repr__" in cls.methods:
+                out.append(Bridge("bool", "py_plain_repr", body=["return false;"]))
+            return
+        items = mine("_contents")
+        if kind in ("list", "dict"):
+            out.append(Bridge("bool", "py_plain_repr", body=["return true;"]))
+        out.append(Bridge("std::string_view", "py_container", body=[f'return "{kind}";']))
+        if cls in self.gen.program.reachable:
+            out.append(Bridge("py::Any", "py_contents", body=[f"return py::Any({items});"]))
+        out.append(Bridge("bool", "py_eq", _ANY_PARAM, [f"return py::eq({items}, other);"]))
+        if kind == "list":
+            for name, bridge in _ORDER.items():
+                out.append(Bridge("bool", bridge, _ANY_PARAM, [f"return py::{name.strip('_')}({items}, other);"]))
+        out.append(Bridge("py::Int", "py_hash", body=[
+            'py::throw_error<py::TypeError>("unhashable type: \'" + py_type_name().to_std() + "\'");']))
+
     def _generated(self, cls: ClassInfo, out: list[Bridge]) -> None:
         if getattr(cls.node, "is_tuple_class", False):
             out.append(Bridge("bool", "py_is_tuple", body=["return true;"]))
@@ -530,10 +606,19 @@ class BridgeMixin(EmitterBase):
             base = next((self.class_ref(b) for b in cls.stub_bases()
                          if b.name in OWN_ATTRIBUTES or not b.is_exception),
                         "py::BaseException" if cls.is_exception else "py::Object")
-        if reads or guard:
+        hook, special = own_methods.get("__getattr__"), 'name.starts_with("__") && name.ends_with("__")'
+        asked = ""
+        if hook is not None and hook.kind == "method":        # only for what the object does not have
+            asked = self.types.convert(self._result(hook, "py::Str(name)"), ANY).code
+        if reads or guard or asked:
             body = guard + [f'if (name == "{n}") return {code};' for n, code in reads]
-            out.append(Bridge("py::Any", "py_getattr", "std::string_view name",
-                              [*body, f"return {base}::py_getattr(name);"]))
+            last = f"return {base}::py_getattr(name);"
+            if asked:                                         # the runtime asks for names like __round__ itself
+                tried = [] if base == "py::Object" else ["try {", f"    {last}", "} catch (const py::Raised& error) {",
+                                                         "    if (!error.is<py::AttributeError>()) throw;", "}"]
+                body += [f"if ({special}) {last}", *tried, *self._left_out(cls)]
+                last = f"return {asked};"
+            out.append(Bridge("py::Any", "py_getattr", "std::string_view name", [*body, last]))
         by_name = "dataclass_replace_by_name" in self.gen.record_calls
         copies = cls.is_dataclass and (by_name or "dataclass_replace" in self.gen.record_calls and self.has_relatives(cls))
         known = ["__replace__"] * copies + [n for n, _ in reads] + ["__call__"] * ("__call__" in own_methods)      # for callable(x)
@@ -541,7 +626,12 @@ class BridgeMixin(EmitterBase):
         if known or guard:
             test = " || ".join([*(f'name == "{n}"' for n in known), f"{base}::py_hasattr(name)"])
             out.append(Bridge("bool", "py_hasattr", "std::string_view name", [*guard, f"return {test};"]))
-        if writes or guard:
+        setter = own_methods.get("__setattr__")
+        if setter is not None:
+            value = self.types.convert(Ex("value", ANY), setter.params[1].info.var).code
+            out.append(Bridge("void", "py_setattr", "std::string_view name, const py::Any& value",
+                              [*guard, f"{self._result(setter, f'py::Str(name), {value}').code};"]))
+        elif cls.find_method("__setattr__") is None and (writes or guard):
             out.append(Bridge("void", "py_setattr", "std::string_view name, const py::Any& value",
                               [*guard, *writes, f"{base}::py_setattr(name, value);"]))
         calls = [f'if (name == "{n}") return {self._bound_call(f)};'
@@ -561,10 +651,25 @@ class BridgeMixin(EmitterBase):
                              f"'{cls.name}', which has its own __init__\");")
             else:
                 calls += self._replace_call(cls, "__replace__", f"{cls.name}.__init__")
+        if asked:
+            above = sorted({n for c in cls.mro[1:] for n in (
+                c.methods if c.is_stub else (*c.methods, *c.fields, *c.properties, *c.class_attrs)) if not n.startswith("__")})
+            known = " && ".join([f"!({special})", *(f'name != "{n}"' for n in above)])
+            calls.append(f"if ({known}) return py_getattr(name).call_args(args);")
         if calls:
             out.append(Bridge("py::Any", "py_call_method",
                               "std::string_view name, const py::Args& args",
                               [*calls, f"return {base}::py_call_method(name, args);"]))
+
+    def _left_out(self, cls: ClassInfo) -> list[str]:
+        """Methods of dict or list that the C++ class does not have, because nothing mentions them."""
+        like = {None: object, "list": list}.get(cls.container, dict)
+        names = [n for n in dir(like) if not n.startswith("__") and cls.find_method(n) is None]
+        if not names:
+            return []
+        text = string_literal(f" of '{cls.name}' objects is not in the C++ program")
+        return [f"for (const char* missing : {{{', '.join(map(string_literal, names))}}})",
+                f"    if (name == missing) py::throw_error<py::NotImplementedError>(std::string(name) + {text});"]
 
     def _replace_call(self, cls: ClassInfo, method: str, shown: str) -> list[str]:
         """A copy of an object whose class is only known at run time."""

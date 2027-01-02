@@ -366,6 +366,10 @@ class EngineBase:
                 func = cls.methods.get(name)
                 if func is not None and len(func.params) == 1:
                     self.flow(InstT(self.root_class(cls)), func.params[0].info.var)
+        if "pickle" in self.program.stub_modules:             # load() returns objects of any class
+            for cls in self.program.classes:
+                if str(_LIBRARY) not in cls.module.path:
+                    self.box(InstT(cls))
         boxed = set()
         for cls in list(self.solver.boxed):
             boxed.add(cls)
@@ -387,6 +391,8 @@ class EngineBase:
         for cls in self.program.classes:
             if cls not in self.reach():
                 continue
+            if "_contents" in cls.fields:                     # py_contents() gives it to the runtime
+                self.box(cls.fields["_contents"].var)
             attrs = self.program.attrs_of(cls)
             for name in sorted(self.program.dynamic_methods | attrs):
                 if name in cls.methods:
@@ -488,6 +494,7 @@ class EngineBase:
             todo.extend(child_statements(node))
 
     def finalise(self) -> None:
+        self.link_unused()                                    # type: ignore[attr-defined]
         # Functions nobody calls: their unannotated parameters can be anything.
         self.find_uncalled()
         for func in self.program.functions:

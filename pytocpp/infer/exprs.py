@@ -16,6 +16,7 @@ from ..types import (
     ANY, BOOL, BOTTOM, FLOAT, INT, NONE, STR, ClassT, Con, FuncT, InstT, ModuleT, OneOf, TupleT, Type, Var, alike,
 )
 from .classes import member
+from .container_uses import COMPARISONS
 from .engine import REFERENCES, FuncRef, SpecialRef, StubRef
 from .operators import OperatorMixin
 from .reach import is_rebound
@@ -372,6 +373,10 @@ class ExprMixin(OperatorMixin):
         """`for target in iterable` of a loop or comprehension."""
         self._constant_names(iterable, target)
         t = self.ref(iterable)
+        plain = self.contents(iterable, t, "__iter__")
+        if plain is not iterable:
+            holder.iter, t = plain, self.expr(plain)
+            iterable = plain
         if isinstance(t, REFERENCES) and not (isinstance(t, ClassT) and not t.cls.is_stub
                                               and t.cls.is_enum):
             t = self.expr(iterable)
@@ -419,6 +424,11 @@ class ExprMixin(OperatorMixin):
     # -- operators -----------------------------------------------------------
     def x_BinOp(self, node: ast.BinOp) -> Type:
         left, right = self.expr(node.left), self.expr(node.right)
+        kind = {ast.Add: "list", ast.BitOr: "dict"}.get(type(node.op), "")
+        if kind and self.is_con(left, kind) and self.contents(node.right, right) is not node.right \
+                and self.dunder(right, f"__r{'add' if kind == 'list' else 'or'}__") is None:
+            node.right = self.contents(node.right, right)     # type: ignore[assignment]
+            right = self.expr(node.right)
         return self.binary(node, node.op, left, right, node.right)
 
     def x_UnaryOp(self, node: ast.UnaryOp) -> Type:
@@ -443,8 +453,15 @@ class ExprMixin(OperatorMixin):
         calls, result = [], self.slot(node, "join")
         node.dynamic = False                                  # type: ignore[attr-defined]
         left = self.comparable(node.left)
-        for op, right_node in zip(node.ops, node.comparators):
+        if not isinstance(node.ops[0], (ast.Is, ast.IsNot, ast.In, ast.NotIn)):
+            left, node.left = self._compared(left, node.left)
+        for i, op in enumerate(node.ops):
+            right_node = node.comparators[i]
             right = self.comparable(right_node)
+            if not any(isinstance(o, (ast.Is, ast.IsNot)) for o in node.ops[i:i + 2]):
+                names = ("__contains__",) if isinstance(op, (ast.In, ast.NotIn)) else COMPARISONS
+                right, right_node = self._compared(right, right_node, names)
+                node.comparators[i] = right_node
             if isinstance(left, REFERENCES) or isinstance(right, REFERENCES):
                 call, t = None, BOOL
             else:
@@ -454,6 +471,10 @@ class ExprMixin(OperatorMixin):
             left = right
         node.op_calls = calls                                 # type: ignore[attr-defined]
         return result.type
+
+    def _compared(self, t: Type, node: ast.expr, names: tuple[str, ...] = COMPARISONS) -> tuple[Type, ast.expr]:
+        plain = self.contents(node, t, *names)
+        return (t, node) if plain is node else (self.expr(plain), plain)
 
     def comparable(self, node: ast.expr) -> Type:
         """Classes may be compared (`type(x) is Dog`) without becoming callables."""
@@ -487,6 +508,9 @@ class ExprMixin(OperatorMixin):
                 and member(base.cls, "__getitem__") is None:  # a StrEnum member is a str
             node.value = ast.copy_location(ast.Attribute(node.value, base.cls.value_attr, ast.Load()), node.value)
             base = self.expr(node.value)
+        plain = node.value if getattr(node, "keeps_object", False) else self.contents(node.value, base, "__getitem__")
+        if plain is not node.value:
+            node.value, base = plain, self.expr(plain)
         return self.index(node, base, node.slice, self.expr(node.slice))
 
     def x_Slice(self, node: ast.Slice) -> Type:
@@ -541,10 +565,14 @@ class ExprMixin(OperatorMixin):
 
     # -- attributes ----------------------------------------------------------
     def x_Attribute(self, node: ast.Attribute) -> Type:
-        if self.is_super(node.value):
+        if self.is_super(node.value) and not self.super_contents(node):
             return self.super_attribute(node)
         self.name_the_object(node)
         base = self.ref(node.value)
+        if not node.attr.startswith("_"):
+            plain = self.contents(node.value, base, node.attr)
+            if plain is not node.value:
+                node.value, base = plain, self.expr(plain)
         if isinstance(base, SpecialRef):
             raise self.fail(f"'{ast.unparse(node)}' is not supported", node)
         node.sym = None                                       # type: ignore[attr-defined]
@@ -824,6 +852,9 @@ class ExprMixin(OperatorMixin):
         if method is not None:
             self.access(node, "stubmethod", method[1])
             return StubRef(method[1], base)
+        found = self.missing_attribute(node, cls, name)
+        if found is not None:
+            return found
         if self.in_try:
             return self.dynamic_attribute(node, base, name)   # AttributeError at run time
         return self.error(f"'{cls.name}' object has no attribute '{name}'", node)

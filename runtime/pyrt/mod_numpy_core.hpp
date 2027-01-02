@@ -13,7 +13,7 @@
 #include <memory>
 
 // numpy's larger functions are compiled once and kept (pytocpp/build.py): a program is then compiled
-// with PYRT_NUMPY_OBJECT=0 and only sees their declarations, and 1 to 3 are the parts of that object.
+// with PYRT_NUMPY_OBJECT=0 and only sees their declarations, and 1 to 4 are the parts of that object.
 // Without the macro everything is in the headers, as in the rest of the runtime.
 #ifdef PYRT_NUMPY_OBJECT
 #define PYRT_NP
@@ -62,6 +62,8 @@ PYRT_NP const char* name_of(Kind k);
 
 template <class E = ValueError>
 [[noreturn, gnu::cold]] void fail(const std::string& message) { throw_error<E>(message); }
+// A list of any element type: a list[int] that is used elsewhere too stays one when it becomes an Any.
+inline bool is_plain_list(const Any& x) { return x.object() && (x.object()->py_type_name() == "list" || x.object()->py_container() == "list"); }
 
 // A shape or the strides (in bytes) of an array.
 struct Dims {
@@ -344,6 +346,8 @@ class ndarray final : public Object {
   Int itemsize() const { return size_of(kind); }
   Int nbytes() const { return count() * size_of(kind); }
   Ref<dtype> dtype_() const { return dtype::of(kind); }
+  VTuple<Int> strides_() const;
+  Array mT_() const;
   Array T() const {
     Dims s, t;
     for (int i = shape_.n - 1; i >= 0; --i) s.push(shape_[i]), t.push(strides[i]);
@@ -425,6 +429,11 @@ class ndarray final : public Object {
   Array reshaped(Dims want) const;
   Array ravel() const { return reshaped({-1}); }
   Array flatten() const { return copy()->reshaped({-1}); }
+  template <class... S>
+  Array reshape_order(const Str& order, const S&... shape) const;
+  Array ravel_order(const Str& order) const;
+  Array flatten_order(const Str& order) const;
+  void setflags(bool write) { writeable = write; }
   Array squeeze(const Any& axis = None) const;
   template <class... S>
   Array transpose(const S&... axes) const;

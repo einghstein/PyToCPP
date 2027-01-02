@@ -19,7 +19,7 @@ template <class X>
 Array square(const X& x) {
   Array a = numpy::asarray_of(x);
   if (a->shape_.n < 2) throw_new<LinAlgError>(Str(std::to_string(a->shape_.n) + "-dimensional array given. Array must be at least two-dimensional"));
-  if (a->shape_.n > 2) numpy::fail("PyToCPP: numpy.linalg supports single matrices only, no stacks of them");
+  if (a->shape_.n > 2) numpy::fail("PyToCPP: numpy.linalg supports stacks of matrices in det() and inv() only");
   if (a->shape_[0] != a->shape_[1]) throw_new<LinAlgError>(Str("Last 2 dimensions of the array must be square"));
   return a;
 }
@@ -52,10 +52,27 @@ int factor(T* a, std::int64_t n, std::vector<std::int64_t>& order) {
   }
   return singular ? 0 : sign;
 }
+// f of each matrix of a stack; the results are stacked the same way.
+template <class F>
+Array each_matrix(const Array& a, F f) {
+  const int d = a->shape_.n;
+  if (a->shape_[d - 1] != a->shape_[d - 2]) throw_new<LinAlgError>(Str("Last 2 dimensions of the array must be square"));
+  const std::int64_t n = a->shape_[d - 1];
+  numpy::Dims shape = a->shape_;
+  shape.erase(d - 1), shape.erase(d - 2);
+  const std::int64_t count = shape.product();
+  if (count == 0 || n == 0) numpy::fail("PyToCPP: numpy.linalg does not support empty stacks of matrices");
+  const Array all = a->reshaped({count, n, n});
+  std::vector<Array> out;
+  for (std::int64_t i = 0; i < count; ++i) out.push_back(f(all->view(all->p + i * all->strides[0], {n, n}, {all->strides[1], all->strides[2]})));
+  if (out[0]->shape_.n == 2) shape.push(n), shape.push(n);
+  return numpy::stack(out)->reshaped(shape);
+}
 }  // namespace core
 
 template <class X>
 Array det(const X& x) {
+  if (const Array given = numpy::asarray_of(x); given->shape_.n > 2) return core::each_matrix(given, [](const Array& m) { return det(m); });
   const Array a = core::square(x);
   const Kind k = a->kind == Kind::F32 ? Kind::F32 : Kind::F64;
   const Array lu = a->astype(k);
@@ -112,6 +129,7 @@ Array solve(const X& x, const B& b) {
 }
 template <class X>
 Array inv(const X& x) {
+  if (const Array given = numpy::asarray_of(x); given->shape_.n > 2) return core::each_matrix(given, [](const Array& m) { return inv(m); });
   const Array a = core::square(x);
   return solve(a, numpy::eye(Int(a->shape_[0]), None, 0, Any(numpy::dtype::of(a->kind == Kind::F32 ? Kind::F32 : Kind::F64))));
 }
@@ -232,7 +250,7 @@ struct Columns {
 };
 inline Array matrix(const Array& a) {
   if (a->shape_.n < 2) throw_new<LinAlgError>(Str(std::to_string(a->shape_.n) + "-dimensional array given. Array must be at least two-dimensional"));
-  if (a->shape_.n > 2) numpy::fail("PyToCPP: numpy.linalg supports single matrices only, no stacks of them");
+  if (a->shape_.n > 2) numpy::fail("PyToCPP: numpy.linalg supports stacks of matrices in det() and inv() only");
   return a;
 }
 inline Kind result_kind(const Array& a) { return a->kind == Kind::F32 ? Kind::F32 : Kind::F64; }

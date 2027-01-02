@@ -85,6 +85,7 @@ Any call_bound(const FuncMeta& meta, F&& f, const Args& args);
 // The argument, or make_default() when it was left out: see FuncMeta::computed().
 template <class T, class F>
 T given(const Any& argument, F&& make_default);
+inline bool left_out(const Any& argument) { return argument.object() && argument.object() == FuncMeta::computed().object(); }
 
 template <class Sig>
 class FuncObj;

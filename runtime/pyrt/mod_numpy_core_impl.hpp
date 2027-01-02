@@ -128,7 +128,7 @@ PYRT_NP void look_any(const Any& x, int depth, Found& f) {
   if (x.is_int()) return saw(f, depth, Kind::I64);
   if (x.is_float()) return saw(f, depth, Kind::F64);
   if (auto* a = detail::object_cast<ndarray>(x.object())) return look_array(*a, depth, f);
-  if (Object* o = x.object(); o && (is_value<List<Any>>(x) || o->py_is_tuple() || o->py_type_name() == "tuple" || o->py_type_name() == "range")) {
+  if (Object* o = x.object(); o && (is_plain_list(x) || o->py_is_tuple() || o->py_type_name() == "tuple" || o->py_type_name() == "range")) {
     saw_length(f, depth, len(x).to_i64());
     for (Any item : x) look_any(item, depth + 1, f);
     return;
@@ -194,8 +194,24 @@ PYRT_NP void add_array(Items& items, const Array& a) {
   items.push_back({Item::List, 0, {}, a->astype(Kind::I64)});
 }
 PYRT_NP std::vector<Array> nonzero_of(const ndarray& a) {
-  std::vector<std::vector<std::int64_t>> found(static_cast<std::size_t>(a.shape_.n));
   const Array flags = a.astype(Kind::Bool);
+  if (a.shape_.n == 1 || a.shape_.n == 2) {                 // the usual ones: counted first, then written without a question
+    const bool* f = reinterpret_cast<const bool*>(flags->p);
+    const std::int64_t all = a.count(), width = a.shape_[a.shape_.n - 1];
+    std::int64_t n = 0;
+    for (std::int64_t k = 0; k < all; ++k) n += f[k];
+    std::vector<Array> out;
+    for (int d = 0; d < a.shape_.n; ++d) out.push_back(ndarray::make(Kind::I64, {n}));
+    std::int64_t *last = reinterpret_cast<std::int64_t*>(out.back()->p), *first = a.shape_.n == 2 ? reinterpret_cast<std::int64_t*>(out[0]->p) : nullptr;
+    std::int64_t at = 0;
+    for (std::int64_t row = 0, k = 0; at < n; ++row) {
+      const std::int64_t from = at;
+      for (std::int64_t i = 0; i < width && at < n; ++i, ++k) last[at] = i, at += f[k];
+      if (first) std::fill(first + from, first + at, row);
+    }
+    return out;
+  }
+  std::vector<std::vector<std::int64_t>> found(static_cast<std::size_t>(a.shape_.n));
   std::int64_t index[kMaxDims] = {};
   for (std::int64_t k = 0, n = a.count(); k < n; ++k) {
     if (reinterpret_cast<const bool*>(flags->p)[k])
@@ -365,8 +381,39 @@ inline Array chosen(const ndarray& a, const ndarray& mask) {
   });
   return out;
 }
+// a[places]: whole rows.  Nothing if the key is another one.
+inline Array rows_at(ndarray& a, const Items& items) {
+  if (items.size() != 1 || items[0].type != Item::List || a.shape_.n == 0) return {};
+  Array list = items[0].list;
+  if (list->kind == Kind::Bool) {
+    if (list->shape_.n != 1 || list->shape_[0] != a.shape_[0]) return {};
+    list = nonzero_of(*list)[0];
+  }
+  if (list->kind != Kind::I64 || list->shape_.n + a.shape_.n - 1 > kMaxDims) return {};
+  Dims row = a.shape_, steps = a.strides, shape = list->shape_;
+  row.erase(0), steps.erase(0);
+  for (int i = 0; i < row.n; ++i) shape.push(row[i]);
+  if (!a.view(a.p, row, steps)->contiguous()) return {};
+  if (!list->contiguous()) list = list->copy();
+  Array out = ndarray::make(a.kind, shape);
+  const std::int64_t n = list->count(), size = a.shape_[0], by = a.strides[0], wide = row.product() * size_of(a.kind);
+  const std::int64_t* at = reinterpret_cast<const std::int64_t*>(list->p);
+  if (row.n == 0)
+    visit(a.kind, [&](auto t) {
+      using T = decltype(t);
+      T* to = reinterpret_cast<T*>(out->p);
+      for (std::int64_t i = 0; i < n; ++i) to[i] = *reinterpret_cast<const T*>(a.p + in_axis(at[i], size, 0) * by);
+    });
+  else
+    for (std::int64_t i = 0; i < n; ++i) {
+      const char* from = a.p + in_axis(at[i], size, 0) * by;
+      if (wide) std::memcpy(out->p + i * wide, from, static_cast<std::size_t>(wide));
+    }
+  return out;
+}
 PYRT_NP Array taken(ndarray& a, Items items) {
   if (only_mask(a, items)) return chosen(a, *items[0].list);
+  if (Array rows = rows_at(a, items); rows.get()) return rows;
   bool numbers = static_cast<int>(items.size()) == a.shape_.n;
   for (const Item& i : items) numbers &= i.type == Item::Number;
   Place place = find(a, std::move(items));
@@ -413,6 +460,34 @@ PYRT_NP void store(ndarray& a, Items items, const Array& value) {
         for (std::int64_t i = 0; i < m; ++i)
           if (at[1][i * by[1]]) *reinterpret_cast<T*>(at[0] + i * by[0]) = v;
       });
+    });
+  }
+  if (value->shape_.n == 1 && only_mask(a, items)) {        // a[m] = b[m]: one value after the other
+    const Array mask = items[0].list->base.get() || items[0].list.get() == &a ? items[0].list->copy() : items[0].list;
+    std::int64_t n = 0;
+    for (std::int64_t i = 0, all = mask->count(); mask->contiguous() && i < all; ++i) n += reinterpret_cast<const bool*>(mask->p)[i];
+    if (mask->contiguous() && n == value->shape_[0]) {
+      const Array v = value->kind == a.kind && !value->base.get() && value.get() != &a ? value : value->copy();
+      return visit(a.kind, [&](auto t) {
+        using T = decltype(t);
+        const T* from = reinterpret_cast<const T*>(v->p);
+        loop<2>(a.shape_, {&a.strides, &mask->strides}, {a.p, mask->p}, [&from](std::array<char*, 2> at, std::array<std::int64_t, 2> by, std::int64_t m) {
+          for (std::int64_t i = 0; i < m; ++i)
+            if (at[1][i * by[1]]) *reinterpret_cast<T*>(at[0] + i * by[0]) = *from++;
+        });
+      });
+    }
+  }
+  if (a.shape_.n == 1 && items.size() == 1 && items[0].type == Item::List && items[0].list->kind == Kind::I64 && value->kind == a.kind &&
+      (value->shape_.n == 0 || value->shape_ == items[0].list->shape_)) {                 // a[places] = 0, a[places] = values
+    const Array list = items[0].list->copy(), v = value->copy();
+    const std::int64_t n = list->count(), size = a.shape_[0], by = a.strides[0], next = value->shape_.n ? 1 : 0;
+    std::int64_t* at = reinterpret_cast<std::int64_t*>(list->p);
+    for (std::int64_t i = 0; i < n; ++i) at[i] = in_axis(at[i], size, 0) * by;
+    return visit(a.kind, [&](auto t) {
+      using T = decltype(t);
+      const T* from = reinterpret_cast<const T*>(v->p);
+      for (std::int64_t i = 0; i < n; ++i) *reinterpret_cast<T*>(a.p + at[i]) = from[i * next];
     });
   }
   Place place = find(a, std::move(items));

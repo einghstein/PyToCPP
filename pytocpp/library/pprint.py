@@ -8,6 +8,8 @@ from functools import cmp_to_key
 from types import SimpleNamespace
 from typing import Any, Optional
 
+from _containers import shown_as
+
 
 def _before(x: Any, y: Any) -> int:
     """-1 if x comes first; what cannot be compared goes by the name of its type."""
@@ -58,7 +60,7 @@ class PrettyPrinter:
             return repr(x)
         if isinstance(x, int) and type(x).__name__ == "int":
             return f"{x:_d}" if self._underscores else repr(x)
-        name = type(x).__name__
+        name = shown_as(x)
         if name not in ("dict", "list", "tuple"):
             return repr(x)
         if len(x) == 0:
@@ -102,7 +104,7 @@ class PrettyPrinter:
         out.append(short)
 
     def _long(self, x: Any, out: list[str], indent: int, after: int, level: int, short: str) -> bool:
-        name = type(x).__name__
+        name = shown_as(x)
         if name == "dict":
             self._dict(x, self._keys(x), out, indent, after, level)
         elif name == "OrderedDict":

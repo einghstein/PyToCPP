@@ -625,7 +625,11 @@ void append_repr(std::string& out, const List<T>& xs) {
 }
 
 template <class T>
-struct AnyTraits<List<T>> : ContainerTraits<List<T>, List<Any>> {};
+struct AnyTraits<List<T>> : ContainerTraits<List<T>, List<Any>> {
+  static bool is(const Any& x) {
+    return x.object() && (dynamic_cast<ListObj<T>*>(x.object()) || x.object()->py_container() == "list");
+  }
+};
 template <class T, class U>
   requires(!std::same_as<T, U>)
 struct CastTraits<List<T>, List<U>> {

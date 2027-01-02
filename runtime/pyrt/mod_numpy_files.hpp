@@ -76,10 +76,7 @@ void at_places(ndarray& a, const Items& items, const Array& values, F f) {
   const auto one = [&](char* q, std::int64_t i) {
     const Array x = place.view->element(q), y = v->element(v->p + i * size);
     const Array r = f(x, y);
-    if (is_float(r->kind) && !is_float(a.kind))
-      fail<TypeError>("Cannot cast ufunc 'add' output from " + dtype::of(r->kind)->py_repr().to_std() + " to " + dtype::of(a.kind)->py_repr().to_std() +
-                      " with casting rule 'same_kind'");
-    std::memcpy(q, r->astype(a.kind)->p, static_cast<std::size_t>(size_of(a.kind)));
+    std::memcpy(q, r->astype(a.kind)->p, static_cast<std::size_t>(size_of(a.kind)));  // numpy cuts 2.5 to 2 here, too
   };
   if (place.listed) {
     for (std::size_t i = 0; i < place.offsets.size(); ++i) one(place.view->p + place.offsets[i], static_cast<std::int64_t>(i));

@@ -15,6 +15,12 @@ from .literals import string_literal
 from .writer import P_AND, P_ASSIGN, P_OR, P_PRIMARY, Ex, join_code
 
 
+def _is_container(cls: ClassInfo, asked) -> bool:
+    """Is a class of the program based on this one of list, dict, OrderedDict and defaultdict?"""
+    return cls.container is not None and asked.is_stub and (
+        asked.name == cls.container or asked.name == "dict" and cls.container != "list")
+
+
 class SpecialMixin(EmitterBase):
 
     def special_value(self, sym: Special, node: ast.expr) -> Ex:
@@ -160,7 +166,7 @@ class SpecialMixin(EmitterBase):
         if ty is NONE:
             return Ex("false", BOOL)
         if isinstance(ty, InstT):
-            if cls in ty.cls.mro:
+            if cls in ty.cls.mro or _is_container(ty.cls, cls):
                 return not_none
             return Ex(f"py::Any({subject.code}).is<{self._boxed_name(cls, node)}>()", BOOL)
         names = {INT: ("int",), BOOL: ("bool", "int"), FLOAT: ("float",)}
@@ -238,7 +244,7 @@ class SpecialMixin(EmitterBase):
             raise self.error("issubclass() needs a class that is known when translating", node)
         kind = "int" if sub.is_stub and sub.name == "bool" else None if sub.is_stub else \
             "tuple" if sub.is_namedtuple else sub.value_kind
-        return Ex("true" if any(c in sub.mro or c.is_stub and c.module == "builtins"
+        return Ex("true" if any(c in sub.mro or not sub.is_stub and _is_container(sub, c) or c.is_stub and c.module == "builtins"
                                 and c.name in (kind, "object") for c in classes) else "false", BOOL)
 
     def _type_subject(self, node: ast.expr) -> Optional[ast.expr]:
@@ -315,6 +321,11 @@ class SpecialMixin(EmitterBase):
         return name if name.raw else Ex(f"{name.paren(P_PRIMARY)}.view()", STR)
 
     def _special_hasattr(self, node: ast.Call, call: CallInfo) -> Ex:
+        cls, constant = self._class_named(node.args[0]), node.args[1]
+        if isinstance(cls, ClassInfo) and isinstance(constant, ast.Constant):
+            found = cls.lookup(constant.value)
+            if found is not None and found[1] in ("method", "property"):
+                return Ex("true", BOOL)
         target, name = self.operands([(node.args[0], lambda: self.boxed(node.args[0])),
                                       (node.args[1], lambda: self._attribute_name(node))])
         return Ex(f"{target.paren(P_PRIMARY)}.hasattr({name.code})", BOOL)

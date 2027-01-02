@@ -62,6 +62,8 @@ template <class K, class V> py::Any as_plain(const py::Dict<K, V>& x) {
 }
 inline py::Any as_plain(const py::Any& x) {
     if (x.object() && x.object()->py_is_tuple()) return x;
+    if (x.object() && !x.object()->py_container().empty())
+        py::throw_error<py::NotImplementedError>("asdict() of a field whose class is based on list or dict");
     if (x.is<py::List<py::Any>>() || x.is<py::VTuple<py::Any>>()) {
         auto items = py::List<py::Any>::make();
         for (py::Any item : x) items.append(as_plain(item));

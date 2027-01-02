@@ -27,6 +27,9 @@ _FUNCS = {ast.Div: "truediv", ast.FloorDiv: "floordiv", ast.Mod: "mod", ast.Pow:
 _COMPARE = {ast.Eq: ("==", "eq", P_EQ), ast.NotEq: ("!=", "ne", P_EQ), ast.Lt: ("<", "lt", P_REL),
             ast.LtE: ("<=", "le", P_REL), ast.Gt: (">", "gt", P_REL), ast.GtE: (">=", "ge", P_REL)}
 _NUMBERS = (INT, FLOAT)
+OPERATORS = {ast.Add: "Add", ast.Sub: "Sub", ast.Mult: "Mul", ast.Div: "TrueDiv", ast.FloorDiv: "FloorDiv", ast.Mod: "Mod",
+             ast.Pow: "Pow", ast.MatMult: "MatMul", ast.BitAnd: "And", ast.BitOr: "Or", ast.BitXor: "Xor",
+             ast.LShift: "LShift", ast.RShift: "RShift"}
 _CONVERSIONS = {-1: "", 115: "!s", 114: "!r", 97: "!a"}
 
 
@@ -356,6 +359,10 @@ class ExpressionMixin(EmitterBase):
         call = getattr(node, "op_call", None)
         if call is not None:
             return self.binary_dunder(call, node.left, node.right, node)
+        if getattr(node, "inplace", False):                   # x.n += 1 through __setattr__
+            left, right = self.operands([(n, lambda n=n: self.boxed(n)) for n in (node.left, node.right)])
+            return Ex(f"[&] {{ py::Any place = {left.code}; py::inplace_binop(py::BinOp::{OPERATORS[type(node.op)]}, place, "
+                      f"{right.code}); return place; }}()", ANY)
         emit = self.boxed if getattr(node, "dynamic", False) else self.own
         left, right = self.operands([(node.left, lambda: emit(node.left)),
                                      (node.right, lambda: emit(node.right))])

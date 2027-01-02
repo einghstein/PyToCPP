@@ -761,7 +761,11 @@ class DefaultDict : public Dict<K, V> {
   DefaultDict copy() const { return DefaultDict(static_cast<object_type*>(Dict<K, V>::copy().get())); }
 };
 template <class K, class V>
-struct AnyTraits<DefaultDict<K, V>> : ContainerTraits<DefaultDict<K, V>, DefaultDict<Any, Any>> {};
+struct AnyTraits<DefaultDict<K, V>> : ContainerTraits<DefaultDict<K, V>, DefaultDict<Any, Any>> {
+  static bool is(const Any& x) {
+    return x.object() && (dynamic_cast<DefaultDictObj<K, V>*>(x.object()) || x.object()->py_container() == "defaultdict");
+  }
+};
 
 // ---- Counter ---------------------------------------------------------------
 template <class T> class Counter;
@@ -1146,7 +1150,11 @@ bool eq(const OrderedDict<K, V>& a, const OrderedDict<K2, V2>& b) {
   return !a.get() || eq(List<K>::make(a), List<K2>::make(b));
 }
 template <class K, class V>
-struct AnyTraits<OrderedDict<K, V>> : ContainerTraits<OrderedDict<K, V>, OrderedDict<Any, Any>> {};
+struct AnyTraits<OrderedDict<K, V>> : ContainerTraits<OrderedDict<K, V>, OrderedDict<Any, Any>> {
+  static bool is(const Any& x) {
+    return x.object() && (dynamic_cast<OrderedDictObj<K, V>*>(x.object()) || x.object()->py_container() == "OrderedDict");
+  }
+};
 
 template <class K, class V>
 bool OrderedDictObj<K, V>::py_eq(const Any& other) {

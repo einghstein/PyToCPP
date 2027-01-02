@@ -1,0 +1,3 @@
+# What pprint asks about objects whose class is based on list or dict (pyrt/mod__containers.hpp).
+
+def shown_as(x: Any) -> str: ...

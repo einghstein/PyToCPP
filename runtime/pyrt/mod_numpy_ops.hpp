@@ -445,6 +445,11 @@ class AxisError : public PYRT_BASE ValueError {
   Str py_type_name() override { return "AxisError"; }
   std::string_view py_module() override { return "numpy.exceptions"; }
 };
+class UFuncTypeError : public PYRT_BASE TypeError {
+ public:
+  Str py_type_name() override { return "UFuncTypeError"; }
+  std::string_view py_module() override { return "numpy._core._exceptions"; }
+};
 namespace core {
 PYRT_NP int axis_in(std::int64_t axis, int ndim);
 // Which axes `axis` means: None is all of them.
@@ -479,6 +484,17 @@ T pairwise(const char* p, std::int64_t n, std::int64_t step) {
   half -= half % 8;
   return pairwise<T>(p, half, step) + pairwise<T>(p + half * step, n - half, step);
 }
+// o[i] = f(o[i], p[i]), eight at a time so that the compiler can use wide registers.
+template <class T, class F>
+void onto(T* o, const T* p, std::int64_t n, F f) {
+  std::int64_t i = 0;
+  for (; i + 8 <= n; i += 8) {
+    T r[8];
+    for (int k = 0; k < 8; ++k) r[k] = f(o[i + k], p[i + k]);
+    for (int k = 0; k < 8; ++k) o[i + k] = r[k];
+  }
+  for (; i < n; ++i) o[i] = f(o[i], p[i]);
+}
 template <class T, class F>
 void fold(const ndarray& a, Reduced& r, T start, F f) {
   T* o = reinterpret_cast<T*>(r.out->p);
@@ -488,7 +504,8 @@ void fold(const ndarray& a, Reduced& r, T start, F f) {
       T sum = *reinterpret_cast<T*>(at[0]);
       for (std::int64_t i = 0; i < n; ++i) sum = f(sum, *reinterpret_cast<const T*>(at[1] + i * by[1]));
       *reinterpret_cast<T*>(at[0]) = sum;
-    } else
+    } else if (by[0] == sizeof(T) && by[1] == sizeof(T)) onto(reinterpret_cast<T*>(at[0]), reinterpret_cast<const T*>(at[1]), n, f);
+    else
       for (std::int64_t i = 0; i < n; ++i) {
         T& to = *reinterpret_cast<T*>(at[0] + i * by[0]);
         to = f(to, *reinterpret_cast<const T*>(at[1] + i * by[1]));

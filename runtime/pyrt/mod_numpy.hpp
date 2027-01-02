@@ -223,7 +223,7 @@ Array cumsum(const X& a, const Any& axis = None, const Any& type = None) { retur
 template <class X>
 Array cumprod(const X& a, const Any& axis = None, const Any& type = None) { return asarray_of(a)->cumprod(axis, type); }
 template <class X>
-Array sort(const X& a, const Any& axis = -1) {
+Array sort(const X& a, const Any& axis = -1, const Any& = None) {
   Array out = asarray_of(a)->copy();
   if (axis.is_none()) out = out->reshaped({-1});
   out->sort(axis.is_none() ? Int(-1) : axis.as_int());
@@ -537,12 +537,17 @@ Array delete_(const X& x, const I& index, const Any& axis = None) {
   core::store(*keep, core::items_of(index), ndarray::number(false));
   return a->take(Any(flatnonzero(keep)), Any(Int(along)));
 }
+namespace core {
+PYRT_NP Array insert_many(const Array& a, const Array& places, const Array& values, int along);
+}  // namespace core
 template <class X, class I, class V>
 Array insert(const X& x, const I& index, const V& values, const Any& axis = None) {
   Array a = asarray_of(x);
   if (axis.is_none()) a = a->reshaped({-1});
   const int along = axis.is_none() ? 0 : core::axis_in(axis.as_int().to_i64(), a->shape_.n);
   const std::int64_t n = a->shape_[along];
+  if constexpr (!IntLike<I>)
+    if (const Array places = asarray_of(index); places->shape_.n) return core::insert_many(a, places, asarray_of(values), along);
   std::int64_t at = int_(Any(index)).to_i64();
   if (at < -n || at > n) fail<IndexError>("index " + std::to_string(at) + " is out of bounds for axis " + std::to_string(along) + " with size " + std::to_string(n));
   if (at < 0) at += n;
@@ -556,15 +561,18 @@ Array insert(const X& x, const I& index, const V& values, const Any& axis = None
   const List<Array> sides = array_split(a, List<Int>{Int(at)}, Int(along));
   return core::join({sides[0], v, sides[1]}, along);
 }
+PYRT_NP Array pad_by(const Any& a, const Any& width, const Str& mode, const Any& constant_values = Any(0), const Any& end_values = Any(0));
 template <class X, class W>
 Array pad(const X& x, const W& width, const Str& mode = "constant", const Any& value = Int(0)) {
   const Array a = asarray_of(x);
-  if (mode.view() != "constant" && mode.view() != "edge") fail("PyToCPP: np.pad supports the modes 'constant' and 'edge' only");
+  if (mode.view() != "constant" && mode.view() != "edge") return pad_by(Any(a), Any(width), mode);
   const Array w = broadcast_to(array_of(width, Any(dtype::of(Kind::I64))), Dims{a->shape_.n, 2})->copy();
   const std::int64_t* by = reinterpret_cast<const std::int64_t*>(w->p);
   if (mode.view() == "edge") {
     Array out = a;
     for (int d = 0; d < a->shape_.n; ++d) {
+      if (a->shape_[d] == 0 && (by[2 * d] || by[2 * d + 1]))
+        fail("can't extend empty axis " + std::to_string(d) + " using modes other than 'constant' or 'empty'");
       Array which = ndarray::make(Kind::I64, {by[2 * d] + a->shape_[d] + by[2 * d + 1]});
       for (std::int64_t i = 0; i < which->shape_[0]; ++i)
         reinterpret_cast<std::int64_t*>(which->p)[i] = std::clamp<std::int64_t>(i - by[2 * d], 0, a->shape_[d] - 1);
@@ -574,6 +582,7 @@ Array pad(const X& x, const W& width, const Str& mode = "constant", const Any& v
   }
   Dims shape = a->shape_;
   for (int d = 0; d < shape.n; ++d) shape[d] += by[2 * d] + by[2 * d + 1];
+  if (const Array v = asarray_of(value); v->shape_.n) return pad_by(Any(a), Any(width), mode, value, Any(0));
   Array out = ndarray::make(a->kind, shape);
   core::assign(*out, core::value_for(value, a->kind));
   char* at = out->p;
@@ -618,6 +627,8 @@ Array argwhere(const X& x) {
   return core::join(columns, 1);
 }
 namespace core {
+PYRT_NP Array unique_values(const Array& a);
+PYRT_NP void sort_numbers(Kind k, char* p, std::int64_t n);
 struct Unique {
   Array values, first, inverse, counts;
 };
@@ -649,11 +660,14 @@ Unique unique(const X& x) {
   return u;
 }
 inline void only_true(bool flag, const char* name) {
-  if (!flag) fail<TypeError>(std::string("PyToCPP: np.unique expects ") + name + "=True written out, or no " + name + " at all");
+  if (!flag) fail<TypeError>(std::string("PyToCPP: this function expects ") + name + "=True written out, or no " + name + " at all");
 }
 }  // namespace core
 template <class X>
-Array unique(const X& x) { return core::unique(x).values; }
+Array unique(const X& x) {
+  const Array a = asarray_of(x);
+  return a->count() < 64 ? core::unique(a).values : core::unique_values(a);
+}
 template <class X>
 Tuple<Array, Array> unique_index(const X& x, bool flag) {
   core::only_true(flag, "return_index");
@@ -748,7 +762,9 @@ Array sorted_lines(const Array& input, const Any& axis, Kind to, std::int64_t ma
       if (v != v) bad = true;
       else line.push_back(v);
     }
-    std::sort(line.begin(), line.end());
+    if constexpr (std::same_as<T, bool>) std::sort(line.begin(), line.end());
+    else if (std::ssize(line) < 1500) std::sort(line.begin(), line.end());
+    else sort_numbers(kind_of<T>, reinterpret_cast<char*>(line.data()), std::ssize(line));
     f(line, bad, q, each);
   });
   if (!keepdims) return out;
@@ -960,14 +976,32 @@ Tuple<Array, Array> histogram(const X& x, const B& bins, const Any& range = None
   }
 }
 template <class X, class B>
-Array digitize(const X& x, const B& bins, bool right = false) { return asarray_of(bins)->searchsorted(Any(asarray_of(x)), right ? "left" : "right")->scalar_if_0d(); }
+Array digitize(const X& x, const B& bins, bool right = false) {
+  const Array edges = asarray_of(bins);
+  if (edges->shape_.n != 1) fail("object too deep for desired array");
+  const std::int64_t n = edges->count();
+  if (const Array steps = diff(edges); n > 1 && !binary(Op::Ge, steps, 0.0)->all()->template at<bool>()) {
+    if (!binary(Op::Le, steps, 0.0)->all()->template at<bool>()) fail("bins must be monotonically increasing or decreasing");
+    return binary(Op::Sub, Int(n), flip(edges)->searchsorted(Any(asarray_of(x)), right ? "left" : "right"))->scalar_if_0d();
+  }
+  return edges->searchsorted(Any(asarray_of(x)), right ? "left" : "right")->scalar_if_0d();
+}
 template <class A, class B>
 Array cross(const A& a, const B& b) {
   const Array x = asarray_of(a), y = asarray_of(b);
-  if (x->shape_.n != 1 || y->shape_.n != 1 || x->shape_[0] != 3 || y->shape_[0] != 3) fail("PyToCPP: np.cross supports two vectors of length 3 only");
-  const auto at = [](const Array& v, int i) { return v->element(v->p + i * v->strides[0]); };
+  if (x->shape_.n == 0 || y->shape_.n == 0) fail("At least one array has zero dimension");
+  const int nx = x->shape_.n - 1, ny = y->shape_.n - 1;
+  if ((x->shape_[nx] != 3 && x->shape_[nx] != 2) || (y->shape_[ny] != 3 && y->shape_[ny] != 2)) fail("incompatible dimensions for cross product\n(dimension must be 2 or 3)");
+  if (x->shape_[nx] != 3 || y->shape_[ny] != 3) fail("PyToCPP: np.cross supports vectors of length 3 only");
+  const auto at = [](const Array& v, int i) {
+    Dims s = v->shape_, t = v->strides;
+    const int d = s.n - 1;
+    const std::int64_t by = t[d];
+    s.erase(d), t.erase(d);
+    return v->view(v->p + i * by, s, t);
+  };
   const auto part = [&](int i, int j) { return binary(Op::Sub, binary(Op::Mul, at(x, i), at(y, j)), binary(Op::Mul, at(x, j), at(y, i))); };
-  return stack(std::array<Array, 3>{part(1, 2), part(2, 0), part(0, 1)});
+  return stack(std::array<Array, 3>{part(1, 2), part(2, 0), part(0, 1)}, -1);
 }
 template <class P, class X>
 Array polyval(const P& p, const X& x) {
@@ -1008,6 +1042,7 @@ PYRT_NP void set_printoptions(const Any& precision = None, const Any& threshold 
 
 #include "mod_numpy_more.hpp"
 #include "mod_numpy_files.hpp"
+#include "mod_numpy_extra.hpp"
 
 #if !defined(PYRT_NUMPY_OBJECT) || PYRT_NUMPY_OBJECT == 1
 #include "mod_numpy_ops_impl.hpp"
@@ -1019,4 +1054,11 @@ PYRT_NP void set_printoptions(const Any& precision = None, const Any& threshold 
 #if !defined(PYRT_NUMPY_OBJECT) || PYRT_NUMPY_OBJECT == 3
 #include "mod_numpy_files_impl.hpp"
 #include "mod_numpy_impl.hpp"
+#endif
+#if !defined(PYRT_NUMPY_OBJECT) || PYRT_NUMPY_OBJECT == 4
+#include "mod_numpy_extra_impl.hpp"
+#endif
+#if defined(PYRT_NUMPY_OBJECT) && PYRT_NUMPY_OBJECT == 4
+#include "mod_numpy_distributions.hpp"
+#include "mod_numpy_distributions_impl.hpp"
 #endif
